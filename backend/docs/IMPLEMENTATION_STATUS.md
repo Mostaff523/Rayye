@@ -25,3 +25,21 @@
 ## Important limitations and risks
 
 This is an educational prototype. It is not an electrical safety controller. The emergency stop shuts down simulated software sessions only. True fail-off during an OS crash must be independent of the Pi and verified physically. Sensor calibrations, valve counts, electrical polarity, maximum fill rates, and relay wiring are not known. Back up the SQLite database independently from monthly CSV reports.
+
+## v0.3.1 Azure preparation (implemented)
+
+- Dockerfile/.dockerignore for a single-process FastAPI container; configurable DB file path and deployment label.
+- Exact-origin optional browser CORS configuration and `/ready` database health endpoint.
+- `.env.example` and `docs/AZURE_DEPLOYMENT.md` with secure service configuration guidance.
+- Not implemented: cloud database migration, Azure provisioning, device/cloud sync, Azure identities and production authentication, actual actuator controls, production hosted deployment.
+
+## v0.4.0 edge registration (alpha.2)
+
+- Version is defined once in `app/main.py` (`API_VERSION`) and used by both `/health` and the OpenAPI schema.
+- Device kinds: `arduino-mega`, `esp32`, `raspberry-pi`. Transports are validated per kind: Mega uses `usb-serial`, ESP32 uses `wifi` or `ble` (its link to the Pi), and the Pi uses `wifi` (its link to this service). Other pairs return 422.
+- Tests: `tests/test_v040_devices.py` covers Pi registration, heartbeat advancing `last_seen`, BLE ESP32 registration, invalid pairs, and auth.
+- Behaviour to expect when testing:
+  - A device that has sent at least one heartbeat and then goes quiet for more than 16 minutes raises a `device_disconnected` notification, repeated at most once an hour.
+  - `/telemetry` updates `last_seen` by the payload `node_id`, so an ESP32's registered `id` must equal the `node_id` it sends.
+- alpha.1 (built on the VM as `rayye-api:0.4.0-alpha.1`) accepted any kind/transport combination and had no v0.4.0 tests. alpha.2 supersedes it.
+- Not implemented: Pi edge client sync against this service, real BLE telemetry path, updated Azure deployment notes.

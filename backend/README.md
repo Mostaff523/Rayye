@@ -1,6 +1,8 @@
-# Rayye Irrigation Backend v0.3 (Simulation)
+# Rayye Irrigation Backend v0.4.0-alpha.2 (Simulation, Azure-ready scaffold)
 
-Backend update from uploaded Rayye v0.2 prototype. Python FastAPI + SQLite, documented OpenAPI REST at `/docs`, simple real-time status WebSocket at `/ws/live`, GitHub-friendly tests and documentation. **No actual physical hardware is controlled.** Do not connect this prototype to a live irrigation pump without verified firmware, relay wiring, isolation, pump-rating checks, monitoring, and on-device watchdogs.
+> **Alpha.** Builds on v0.3.1 and adds device registration for the Raspberry Pi edge controller and BLE ESP32 nodes. See `docs/IMPLEMENTATION_STATUS.md`. Sections below that mention v0.3.1 describe the inherited baseline.
+
+Incremental Azure deployment preparation of uploaded v0.3 prototype. Python FastAPI + SQLite, documented OpenAPI REST at `/docs`, simple real-time status WebSocket at `/ws/live`, GitHub-friendly tests and documentation. **No actual physical hardware is controlled.** Do not connect this prototype to a live irrigation pump without verified firmware, relay wiring, isolation, pump-rating checks, monitoring, and on-device watchdogs.
 
 ## Getting started
 
@@ -63,4 +65,6 @@ In-app notifications are persisted and visible in the API. All eight selected ev
 
 Use standard REST API with bearer authentication, never ship a static public production API token in a distributed app. For WebSockets, the prototype expects an initial JSON message `{ "token": "<secret>" }` and sends status every 10 seconds; use `wss://` when remotely connected. For a real rollout, replace this temporary token mechanism with scoped, expiring credentials and a secure remote access gateway. API calls should use UTC times from the backend and render with the device's selected timezone (typically Egypt).
 
-See `docs/IMPLEMENTATION_STATUS.md`, `docs/HARDWARE_CONTRACT.md`, and `docs/MILESTONES.md`.
+See `docs/AZURE_DEPLOYMENT.md` for new Azure container/environment instructions, plus `docs/IMPLEMENTATION_STATUS.md`, `docs/HARDWARE_CONTRACT.md`, and `docs/MILESTONES.md`.
+
+**Azure warning:** This is a cloud-deployment scaffold, not a working Azure integration or safe hardware controller. The existing backend uses FastAPI and SQLite. Azure service, database and identity choices have not yet been supplied. Never host its shared-token API publicly without additional security controls.

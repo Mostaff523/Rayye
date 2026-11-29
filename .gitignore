@@ -1,0 +1,29 @@
+# Secrets - never commit
+.env
+.alpha_token
+*.pem
+*.key
+**/firebase-adminsdk*.json
+
+# Local data and logs
+*.db
+*.db-shm
+*.db-wal
+logs/
+data/
+archives/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.bak
+*.bak[0-9]*
+
+# Old release zips kept locally only
+_archive/
+*.zip
+
+# Editors / tools
+.claude/

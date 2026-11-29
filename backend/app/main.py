@@ -1,4 +1,4 @@
-"""Rayye v0.3: database-backed SIMULATION. Never drives GPIO or serial outputs."""
+"""Rayye v0.4.0-alpha.2: database-backed SIMULATION. Never drives GPIO or serial outputs."""
 import asyncio
 import csv
 import io
@@ -15,11 +15,17 @@ from zoneinfo import ZoneInfo
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
+API_VERSION = '0.4.0-alpha.2'
+
+# Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')
+DEPLOYMENT_TARGET = os.getenv('RAYYE_DEPLOYMENT_TARGET', 'local').strip().lower()
+CORS_ORIGINS = [origin.strip() for origin in os.getenv('RAYYE_CORS_ORIGINS', '').split(',') if origin.strip()]
 TOKEN = os.getenv('RAYYE_API_TOKEN', '')
 LOCK = RLock()
 AUTH = HTTPBearer(auto_error=False)
@@ -259,7 +265,10 @@ async def lifespan(app):
             for zid in list(ACTIVE): stop_one(zid,'server shutdown')
 
 
-app=FastAPI(title='Rayye Irrigation API', version='0.3.0',lifespan=lifespan,description='Simulation-only API, bearer token required for REST operations. See /docs.')
+app=FastAPI(title='Rayye Irrigation API', version=API_VERSION,lifespan=lifespan,description='Simulation-only API, bearer token required for REST operations. See /docs.')
+# Exact, configured origins only; never use wildcard CORS with credentials.
+if CORS_ORIGINS:
+    app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials=False, allow_methods=['GET','POST','PUT','PATCH','DELETE'], allow_headers=['Authorization','Content-Type'])
 
 class Strict(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -298,10 +307,20 @@ class Level(Strict):
     sensor_id:str
     level_pct:float=Field(ge=0,le=100)
 
+# Allowed links per device kind. The ESP32 transport is its link to the Pi;
+# the Pi's transport is its link to this service.
+DEVICE_TRANSPORTS={'arduino-mega':{'usb-serial'},'esp32':{'wifi','ble'},'raspberry-pi':{'wifi'}}
+
 class Device(Strict):
     id:str=Field(min_length=1,max_length=64)
-    kind:Literal['arduino-mega','esp32']
-    transport:Literal['usb-serial','wifi']
+    kind:Literal['arduino-mega','esp32','raspberry-pi']
+    transport:Literal['usb-serial','wifi','ble']
+    @model_validator(mode='after')
+    def check_transport(self):
+        allowed=DEVICE_TRANSPORTS[self.kind]
+        if self.transport not in allowed:
+            raise ValueError(f"{self.kind} supports transport {' or '.join(sorted(allowed))}, not {self.transport}")
+        return self
 
 class Catalog(Strict):
     name:str=Field(min_length=1,max_length=80)
@@ -331,7 +350,17 @@ class SensorAssignment(Strict):
     sensor_id:str
 
 @app.get('/health')
-def health(): return {'status':'ok','hardware':'simulated','version':'0.3.0'}
+def health(): return {'status':'ok','hardware':'simulated','version':API_VERSION,'deployment_target':DEPLOYMENT_TARGET}
+
+@app.get('/ready')
+def ready():
+    # Database connectivity check for Azure health probes; no secrets leaked.
+    try:
+        with conn() as db:
+            db.execute('SELECT 1').fetchone()
+        return {'status':'ready'}
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail='Database unavailable')
 
 @app.get('/setup',dependencies=[Depends(auth)])
 def setup():
