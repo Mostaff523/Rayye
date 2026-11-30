@@ -31,7 +31,7 @@ _Last updated: 2026-12-01 (edge cloud client for API v0.4)_
 - **Edge cloud client (API v0.4, `edge/edge/cloud.py`, 2026-12-01):** with `--cloud`, two threads next to the
   heartbeat: **command poller** (`GET /devices/{id}/commands` every 5 s) and **telemetry uploader**
   (`POST .../telemetry/batch` every 10 s, <= 500 records). Offline only - not yet run against the alpha container
-  (needs backend 0.4.0-alpha.4 deployed). `python -m tests.check_cloud` 24/24 pass (fake API client).
+  (backend 0.4.0-alpha.4 is merged, not yet deployed). `python -m tests.check_cloud` 24/24 pass (fake API client).
   - Commands: the poller thread hands each command to the control thread (`Controller.submit_command`);
     the id is stored in the edge SQLite (`commands` table) BEFORE it runs. A command that returns un-ACKed is only
     re-ACKed with its stored result; one found started-without-result (Pi died mid-command) is ACKed `failed`, never re-run.
