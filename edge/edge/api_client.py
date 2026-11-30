@@ -84,3 +84,17 @@ class APIClient:
 
     def get_zones(self):
         return self.request("GET", "/zones")
+
+    # ---- cloud API v0.4 (docs/ARCHITECTURE.md). The two POSTs get no HTTP auto-retry beyond
+    # the one-shot keep-alive retry above; the callers resend at application level instead.
+    def get_commands(self):
+        return self.request("GET", f"/devices/{Config.DEVICE_ID}/commands")
+
+    def ack_command(self, command_id, result, detail=""):
+        return self.request(
+            "POST", f"/devices/{Config.DEVICE_ID}/commands/{command_id}/ack",
+            json={"result": result, "detail": (detail or "")[:500]})
+
+    def post_telemetry_batch(self, records):
+        return self.request(
+            "POST", f"/devices/{Config.DEVICE_ID}/telemetry/batch", json={"records": records})

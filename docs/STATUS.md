@@ -1,6 +1,6 @@
 # Rayye – Status
 
-_Last updated: 2026-12-01_
+_Last updated: 2026-12-01 (edge cloud client for API v0.4)_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
@@ -27,7 +27,23 @@ _Last updated: 2026-12-01_
   the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 never runs yet).
   `python -m tests.check_main` 26/26 pass (virtual time; every run also checks that no valve closed
   with a pump on or < 1 s after a pump stop); live runs pass against the Python sim and the firmware
-  0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: systemd unit, real sensors (ESP32), real MV1, cloud commands.
+  0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: systemd unit, real sensors (ESP32), real MV1.
+- **Edge cloud client (API v0.4, `edge/edge/cloud.py`, 2026-12-01):** with `--cloud`, two threads next to the
+  heartbeat: **command poller** (`GET /devices/{id}/commands` every 5 s) and **telemetry uploader**
+  (`POST .../telemetry/batch` every 10 s, <= 500 records). Offline only - not yet run against the alpha container
+  (needs backend 0.4.0-alpha.4 deployed). `python -m tests.check_cloud` 24/24 pass (fake API client).
+  - Commands: the poller thread hands each command to the control thread (`Controller.submit_command`);
+    the id is stored in the edge SQLite (`commands` table) BEFORE it runs. A command that returns un-ACKed is only
+    re-ACKed with its stored result; one found started-without-result (Pi died mid-command) is ACKed `failed`, never re-run.
+    ACK 404/409 = stop re-sending. `water_zone` = commanded run (duration_s, source; ignores wet soil, but tank-empty/rain/
+    lockout/no-flow/interlocks still decide; ACK `done` = run started, not finished; > Pi `max_run_s` 600 s -> `rejected`).
+    `stop_all` = stop run + manual outputs in the safe order. `set_actuator` = timed manual output for SV1-4 / P2 only
+    (hard interlocks checked; **P1 and MV1 are refused** - they only run inside a zone run). `reset_lockout` clears it.
+  - Telemetry: controller writes records to the SQLite `outbox` (soil_moisture, tank_level, flow every 30 s;
+    actuator_state on change incl. MV1; every event, lockout carries `alert: actuator_failure`). Ids `<edge uuid>-<row id>`
+    (uuid in settings, created once). Rows are marked synced only after HTTP 200; `rejected` ids are settled + logged;
+    a 422 halves the batch until the poison record is isolated and dropped. No HTTP retry of POSTs added.
+    Tank ids sent: `tank-water`, `tank-fert`; node ids `esp32-1/2`. `litres_total` counts since edge start.
 - **Firmware:** Mega 0.3.0 – serial protocol **PROTO=2** (`docs/SERIAL_PROTOCOL.md`): adds the safe
   shutdown order (pumps OFF → 1 s → valves → master) for ALLOFF, watchdog and max-ON.
   Compiles with arduino-cli (6.7 KB flash); host test 80/80 pass; `tools/bench_test.py` passes

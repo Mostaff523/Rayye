@@ -1,0 +1,515 @@
+"""Offline checks for edge/cloud.py (command poller + telemetry uploader) and the
+cloud-command handling in edge/main.py. No network: FakeCloud stands in for APIClient.
+
+    python -m tests.check_cloud
+
+Controller tests run in virtual time (FakeClock) against the Python Mega simulator; the
+poller is driven from the controller's hook, i.e. on the "control thread", with
+execute = controller.execute_command (the threaded hand-off has its own test).
+"""
+
+import logging
+import threading
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from edge.cloud import CommandPoller, TelemetryUploader
+from edge.main import Settings
+from edge.storage import Storage
+from tests.check_main import events, make, names, run, sets
+
+
+# ------------------------------------------------------------------ fake cloud
+def reply(status=200, data=None):
+    ok = 200 <= status < 300
+    return {"success": ok, "status_code": status, "data": data, "error": None if ok else f"HTTP {status}"}
+
+
+class FakeCloud:
+    """APIClient stand-in. Commands stay listed until ACKed (like the real backend)."""
+
+    def __init__(self):
+        self.commands = []          # dicts as the cloud returns them
+        self.acked = set()
+        self.acks = []              # (id, result, detail) of every ACK POST received
+        self.ack_status = 200       # what the ACK POST answers
+        self.get_status = 200
+        self.batches = []           # list of record lists, every POST received
+        self.batch_reply = None     # callable(records) -> reply dict; default: accept all
+        self.seen_ids = set()
+
+    def get_commands(self):
+        if self.get_status != 200:
+            return reply(self.get_status)
+        return reply(200, {"commands": [c for c in self.commands if not isinstance(c, dict) or c["id"] not in self.acked],
+                           "server_time": 0})
+
+    def ack_command(self, cid, result, detail=""):
+        self.acks.append((cid, result, detail))
+        if self.ack_status == 200:
+            self.acked.add(cid)
+        return reply(self.ack_status, {"id": cid})
+
+    def post_telemetry_batch(self, records):
+        self.batches.append(list(records))
+        if self.batch_reply:
+            return self.batch_reply(records)
+        new = [r for r in records if r["id"] not in self.seen_ids]
+        self.seen_ids.update(r["id"] for r in records)
+        return reply(200, {"accepted": len(new), "duplicates": len(records) - len(new),
+                           "rejected": [], "received_at": 0})
+
+
+def cmd(cid, ctype, **args):
+    return {"id": cid, "device_id": "rayyeport", "type": ctype, "args": args, "status": "queued"}
+
+
+def storage_at(folder, name="s"):
+    return Storage(Path(folder) / f"{name}.db")
+
+
+# ------------------------------------------------------------------ poller
+def t_exactly_once(folder):
+    storage, cloud, ran = storage_at(folder), FakeCloud(), []
+    poller = CommandPoller(cloud, storage, lambda c: (ran.append(c["id"]), ("done", "ok"))[1])
+    cloud.commands = [cmd(1, "stop_all")]
+    cloud.ack_status = 500                      # ACK lost: the command stays listed
+    assert poller.poll_once() == 1
+    assert ran == [1] and cloud.acks == [(1, "done", "ok")]
+    assert storage.get_command(1)["acked"] == 0
+    for _ in range(3):                          # comes back un-ACKed on every poll
+        poller.poll_once()
+    assert ran == [1], f"executed more than once: {ran}"
+    assert cloud.acks == [(1, "done", "ok")] * 4, "re-ACKed with the stored result each poll"
+    cloud.ack_status = 200
+    poller.poll_once()
+    assert ran == [1] and storage.get_command(1)["acked"] == 1
+    n = len(cloud.acks)
+    cloud.commands = [cmd(1, "stop_all")]       # cloud still lists it (race after the ACK): silence
+    poller.poll_once()
+    assert len(cloud.acks) == n and ran == [1]
+
+
+def t_survives_restart(folder):
+    # Same command seen by a NEW poller + NEW Storage object on the same file (Pi restart).
+    cloud, ran = FakeCloud(), []
+    first = CommandPoller(cloud, storage_at(folder), lambda c: (ran.append(c["id"]), ("rejected", "lockout"))[1])
+    cloud.commands = [cmd(5, "water_zone", zone_id=1, duration_s=60)]
+    cloud.ack_status = 503
+    first.poll_once()
+    second = CommandPoller(cloud, storage_at(folder), lambda c: (ran.append(c["id"]), ("done", "x"))[1])
+    cloud.ack_status = 200
+    second.poll_once()
+    assert ran == [5], ran
+    assert cloud.acks[-1] == (5, "rejected", "lockout"), "the original result is re-sent, not a new one"
+
+
+def t_died_mid_command(folder):
+    # Row written (command started) but no result: the Pi died. ACK failed, never execute.
+    storage, cloud, ran = storage_at(folder), FakeCloud(), []
+    storage.begin_command(9, "water_zone")
+    poller = CommandPoller(cloud, storage, lambda c: (ran.append(c["id"]), ("done", ""))[1])
+    cloud.commands = [cmd(9, "water_zone", zone_id=1, duration_s=60)]
+    poller.poll_once()
+    assert ran == []
+    assert cloud.acks[-1][:2] == (9, "failed") and "not re-executed" in cloud.acks[-1][2]
+
+
+def t_executor_crash_and_bad_result(folder):
+    storage, cloud = storage_at(folder), FakeCloud()
+
+    def execute(c):
+        if c["id"] == 1:
+            raise RuntimeError("boom")
+        return "banana", "x"
+    poller = CommandPoller(cloud, storage, execute)
+    cloud.commands = [cmd(1, "stop_all"), cmd(2, "stop_all"), {"id": None}, "junk"]
+    assert poller.poll_once() == 4
+    assert cloud.acks[0][:2] == (1, "failed") and "boom" in cloud.acks[0][2]
+    assert cloud.acks[1][:2] == (2, "failed"), "an invalid result becomes failed"
+    assert len(cloud.acks) == 2
+
+
+def t_poll_errors_and_ack_refusal(folder):
+    storage, cloud, ran = storage_at(folder), FakeCloud(), []
+    poller = CommandPoller(cloud, storage, lambda c: (ran.append(c["id"]), ("done", ""))[1])
+    cloud.get_status = 503
+    assert poller.poll_once() == 0 and ran == []
+    cloud.get_status = 200
+    cloud.commands = [cmd(3, "stop_all")]
+    cloud.ack_status = 409                      # cloud holds another result / not ours: stop re-sending
+    poller.poll_once()
+    assert storage.get_command(3)["acked"] == 1
+    n = len(cloud.acks)
+    poller.poll_once()
+    assert len(cloud.acks) == n and ran == [3]
+
+
+def t_submit_timeout_never_runs_later(folder):
+    # Nobody ticks the controller: the poller thread gets "failed", and the command is dropped.
+    clock, c, mega, world, storage = make(folder)
+    result = c.submit_command(cmd(1, "stop_all"), timeout_s=0.05)
+    assert result[0] == "failed", result
+    c._run_commands()                           # control thread wakes up later
+    assert c._commands.empty()
+
+
+def t_submit_threaded(folder):
+    # Real hand-off: poller thread blocks in submit_command while the control thread ticks.
+    clock, c, mega, world, storage = make(folder)
+    out = []
+    t = threading.Thread(target=lambda: out.append(c.submit_command(cmd(1, "reset_lockout"), 5.0)))
+    t.start()
+    while t.is_alive():
+        c.tick()
+        t.join(0.01)
+    assert out == [("done", "no lockout was set")], out
+
+
+# ------------------------------------------------------------------ commands on the controller
+def drive(folder, plan, seconds, name="t", **kwargs):
+    """plan: {virtual time since start: command}. Commands go through a CommandPoller + FakeCloud
+    exactly as in production, executed from the control loop's hook."""
+    clock, c, mega, world, storage = make(folder, name=name, **kwargs)
+    cloud = FakeCloud()
+    poller = CommandPoller(cloud, storage, c.execute_command)
+    t0 = clock.now()
+    pending = dict(plan)
+
+    def hook(controller):
+        due = [t for t in pending if clock.now() - t0 >= t]
+        for t in due:
+            cloud.commands.append(pending.pop(t))
+        if due or cloud.commands:
+            poller.poll_once()
+    c.run(duration=seconds, hook=hook)
+    assert world.breaches == [], world.breaches
+    return clock, c, mega, world, storage, cloud
+
+
+def acks(cloud):
+    return {a[0]: a for a in cloud.acks}
+
+
+DRY_NONE = {"moisture": {"SM1A": 80.0, "SM1B": 80.0, "SM2A": 80.0, "SM2B": 80.0}}
+
+
+def t_water_zone(folder):
+    # Zones are wet (no automatic run); the cloud asks for 20 s on zone 2 from the fert tank.
+    clock, c, mega, world, storage, cloud = drive(
+        folder, {1: cmd(1, "water_zone", zone_id=2, duration_s=20, source="fert")}, 40,
+        tanks={"water": 100.0, "fert": 100.0}, speed=1.0, **DRY_NONE)
+    n = names(mega)
+    assert n[:3] == ["SV2 1", "SV4 1", "P1 1"], n
+    assert acks(cloud)[1][1] == "done" and "run started" in acks(cloud)[1][2]
+    t = {x: t for t, x in sets(mega)}
+    run_s = t["P1 0"] - t["P1 1"]
+    assert 19.0 <= run_s <= 22.0, f"P1 ran {run_s:.1f} s for a 20 s command"
+    assert c.phase == "idle" and not mega.any_on and c.lockout is None
+    assert any("commanded duration reached" in e for e in events(storage))
+    assert len([a for a in cloud.acks if a[0] == 1]) == 1
+
+
+def t_water_zone_rejections(folder):
+    plan = {1: cmd(1, "water_zone", zone_id=9, duration_s=10),                  # unknown zone
+            2: cmd(2, "water_zone", zone_id=1, duration_s=5000),                # over the Pi limit
+            3: cmd(3, "water_zone", zone_id=1, duration_s=60),                  # ok
+            5: cmd(4, "water_zone", zone_id=2, duration_s=60)}                  # busy
+    clock, c, mega, world, storage, cloud = drive(folder, plan, 12, **DRY_NONE)
+    a = acks(cloud)
+    assert a[1][1] == "rejected" and "unknown zone" in a[1][2]
+    assert a[2][1] == "rejected" and "run limit" in a[2][2]
+    assert a[3][1] == "done"
+    assert a[4][1] == "rejected" and "already in progress" in a[4][2]
+    assert "SV4 1" not in names(mega)
+
+
+def t_water_zone_interlocks_still_decide(folder):
+    # Tank empty / rain / lockout / link down -> rejected, nothing switched.
+    for tanks, rain, lock, expect in (({"water": 5.0, "fert": 80.0}, False, None, "empty"),
+                                      (None, True, None, "rain"),
+                                      (None, False, "test lockout", "lockout")):
+        clock, c, mega, world, storage = make(folder, name=f"i{expect}", tanks=tanks, **DRY_NONE)
+        world.rain = rain
+        if lock:
+            c.set_lockout(lock)
+        c.tick()
+        result, detail = c.execute_command(cmd(1, "water_zone", zone_id=1, duration_s=30))
+        assert result == "rejected" and expect in detail, (result, detail)
+        assert c.phase == "idle" and "SV1 1" not in names(mega)
+
+
+def t_manual_run_ignores_wet_but_not_noflow(folder):
+    full = dict(tanks={"water": 100.0, "fert": 100.0}, speed=1.0, **DRY_NONE)
+    # Soil is wet, but a commanded run goes on until its time is up ...
+    clock, c, mega, world, storage, cloud = drive(
+        folder, {1: cmd(1, "water_zone", zone_id=1, duration_s=30)}, 20, **full)
+    assert c.phase == "running" and "P1 1" in names(mega) and c.lockout is None
+    # ... while the safety stops still end it (blocked pipe -> lockout).
+    from edge.main import ScenarioHook
+    clock, c, mega, world, storage = make(folder, name="nf", **full)
+    hook, sent = ScenarioHook("noflow", clock, mega=mega, world=world), []
+
+    def both(ctl):
+        if not sent:
+            sent.append(ctl.execute_command(cmd(1, "water_zone", zone_id=1, duration_s=120)))
+        hook(ctl)
+    c.run(duration=40, hook=both)
+    assert sent[0][0] == "done"
+    assert c.lockout and "no flow" in c.lockout, c.lockout
+    assert not mega.any_on
+
+
+def t_stop_all(folder):
+    plan = {1: cmd(1, "water_zone", zone_id=1, duration_s=300), 12: cmd(2, "stop_all"),
+            30: cmd(3, "stop_all")}
+    clock, c, mega, world, storage, cloud = drive(folder, plan, 40, **DRY_NONE)
+    a = acks(cloud)
+    assert a[1][1] == "done" and a[2][1] == "done" and "stopping zone 1 run" in a[2][2], a
+    assert a[3][1] == "done" and "nothing was running" in a[3][2]
+    n = names(mega)
+    assert n.index("P1 0") < n.index("SV3 0"), "safe order: pump before valves"
+    assert c.phase == "idle" and not mega.any_on and c.mv1.state == "closed" and c.lockout is None
+    # a command-ended run is not followed by a soak period
+    assert c.last_run_end.get("1") is None
+
+
+def t_set_actuator(folder):
+    plan = {1: cmd(1, "set_actuator", actuator="SV3", on=True, duration_s=10),
+            2: cmd(2, "set_actuator", actuator="SV4", on=True, duration_s=10),
+            3: cmd(3, "set_actuator", actuator="P1", on=True, duration_s=10),
+            4: cmd(4, "set_actuator", actuator="SV2", on=True, duration_s=10),
+            5: cmd(5, "set_actuator", actuator="MV1", on=True, duration_s=10),
+            6: cmd(6, "set_actuator", actuator="SV9", on=True, duration_s=10),
+            7: cmd(7, "set_actuator", actuator="SV1", on=True, duration_s=10),
+            8: cmd(8, "set_actuator", actuator="SV4", on=False),
+            9: cmd(9, "water_zone", zone_id=1, duration_s=30)}
+    clock, c, mega, world, storage, cloud = drive(folder, plan, 25, **DRY_NONE)
+    a = acks(cloud)
+    assert a[1][1] == "done" and a[2][1] == "done" and a[4][1] == "done", a
+    assert a[7][1] == "rejected" and "interlock" in a[7][2], "SV1 while SV2 is on"
+    assert a[3][1] == "rejected" and "water_zone" in a[3][2]
+    assert a[5][1] == "rejected" and a[6][1] == "rejected"
+    assert a[9][1] == "rejected" and "manual outputs" in a[9][2]
+    n = names(mega)
+    assert "P1 1" not in n
+    assert c.manual == {} and not mega.any_on, "all manual outputs timed out"
+
+
+def t_set_actuator_interlock(folder):
+    clock, c, mega, world, storage = make(folder, **DRY_NONE)
+    c.tick()
+    assert c.execute_command(cmd(1, "set_actuator", actuator="SV1", on=True, duration_s=30))[0] == "done"
+    for _ in range(15):                          # let the Mega report SV1 ON
+        c.tick()
+        clock.sleep(c.s.tick_s)
+    assert c.link.state["SV1"]
+    result, detail = c.execute_command(cmd(2, "set_actuator", actuator="SV2", on=True, duration_s=30))
+    assert result == "rejected" and "interlock" in detail, (result, detail)
+    assert c.execute_command(cmd(3, "set_actuator", actuator="SV1", on=False))[0] == "done"
+
+
+def t_reset_lockout(folder):
+    clock, c, mega, world, storage, cloud = drive(folder, {5: cmd(1, "reset_lockout")}, 10, **DRY_NONE)
+    assert acks(cloud)[1][:2] == (1, "done")
+    clock, c, mega, world, storage = make(folder, name="lk", **DRY_NONE)
+    c.tick()
+    c.set_lockout("no flow")
+    assert c.execute_command(cmd(2, "reset_lockout")) == ("done", "lockout cleared (was: no flow)")
+    assert c.lockout is None and storage.get_setting("controller_lockout") is None
+    # while locked out, outputs stay refused
+    c.set_lockout("again")
+    assert c.execute_command(cmd(3, "set_actuator", actuator="SV3", on=True, duration_s=5))[0] == "rejected"
+    assert c.execute_command(cmd(4, "bogus"))[0] == "rejected"
+
+
+# ------------------------------------------------------------------ telemetry
+def t_records_queued(folder):
+    clock, c, mega, world, storage = make(folder)       # zone 1 dry: an automatic run happens
+    run(c, clock, 40, world=world)
+    rows = storage.get_pending_records(10000)
+    kinds = {r["kind"] for r in rows}
+    assert {"soil_moisture", "tank_level", "flow", "actuator_state", "event"} <= kinds, kinds
+    soil = [r["data"] for r in rows if r["kind"] == "soil_moisture"]
+    assert {d["sensor_id"] for d in soil} == {"SM1A", "SM1B", "SM2A", "SM2B"}
+    assert all(d["node_id"] in ("esp32-1", "esp32-2") and d["zone_id"] in (1, 2) for d in soil)
+    assert {r["data"]["sensor_id"] for r in rows if r["kind"] == "tank_level"} == {"tank-water", "tank-fert"}
+    states = [(r["data"]["actuator"], r["data"]["on"]) for r in rows if r["kind"] == "actuator_state"]
+    assert ("P1", True) in states and ("P1", False) in states and ("MV1", True) in states
+    assert states.count(("P1", True)) == 1, "state records are written on change only"
+    assert any(r["kind"] == "event" and r["data"]["severity"] == "info" for r in rows)
+    ids = [r["id"] for r in rows]
+    assert ids == sorted(set(ids))
+    # every record has only fields the cloud's strict schema knows
+    allowed = {"soil_moisture": {"zone_id", "node_id", "sensor_id", "value"},
+               "tank_level": {"sensor_id", "value"}, "flow": {"lpm", "litres_total"},
+               "actuator_state": {"actuator", "on"}, "event": {"severity", "message", "alert", "zone_id"}}
+    for r in rows:
+        assert set(r["data"]) <= allowed[r["kind"]], r
+
+
+def t_lockout_event_has_alert(folder):
+    clock, c, mega, world, storage = make(folder)
+    c.tick()
+    c.set_lockout("no flow")
+    ev = [r for r in storage.get_pending_records(1000) if r["kind"] == "event" and "LOCKOUT" in r["data"]["message"]]
+    assert ev and ev[0]["data"]["severity"] == "critical" and ev[0]["data"]["alert"] == "actuator_failure"
+
+
+def fill(storage, n, kind="tank_level"):
+    for i in range(n):
+        storage.enqueue_record(kind, {"sensor_id": "tank-water", "value": 50.0}, 1_800_000_000.0 + i)
+
+
+def t_upload_ok(folder):
+    storage, cloud = storage_at(folder), FakeCloud()
+    fill(storage, 3)
+    up = TelemetryUploader(cloud, storage)
+    assert up.upload_once() == 3
+    batch = cloud.batches[0]
+    uuid = storage.edge_uuid()
+    assert [r["id"] for r in batch] == [f"{uuid}-{i}" for i in (1, 2, 3)]
+    assert all(r["kind"] == "tank_level" and r["sensor_id"] == "tank-water" and "at" in r for r in batch)
+    assert storage.get_pending_records() == []
+    assert up.upload_once() == 0 and len(cloud.batches) == 1, "nothing pending, nothing sent"
+    assert storage.edge_uuid() == uuid and Storage(Path(folder) / "s.db").edge_uuid() == uuid, "uuid stored once"
+    other = storage_at(folder, "other")
+    assert other.edge_uuid() != uuid, "a rebuilt DB gets a new uuid"
+
+
+def t_upload_failure_resends(folder):
+    storage, cloud = storage_at(folder), FakeCloud()
+    fill(storage, 4)
+    up = TelemetryUploader(cloud, storage)
+    for status in (500, 503, None):
+        cloud.batch_reply = (lambda r, s=status: {"success": False, "status_code": s, "data": None, "error": "x"})
+        assert up.upload_once() == 0
+        assert len(storage.get_pending_records()) == 4, "not marked synced without a 200"
+    cloud.batch_reply = None
+    assert up.upload_once() == 4
+    assert [r["id"] for r in cloud.batches[0]] == [r["id"] for r in cloud.batches[-1]], "same ids resent"
+    assert storage.get_pending_records() == []
+
+
+def t_upload_rejected(folder):
+    storage, cloud = storage_at(folder), FakeCloud()
+    fill(storage, 4)
+    up = TelemetryUploader(cloud, storage)
+    bad = up.record_id(2)
+    cloud.batch_reply = lambda recs: reply(200, {"accepted": 3, "duplicates": 0,
+                                                 "rejected": [{"id": bad, "error": "unknown zone 9"}],
+                                                 "received_at": 0})
+    assert up.upload_once() == 4
+    assert storage.get_pending_records() == [], "rejected ids are done too (never resent)"
+    with storage.connect() as db:
+        status = {r["id"]: r["status"] for r in db.execute("SELECT id, status FROM outbox")}
+    assert status == {1: 1, 2: 2, 3: 1, 4: 1}
+    assert any("unknown zone 9" in e for e in events(storage))
+    assert up.upload_once() == 0
+
+
+def t_upload_batches_of_500(folder):
+    storage, cloud = storage_at(folder), FakeCloud()
+    fill(storage, 1201)
+    up = TelemetryUploader(cloud, storage)
+    sizes = []
+    while up.upload_once():
+        sizes.append(len(cloud.batches[-1]))
+    assert sizes == [500, 500, 201], sizes
+    assert len({r["id"] for b in cloud.batches for r in b}) == 1201
+
+
+def t_upload_422_isolates_bad_record(folder):
+    storage, cloud = storage_at(folder), FakeCloud()
+    fill(storage, 8)
+    up = TelemetryUploader(cloud, storage)
+    poison = up.record_id(6)
+    cloud.batch_reply = lambda recs: (reply(422) if any(r["id"] == poison for r in recs)
+                                      else reply(200, {"accepted": len(recs), "duplicates": 0, "rejected": []}))
+    for _ in range(40):
+        if not storage.get_pending_records():
+            break
+        up.upload_once()
+    assert storage.get_pending_records() == [], "good records got through, the poison one was dropped"
+    with storage.connect() as db:
+        status = {r["id"]: r["status"] for r in db.execute("SELECT id, status FROM outbox")}
+    assert status[6] == 2 and all(v == 1 for k, v in status.items() if k != 6), status
+    assert up.limit == up.MAX_BATCH
+
+
+def t_outbox_prune(folder):
+    storage = storage_at(folder)
+    storage.enqueue_record("tank_level", {"sensor_id": "t", "value": 1.0}, 1.0)        # old, synced below
+    storage.enqueue_record("tank_level", {"sensor_id": "t", "value": 1.0}, 1.0)        # old, still pending
+    storage.mark_records([1], 1)
+    storage.prune_outbox()
+    with storage.connect() as db:
+        left = [r["id"] for r in db.execute("SELECT id FROM outbox")]
+    assert left == [2], "only old settled rows are pruned"
+
+
+def t_end_to_end(folder):
+    # Controller run -> outbox -> uploader -> fake cloud, with the cloud failing half the time.
+    clock, c, mega, world, storage = make(folder)
+    cloud = FakeCloud()
+    up = TelemetryUploader(cloud, storage)
+    flaky = {"n": 0}
+
+    def reply_flaky(recs):
+        flaky["n"] += 1
+        if flaky["n"] % 2:
+            return reply(503)
+        new = [r for r in recs if r["id"] not in cloud.seen_ids]
+        cloud.seen_ids.update(r["id"] for r in recs)
+        return reply(200, {"accepted": len(new), "duplicates": len(recs) - len(new), "rejected": []})
+    cloud.batch_reply = reply_flaky
+    run(c, clock, 40, world=world)
+    for _ in range(10):
+        up.upload_once()
+    assert storage.get_pending_records() == []
+    with storage.connect() as db:
+        total = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+    assert len(cloud.seen_ids) == total, "every record arrived exactly once"
+
+
+TESTS = [
+    ("Command comes back un-ACKed: only re-ACKed, never executed twice", t_exactly_once),
+    ("Pi restart between polls: same stored result is re-ACKed", t_survives_restart),
+    ("Command found started-without-result (Pi died): ACK failed, no re-run", t_died_mid_command),
+    ("Executor crash / bad result / malformed commands", t_executor_crash_and_bad_result),
+    ("Poll error, ACK refused (409)", t_poll_errors_and_ack_refusal),
+    ("submit_command timeout: command never runs later", t_submit_timeout_never_runs_later),
+    ("submit_command hand-off from another thread", t_submit_threaded),
+    ("water_zone: runs the commanded zone, source and duration", t_water_zone),
+    ("water_zone: unknown zone, over the limit, busy -> rejected", t_water_zone_rejections),
+    ("water_zone: tank empty / rain / lockout still decide", t_water_zone_interlocks_still_decide),
+    ("Commanded run ignores wet soil but not the no-flow stop", t_manual_run_ignores_wet_but_not_noflow),
+    ("stop_all: safe order, no soak, idempotent", t_stop_all),
+    ("set_actuator: timed manual outputs, P1/MV1/unknown refused", t_set_actuator),
+    ("set_actuator: hard interlock (SV1+SV2) refused", t_set_actuator_interlock),
+    ("reset_lockout + commands during lockout", t_reset_lockout),
+    ("Controller queues soil/tank/flow/actuator/event records", t_records_queued),
+    ("Lockout event carries the actuator_failure alert", t_lockout_event_has_alert),
+    ("Upload: ids <uuid>-<row>, marked synced after 200", t_upload_ok),
+    ("Upload: failures keep rows, same ids resent", t_upload_failure_resends),
+    ("Upload: rejected ids are settled and logged", t_upload_rejected),
+    ("Upload: 500 records per batch", t_upload_batches_of_500),
+    ("Upload: 422 isolates the poison record", t_upload_422_isolates_bad_record),
+    ("Outbox prune keeps pending rows", t_outbox_prune),
+    ("End to end with a flaky cloud: every record exactly once", t_end_to_end),
+]
+
+
+def main():
+    logging.basicConfig(level=logging.CRITICAL + 1)
+    print("RAYYE - CLOUD (v0.4) DIAGNOSTICS")
+    for i, (title, fn) in enumerate(TESTS, 1):
+        print(f"\nTest {i}: {title}")
+        with TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            fn(folder)
+        print("PASSED")
+    print(f"\nALL {len(TESTS)} CLOUD TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()

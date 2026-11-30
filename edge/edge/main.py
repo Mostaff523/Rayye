@@ -37,9 +37,11 @@ import argparse
 import logging
 import signal
 import sys
+import queue
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -223,19 +225,28 @@ class Controller:
         self._stop = threading.Event()
         self.started_at = clock.now()
 
+        # Cloud commands (docs/ARCHITECTURE.md "Cloud API v0.4"): the poller thread queues them,
+        # the control thread executes them in tick().
+        self._commands = queue.Queue()
+        self.manual = {}               # set_actuator test outputs: name -> deadline (clock time)
+        self.manual_s = None           # water_zone run: commanded duration (None = automatic run)
+        self._reported = {}            # last actuator states put in the cloud outbox
+        self._last_pulses = None
+        self.litres_total = 0.0        # since this edge process started
+
         if self.lockout:
             log.critical("LOCKED OUT: %s - no watering until reset (--reset-lockout)", self.lockout)
 
     # ------------------------------------------------------------ events/alerts
-    def event(self, severity, message):
+    def event(self, severity, message, alert=None):
         getattr(log, {"critical": "critical", "warning": "warning"}.get(severity, "info"))(message)
-        self.storage.log_event(severity, message)
+        self.storage.log_event(severity, message, alert=alert)
 
     def set_lockout(self, reason):
         if not self.lockout:
             self.lockout = reason
             self.storage.set_setting("controller_lockout", reason)
-            self.event("critical", f"LOCKOUT: {reason}")
+            self.event("critical", f"LOCKOUT: {reason}", alert="actuator_failure")
         if self.phase in ("opening", "running"):
             self._stop_run(f"lockout: {reason}")
         if self.link.ready:
@@ -270,6 +281,7 @@ class Controller:
 
     def tick(self):
         now = self.clock.now()
+        self._run_commands()
 
         if not self.link.ready:
             if self.phase in ("opening", "running"):
@@ -295,6 +307,7 @@ class Controller:
         self.mv1.poll(self.s.mv1_timeout_s)
         self._track_flow(self.clock.now())
         self._check_interlocks()
+        self._manual_tick(self.clock.now())
         self._decide(self.clock.now())
 
         try:
@@ -309,6 +322,8 @@ class Controller:
         if now >= self._next_telemetry:
             self._next_telemetry = now + self.s.telemetry_s
             self.storage.save_telemetry(Config.DEVICE_ID, self.snapshot(), simulated=self.simulated)
+            self._queue_cloud_records()
+        self._report_actuators()
         if now >= self._next_print:
             self._next_print = now + self.s.print_s
             print(self.status_line(), flush=True)
@@ -414,8 +429,9 @@ class Controller:
                 continue                   # pumps first, then 1 s, then valves
             if on and (self.lockout or name in self.link.latched):
                 continue
-            if on and name != REFILL_PUMP and self.phase not in ("opening", "running"):
-                continue                   # only an active run may switch the water path ON
+            if (on and name != REFILL_PUMP and name not in self.manual
+                    and self.phase not in ("opening", "running")):
+                continue                   # only an active run (or a cloud set_actuator test) may switch ON
             if on and name == PUMP and not self._pump_allowed():
                 continue
             if on and check_switch_on(self.link.state, self.mv1.state == "open", name):
@@ -450,6 +466,186 @@ class Controller:
             except LinkDown:
                 pass
             self.set_lockout("interlock: " + "; ".join(broken))
+
+    # --------------------------------------------------------- cloud commands
+    def submit_command(self, command, timeout_s=15.0):
+        """Called from the cloud poller thread. Hands the command to the control thread and
+        waits for its (result, detail). Never executes anything itself."""
+        future = Future()
+        self._commands.put((command, future))
+        try:
+            return future.result(timeout_s)
+        except FutureTimeout:
+            if future.cancel():            # control loop never picked it up: it will not run later
+                return "failed", "control loop busy or stopped; command not executed"
+            return future.result()         # it is running right now - wait for the verdict
+
+    def _run_commands(self):
+        while True:
+            try:
+                command, future = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(self.execute_command(command))
+            except Exception as error:  # noqa: BLE001 - report, never crash the control loop
+                log.exception("Command %s crashed", command.get("id"))
+                future.set_result(("failed", f"edge error: {error}"))
+
+    def execute_command(self, command):
+        """Control thread only. Returns (result, detail). Interlocks and every safety stop
+        still apply: a command can ask, it cannot override."""
+        args = command.get("args") or {}
+        ctype = command.get("type")
+        if ctype == "stop_all":
+            return self._cmd_stop_all()
+        if ctype == "reset_lockout":
+            if not self.lockout:
+                return "done", "no lockout was set"
+            old = self.lockout
+            self.reset_lockout()
+            return "done", f"lockout cleared (was: {old})"
+        if ctype == "water_zone":
+            return self._cmd_water_zone(args)
+        if ctype == "set_actuator":
+            return self._cmd_set_actuator(args)
+        return "rejected", f"unknown command type {ctype!r}"
+
+    def _cmd_stop_all(self):
+        stopped = []
+        if self.phase in ("opening", "running"):
+            stopped.append(f"zone {self.zone} run")
+            self._stop_run("cloud stop_all", soak=False)
+        if self.manual:
+            stopped.append("manual outputs " + ",".join(sorted(self.manual)))
+            for name in self.manual:
+                self.wanted[name] = False
+            self.manual.clear()
+        if not stopped:
+            return "done", "nothing was running" + (f" (phase: {self.phase})" if self.phase != "idle" else "")
+        return "done", "stopping " + " and ".join(stopped) + " (safe shutdown order)"
+
+    def _cmd_water_zone(self, args):
+        zone, source = str(args.get("zone_id")), args.get("source", "water")
+        duration = args.get("duration_s")
+        if zone not in self.zones:
+            return "rejected", f"unknown zone {zone}"
+        if source not in SOURCE_VALVES:
+            return "rejected", f"unknown source {source!r}"
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            return "rejected", "duration_s missing"
+        if duration > self.s.max_run_s:
+            return "rejected", f"duration {duration:.0f} s exceeds the Pi run limit {self.s.max_run_s:.0f} s"
+        busy = self._cmd_busy()
+        if busy:
+            return "rejected", busy
+        reason = self._inhibit(source)
+        if reason:
+            return "rejected", reason
+        self._start_run(zone, self.clock.now(), source=source, manual_s=float(duration))
+        return "done", f"run started: zone {zone}, {source} tank, {duration:.0f} s"
+
+    def _cmd_busy(self):
+        if self.phase != "idle":
+            return f"a run is already in progress (zone {self.zone}, {self.phase}); stop_all first"
+        if self.manual:
+            return "manual outputs are on (" + ",".join(sorted(self.manual)) + "); stop_all first"
+        if self.mv1.failed:
+            return f"MV1 failed: {self.mv1.failed}"
+        if self.mv1.busy:
+            return "MV1 is moving"
+        if self.link.ready and self.link.stopping:
+            return "Mega is running a safe shutdown; try again in a moment"
+        return None
+
+    MANUAL_OUTPUTS = ("SV1", "SV2", "SV3", "SV4", "P2")
+
+    def _cmd_set_actuator(self, args):
+        name, on, duration = args.get("actuator"), bool(args.get("on")), args.get("duration_s")
+        if name == PUMP:
+            return "rejected", "P1 only runs inside a zone run (use water_zone)"
+        if name == "MV1":
+            return "rejected", "MV1 is driven by zone runs only"
+        if name not in self.MANUAL_OUTPUTS:
+            return "rejected", f"unknown or unsupported actuator {name!r}"
+        if not on:
+            if name in self.manual:
+                del self.manual[name]
+                self.wanted[name] = False
+                return "done", f"{name} off"
+            if self.phase != "idle" and name != REFILL_PUMP:
+                return "rejected", f"{name} belongs to the active run; use stop_all"
+            self.wanted[name] = False
+            return "done", f"{name} off"
+        if not isinstance(duration, (int, float)) or duration <= 0:
+            return "rejected", "duration_s required when on"
+        if duration > self.s.max_run_s:
+            return "rejected", f"duration {duration:.0f} s exceeds the Pi limit {self.s.max_run_s:.0f} s"
+        if self.lockout:
+            return "rejected", f"lockout: {self.lockout}"
+        if not self.link.ready:
+            return "rejected", "Mega link down"
+        if self.phase != "idle":
+            return "rejected", f"a run is in progress (zone {self.zone}); stop_all first"
+        if self.link.stopping:
+            return "rejected", "Mega is running a safe shutdown; try again in a moment"
+        if name in self.link.latched:
+            return "rejected", f"{name} is latched off by the Mega (max-ON cap)"
+        reason = check_switch_on(self.link.state, self.mv1.state == "open", name)
+        if reason:
+            return "rejected", f"interlock: {reason}"
+        self.manual[name] = self.clock.now() + float(duration)
+        self.wanted[name] = True
+        self._schedule_status()
+        return "done", f"{name} on for {duration:.0f} s"
+
+    def _manual_tick(self, now):
+        if not self.manual:
+            return
+        if self.lockout or not self.link.ready:
+            expired = list(self.manual)
+        else:
+            expired = [n for n, deadline in self.manual.items() if now >= deadline]
+        for name in expired:
+            del self.manual[name]
+            self.wanted[name] = False
+            self.event("info", f"Manual {name}: off ({'lockout / link' if self.lockout or not self.link.ready else 'time up'})")
+
+    # ----------------------------------------------------- cloud telemetry
+    def _queue_cloud_records(self):
+        """Put one snapshot into the outbox (uploaded by edge.cloud.TelemetryUploader)."""
+        put, now = self.storage.enqueue_record, time.time()
+        pct = lambda v: min(100.0, max(0.0, float(v)))
+        for z in self.zones.values():
+            for sensor in z.sensors:
+                value = self.sensors.get("soil_moisture", {}).get(sensor)
+                if value is not None:
+                    put("soil_moisture", {"zone_id": int(z.name), "node_id": f"esp32-{z.name}",
+                                          "sensor_id": sensor, "value": pct(value)}, now)
+        for tank, level in self.sensors.get("tank_pct", {}).items():
+            if level is not None:
+                put("tank_level", {"sensor_id": f"tank-{tank}", "value": pct(level)}, now)
+        pulses = self.link.flow_pulses
+        if self.link.ready and pulses is not None:
+            if self._last_pulses is not None:
+                step = pulses - self._last_pulses if pulses >= self._last_pulses else pulses   # counter reset
+                self.litres_total += step / self.s.pulses_per_litre
+            self._last_pulses = pulses
+            put("flow", {"lpm": round(min(1000.0, max(0.0, self.flow_lpm)), 2),
+                         "litres_total": round(self.litres_total, 2)}, now)
+
+    def _report_actuators(self):
+        """Queue an actuator_state record whenever an output (or MV1) changes."""
+        if not self.link.ready:
+            return
+        states = {name: bool(self.link.state[name]) for name in OUTPUTS}
+        states["MV1"] = self.mv1.state == "open"
+        for name, on in states.items():
+            if self._reported.get(name) != on:
+                self.storage.enqueue_record("actuator_state", {"actuator": name, "on": on}, time.time())
+                self._reported[name] = on
 
     # --------------------------------------------------------------- the rules
     # ---- HOOKS for rules that are not decided yet (docs/STATUS.md "Waiting on Mostafa")
@@ -506,15 +702,15 @@ class Controller:
         return round(sum(values) / len(values), 1) if values else None
 
     def _decide(self, now):
-        self.wanted[REFILL_PUMP] = (bool(self.refill_wanted()) and not self.lockout
-                                    and self.phase != "stopping")
+        self.wanted[REFILL_PUMP] = ((bool(self.refill_wanted()) or REFILL_PUMP in self.manual)
+                                    and not self.lockout and self.phase != "stopping")
         inhibit = self._inhibit(self.source)
 
         if self.phase == "idle":
             if (self.mv1.state != "closed" and not self.mv1.busy and not self.mv1.failed
                     and not self.link.state[PUMP]):
                 self.mv1.request("closed")
-            if inhibit or self.mv1.busy:
+            if inhibit or self.mv1.busy or self.manual:
                 return
             candidates = []
             for z in self.zones.values():
@@ -549,11 +745,13 @@ class Controller:
             m = self._moisture(z)
             if inhibit:
                 self._stop_run(inhibit)
-            elif m is None:
+            elif self.manual_s and now - self.run_started >= self.manual_s:
+                self._stop_run(f"commanded duration reached ({self.manual_s:.0f} s)")
+            elif not self.manual_s and m is None:
                 self._stop_run(f"zone {z.name} soil sensors not reporting")
-            elif m >= self.s.wet_pct:
+            elif not self.manual_s and m >= self.s.wet_pct:
                 self._stop_run(f"wet ({m:.1f}% >= {self.s.wet_pct:.0f}%)")
-            elif now - self.run_started >= self.s.max_run_s:
+            elif not self.manual_s and now - self.run_started >= self.s.max_run_s:
                 self._stop_run(f"max run time {self.s.max_run_s / 60:.0f} min reached")
             elif self._no_flow(now):
                 self.set_lockout(f"no flow ({self.flow_lpm:.1f} L/min) {self.s.flow_grace_s:.0f} s "
@@ -584,14 +782,18 @@ class Controller:
 
     def _to_idle(self, now):
         self.phase, self.phase_since, self.zone, self.source = "idle", now, None, None
+        self.manual_s = None
 
-    def _start_run(self, zone_name, now):
+    def _start_run(self, zone_name, now, source=None, manual_s=None):
         z = self.zones[zone_name]
         self.zone = zone_name
-        self.source = self.select_source()
+        self.source = source or self.select_source()
+        self.manual_s = manual_s
         self.phase, self.phase_since = "opening", now
         self.stop_reason = None
-        self.event("info", f"Zone {zone_name}: dry ({self._moisture(z)}% < {self.s.dry_pct:.0f}%) - "
+        why = (f"cloud command, {manual_s:.0f} s" if manual_s
+               else f"dry ({self._moisture(z)}% < {self.s.dry_pct:.0f}%)")
+        self.event("info", f"Zone {zone_name}: {why} - "
                            f"opening {SOURCE_VALVES[self.source]} ({self.source} tank) + MV1 + {z.valve}")
         self.mv1.request("open")
         self._schedule_status()
@@ -600,7 +802,7 @@ class Controller:
         if self.phase not in ("opening", "running"):
             return
         self.stop_reason = reason
-        self._soak_after = soak
+        self._soak_after = soak and not self.manual_s
         self.event("info", f"Zone {self.zone}: stopping - {reason}")
         self.wanted[PUMP] = False
         self.phase, self.phase_since = "stopping", self.clock.now()
@@ -764,7 +966,7 @@ def main(argv=None):
     parser.add_argument("--mega-sim", help="path to the compiled C++ firmware simulator (host_test/mega_sim)")
     parser.add_argument("--db", help="SQLite file (default: data/sim.db in simulation)")
     parser.add_argument("--reset-lockout", action="store_true", help="clear a stored lockout and start")
-    parser.add_argument("--cloud", action="store_true", help="also send cloud heartbeats (needs .env)")
+    parser.add_argument("--cloud", action="store_true", help="talk to the cloud: heartbeats, command poller, telemetry upload (needs .env)")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
     args = parser.parse_args(argv)
 
@@ -821,6 +1023,9 @@ def main(argv=None):
 
     if args.cloud:
         _start_heartbeat_thread(controller)
+        if Config.API_BASE_URL:
+            from edge.cloud import start_cloud_threads
+            start_cloud_threads(controller)      # command poller (5 s) + telemetry uploader (10 s)
 
     controller.run(duration=args.duration, hook=hook)
     print(controller.status_line())

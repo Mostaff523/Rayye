@@ -30,6 +30,7 @@ python -m edge.main --source fert                 # SV2 feeds P1 (also: --source
 python -m edge.main --mega-sim path/to/mega_sim   # real firmware (0.3.0, PROTO=2) compiled for the PC
 python -m edge.main --port COM5                   # real Mega (LED bench), simulated sensors + MV1
 python -m tests.check_main                        # 26 offline checks, virtual time
+python -m tests.check_cloud                       # 24 offline checks: command poller + telemetry uploader
 ```
 Events and telemetry go to `data/sim.db`. A lockout is cleared with `--reset-lockout`
 (simulation runs clear it automatically). `--port` needs `pip install pyserial`.
