@@ -4,9 +4,12 @@ _Last updated: 2026-12-01_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
-- **Backend:** repo is at v0.4.0-alpha.3 – cloud `tick()` is now monitoring-only (alerts + session
-  timeouts, never starts watering). 22/22 tests pass. Not yet built/deployed: the VM alpha container
-  (`rayye-alpha`, 127.0.0.1:8001) still runs v0.4.0-alpha.2.
+- **Backend:** repo is at v0.4.0-alpha.4 – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
+  "Cloud API v0.4"): actuator registry SV1–SV4/P1/P2/MV1 (state = what the Pi reports), command queue
+  (`water_zone`, `stop_all`, `set_actuator`, `reset_lockout`; Pi polls GET, ACKs by POST; TTL 120 s),
+  idempotent telemetry batches (dedupe on Pi record id), Firebase ID-token auth for app routes
+  (UID allowlist, fail closed). Cloud `tick()` stays monitoring-only. 70/70 tests pass.
+  Not yet built/deployed: the VM alpha container (`rayye-alpha`, 127.0.0.1:8001) still runs v0.4.0-alpha.2.
   Production (`rayye-api`) still runs 0.3.2 – checksum matches the repo.
 - **Edge (Pi `rayyeport`):** heartbeat works end to end Pi → SSH tunnel → alpha:
   health check + `POST /devices/{id}/heartbeat`, `last_seen` recorded.
@@ -36,12 +39,17 @@ _Last updated: 2026-12-01_
 
 ## Next tasks
 1. ~~Copy the edge code from the Pi into `edge/`~~ done 2026-11-30 (offline tests pass).
-2. Build + deploy backend 0.4.0-alpha.3 to the alpha container (replace alpha.2).
+2. Build + deploy backend 0.4.0-alpha.4 to the alpha container (replace alpha.2); set
+   `RAYYE_FIREBASE_PROJECT_ID=rayye-4de2f` and `RAYYE_FIREBASE_ALLOWED_UIDS=<your UID>` (RUNBOOK).
+5. Edge client for the v0.4 API: command poller (remember executed IDs, ACK each), telemetry batch
+   uploader (record id `<edge-db uuid>-<row id>`, mark synced only after 200).
+6. Flutter: send the Firebase ID token; actuators / commands screens against the real API.
 3. ~~Write `edge/main.py` decision-maker~~ done 2026-11-30 (simulation). Next for edge: systemd unit,
    run it on the Pi against the real Mega with LEDs (`python -m edge.main --port /dev/ttyACM0`).
 4. LED bench test of the Mega: `python firmware/mega/tools/bench_test.py COM5` (README steps).
 
 ## Waiting on Mostafa
+- Your Firebase **UID** (Firebase console → Authentication → Users) for `RAYYE_FIREBASE_ALLOWED_UIDS`.
 - Active-LOW/HIGH result for the 6-ch and 1-ch relay boards (sets `RELAY6_ACTIVE_LOW` / `MASTER_ACTIVE_LOW`;
   firmware assumes active-LOW for now).
 - Confirm **P2** = submersible pump in the simulated well, refilling the water tank (assumption),

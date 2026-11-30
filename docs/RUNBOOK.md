@@ -16,6 +16,8 @@ Secrets never go in this file or in commands you type: the alpha token lives in
 - Alpha health: `curl -s http://127.0.0.1:8001/health`
 - Start alpha (first time):
   `sudo docker run -d --name rayye-alpha --restart unless-stopped -p 127.0.0.1:8001:8000 -v rayye-alpha-data:/data -e RAYYE_DB=/data/rayye-alpha.db -e RAYYE_API_TOKEN="$ALPHA_TOKEN" -e RAYYE_DEPLOYMENT_TARGET=alpha-test rayye-api:0.4.0-alpha.2`
+- From alpha.4 also pass `-e RAYYE_FIREBASE_PROJECT_ID=rayye-4de2f -e RAYYE_FIREBASE_ALLOWED_UIDS="$(cat ~/rayye-alpha.uids)"`
+  (one line of comma-separated Firebase UIDs in that file). Without the UID list the app gets 403 – by design.
 - Backend tests: `PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider`
 
 ## Pi

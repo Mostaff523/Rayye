@@ -51,3 +51,11 @@ This is an educational prototype. It is not an electrical safety controller. The
 - `mode='auto'` now means "the Pi waters this zone automatically". Manual start/stop and `/stop` behave as before.
 - The "Manual timed start/stop, preservation of auto mode" and "stop on upper threshold" items in the 0.3 matrix above now describe the Pi's job, not this service's.
 - Tests: `test_auto_mode_is_monitoring_only`, `test_manual_session_not_cut_by_moisture`, `test_stale_sensor_in_auto_zone_alerts_once`; growth-stage test kept for thresholds only. 22/22 pass.
+
+## v0.4.0-alpha.4 control plane
+
+- Contract: `docs/ARCHITECTURE.md` (repo root), "Cloud API v0.4". Code: `app/control.py`, `app/firebase_auth.py`.
+- Actuator registry (SV1–SV4, P1, P2, MV1), command queue with IDs/TTL/ACK, idempotent telemetry batches,
+  Firebase ID-token auth (UID allowlist) on app routes; device routes accept only `RAYYE_API_TOKEN`.
+- New dependency: `PyJWT[crypto]`. New env: `RAYYE_FIREBASE_PROJECT_ID`, `RAYYE_FIREBASE_ALLOWED_UIDS`.
+- Tests: `tests/test_v040_control.py`. 70/70 pass.
