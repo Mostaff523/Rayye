@@ -9,10 +9,10 @@
 
 #include <Arduino.h>
 
-#define FIRMWARE_VERSION "0.2.0"
+#define FIRMWARE_VERSION "0.3.0"
 // Serial protocol version (docs/SERIAL_PROTOCOL.md). Bump on any change the Pi
 // has to know about; the Pi refuses to drive a Mega with a different PROTO.
-#define PROTOCOL_VERSION "1"
+#define PROTOCOL_VERSION "2"
 
 // ---------------------------------------------------------------------------
 // Relay polarity                                     !!! VERIFY BEFORE WIRING !!!
@@ -38,6 +38,7 @@ struct OutputDef {
   uint8_t pin;
   bool activeLow;
   unsigned long maxOnMs; // hard cap on continuous ON time, 0 = no cap
+  bool isPump;           // pumps stop first in a safe shutdown, valves after
 };
 
 // Hard caps are a last-resort safety net only; the Pi decides run times.
@@ -46,14 +47,20 @@ const unsigned long VALVE_MAX_ON_MS = 30UL * 60UL * 1000UL;  // 30 min
 const unsigned long PUMP_MAX_ON_MS  = 30UL * 60UL * 1000UL;  // 30 min
 
 const OutputDef OUTPUTS[] = {
-  // name   pin  polarity            max on
-  { "SV1",  22,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS },  // 6-ch IN1
-  { "SV2",  23,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS },  // 6-ch IN2
-  { "SV3",  24,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS },  // 6-ch IN3
-  { "SV4",  25,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS },  // 6-ch IN4
-  { "P1",   26,  RELAY6_ACTIVE_LOW,  PUMP_MAX_ON_MS  },  // 6-ch IN5
-  { "P2",   27,  RELAY6_ACTIVE_LOW,  PUMP_MAX_ON_MS  },  // 6-ch IN6
+  // name   pin  polarity            max on           pump?
+  { "SV1",  22,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS, false },  // 6-ch IN1
+  { "SV2",  23,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS, false },  // 6-ch IN2
+  { "SV3",  24,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS, false },  // 6-ch IN3
+  { "SV4",  25,  RELAY6_ACTIVE_LOW,  VALVE_MAX_ON_MS, false },  // 6-ch IN4
+  { "P1",   26,  RELAY6_ACTIVE_LOW,  PUMP_MAX_ON_MS,  true  },  // 6-ch IN5
+  { "P2",   27,  RELAY6_ACTIVE_LOW,  PUMP_MAX_ON_MS,  true  },  // 6-ch IN6
 };
+
+// Safe shutdown order (ALLOFF, link watchdog, max-ON cap): pumps OFF first,
+// valves stay open until PUMP_RUNDOWN_MS after the last pump went OFF, so a
+// pump never pushes against closed valves. Non-blocking; serial keeps working.
+// A hardware-watchdog reset or power loss still drops everything at once.
+const unsigned long PUMP_RUNDOWN_MS = 1000;
 const uint8_t OUTPUT_COUNT = sizeof(OUTPUTS) / sizeof(OUTPUTS[0]);
 
 // Master actuator-supply cut (1-ch relay, in series with the E-stop).

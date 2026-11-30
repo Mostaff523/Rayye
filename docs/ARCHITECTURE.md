@@ -37,7 +37,8 @@
 | arduino-mega | usb-serial |
 
 ## Protocols
-- **Pi ↔ Mega serial:** finalised 2026-11-30 as PROTO=1 – see **[SERIAL_PROTOCOL.md](SERIAL_PROTOCOL.md)**.
+- **Pi ↔ Mega serial:** PROTO=2 (2026-12-01) – see **[SERIAL_PROTOCOL.md](SERIAL_PROTOCOL.md)**.
   Line-based `<CMD> <id> [args]` → `ACK <id> …` / `NAK <id> <reason>`, plus `EVT` lines;
   the Pi sends something every 1 s or the Mega switches everything OFF after 3 s.
+  Every Mega shutdown (ALLOFF, watchdog, max-ON) stops the pumps first and closes the valves 1 s later.
 - **Pi ↔ Cloud:** heartbeat, telemetry batches, `GET` command queue, `POST` command ACK.
