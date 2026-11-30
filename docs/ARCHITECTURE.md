@@ -143,3 +143,20 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
   `actuator_state` → registry state (only if newer than the stored one); `event` with `alert` (one of the
   notification types) → notification; `flow` stored only. Device `last_seen` is updated.
 - Every record is kept raw in `telemetry_records` for history/export.
+
+### Edge behaviour (`edge/edge/cloud.py`, `edge/edge/main.py`)
+- **Threads:** command poller (5 s) and telemetry uploader (10 s, repeats at once while a backlog > 500 remains)
+  run beside the heartbeat with `--cloud`. They never touch hardware; commands go to the control thread
+  (`Controller.submit_command`, 15 s wait, a timed-out command is dropped and ACKed `failed`).
+- **Exactly once:** the command id is stored in the edge SQLite before it runs. Un-ACKed repeat -> only the stored result is
+  re-ACKed. Started-without-result after a Pi restart -> ACK `failed`, never re-run. ACK 404/409 -> stop re-sending.
+- **ACK meaning:** `done` for `water_zone` = the run **started** (not finished); `rejected` = the Pi refused (lockout, tank empty,
+  rain, link down, busy, interlock, unknown zone); `failed` = edge error / restart / control loop busy.
+- **Pi limits tighter than the cloud's:** `duration_s` above the Pi's `max_run_s` (600 s) -> `rejected` (cloud allows up to 1800).
+  `set_actuator` works for SV1-SV4 and P2 only; **P1 and MV1 are refused** (they only run inside a zone run); the Pi checks
+  the hard interlocks against the real output state. A commanded run ignores wet soil; every safety stop still applies.
+  `stop_all` stops the run and manual outputs in the safe shutdown order.
+- **Records sent:** `soil_moisture` (zone, node `esp32-<zone>`, sensor) / `tank_level` (`tank-water`, `tank-fert`) / `flow`
+  (`litres_total` since edge start) every 30 s; `actuator_state` on change (SV1-4, P1, P2, MV1); `event` for every logged event,
+  lockouts with `alert: actuator_failure`. Ids `<edge uuid>-<outbox row id>`. 200 -> rows synced, `rejected` ids settled + logged;
+  422 -> batch halved until the bad record is isolated and dropped.
