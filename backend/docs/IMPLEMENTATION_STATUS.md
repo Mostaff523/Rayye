@@ -43,3 +43,11 @@ This is an educational prototype. It is not an electrical safety controller. The
   - `/telemetry` updates `last_seen` by the payload `node_id`, so an ESP32's registered `id` must equal the `node_id` it sends.
 - alpha.1 (built on the VM as `rayye-api:0.4.0-alpha.1`) accepted any kind/transport combination and had no v0.4.0 tests. alpha.2 supersedes it.
 - Not implemented: Pi edge client sync against this service, real BLE telemetry path, updated Azure deployment notes.
+
+## v0.4.0-alpha.3 monitoring-only cloud
+
+- `tick()` no longer starts or stops watering based on moisture. The Pi edge controller is the decision-maker (`docs/DECISIONS.md`, 2026-11-29).
+- `tick()` still: ends simulated sessions at their maximum duration / daily allowance, raises `device_disconnected` alerts, and raises `sensor_disconnected` alerts (max once an hour) for `auto` zones with missing/stale readings or unconfigured growth thresholds.
+- `mode='auto'` now means "the Pi waters this zone automatically". Manual start/stop and `/stop` behave as before.
+- The "Manual timed start/stop, preservation of auto mode" and "stop on upper threshold" items in the 0.3 matrix above now describe the Pi's job, not this service's.
+- Tests: `test_auto_mode_is_monitoring_only`, `test_manual_session_not_cut_by_moisture`, `test_stale_sensor_in_auto_zone_alerts_once`; growth-stage test kept for thresholds only. 22/22 pass.

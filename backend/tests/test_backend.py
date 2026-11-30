@@ -35,20 +35,42 @@ def test_simultaneous_and_capacity(client):
     assert client.post('/stop').json()['pump_on'] is False
 
 
-def test_threshold_stop_and_manual_return(client):
+def test_auto_mode_is_monitoring_only(client):
+    # Dry soil in an auto zone: the cloud must NOT start watering; the Pi decides.
     assert feed(client).status_code==201
-    z=client.get('/zones').json()[0]
-    body={'name':z['name'],'mode':'auto'}
-    assert client.put('/zones/1',json=body).status_code==200
+    assert client.put('/zones/1',json={'name':'Zone 1','mode':'auto'}).status_code==200
     m.tick()
-    assert m.ACTIVE[1]['source']=='auto'
-    assert feed(client,value=70).status_code==201
-    m.tick()
-    assert 1 not in m.ACTIVE
-    assert client.get('/zones').json()[0]['mode']=='auto'
+    assert not m.ACTIVE
+    assert client.get('/status').json()['pump_on'] is False
+    assert all(e['action']!='start' for e in client.get('/events').json())
+    # Manual start/stop still works and leaves the zone in auto mode.
     assert client.post('/zones/1/manual',json={'action':'start','duration_seconds':3}).status_code==200
+    m.tick()
+    assert m.ACTIVE[1]['source']=='manual'
     assert client.post('/zones/1/manual',json={'action':'stop'}).status_code==200
     assert client.get('/zones').json()[0]['mode']=='auto'
+
+
+def test_manual_session_not_cut_by_moisture(client):
+    # Cloud no longer applies moisture stop rules; only max duration ends a session.
+    client.put('/zones/1',json={'name':'z1','mode':'auto'})
+    x=client.post('/zones/1/manual',json={'duration_seconds':30}).json()
+    feed(client,value=90)
+    m.tick(x['started_at']+5)
+    assert 1 in m.ACTIVE
+    m.tick(x['ends_at']+1)
+    assert 1 not in m.ACTIVE
+
+
+def test_stale_sensor_in_auto_zone_alerts_once(client):
+    feed(client)
+    client.put('/zones/1',json={'name':'z1','mode':'auto'})
+    later=m.time.time()+m.FRESH_NORMAL+60
+    m.tick(later)
+    m.tick(later+10)
+    alerts=[n for n in client.get('/notifications').json() if n['event_type']=='sensor_disconnected' and n['zone_id']==1]
+    assert len(alerts)==1
+    assert not m.ACTIVE
 
 
 def test_missing_sensor_suspends_auto(client):
@@ -63,17 +85,14 @@ def test_missing_sensor_suspends_auto(client):
     assert not m.ACTIVE
 
 
-def test_growth_stage_and_safety(client):
+def test_growth_stage_thresholds(client):
     plants=client.get('/plants').json()
     pid=plants[0]['id']
     client.put(f'/plants/{pid}/stages',json={'stage':'germination','low':40,'high':60})
     client.put('/zones/1',json={'name':'Seedlings','mode':'auto','plant_id':pid,'growth_stage':'germination'})
     feed(client,value=30)
     m.tick()
-    assert 1 in m.ACTIVE
-    feed(client,value=70)
-    m.tick()
-    assert 1 not in m.ACTIVE
+    assert not m.ACTIVE
     assert client.get('/status').json()['zones'][0]['effective_thresholds']==[40,60]
 
 

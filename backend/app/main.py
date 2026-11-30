@@ -1,4 +1,5 @@
-"""Rayye v0.4.0-alpha.2: database-backed SIMULATION. Never drives GPIO or serial outputs."""
+"""Rayye v0.4.0-alpha.3: database-backed SIMULATION. Never drives GPIO or serial outputs.
+The cloud is monitoring-only: watering decisions belong to the Pi edge controller."""
 import asyncio
 import csv
 import io
@@ -20,7 +21,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
-API_VERSION = '0.4.0-alpha.2'
+API_VERSION = '0.4.0-alpha.3'
 
 # Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')
@@ -169,9 +170,7 @@ def stop_one(zid, reason, now=None):
         db.execute('UPDATE watering_sessions SET ended_at=?,stop_reason=?,estimated_liters=? WHERE id=?',(now,reason,liters,session['session_id']))
     record_event(zid,'stop',reason,now)
     notify('watering_completed',zid,f'Watering stopped: {reason}')
-    if session['source']=='manual':
-        # Previous automatic mode remains in the database, and resumes on next tick.
-        pass
+    # A zone's automatic mode is left unchanged; the Pi resumes control of it.
     return True
 
 
@@ -200,19 +199,16 @@ def start_one(zid, source, requested=None, now=None):
 
 
 def tick(now=None):
+    """Monitoring only. The Pi edge controller decides when to water (docs/DECISIONS.md);
+    the cloud never starts watering on its own. It only:
+    - closes simulated sessions that reached their maximum duration / daily allowance,
+    - raises device communication-timeout alerts,
+    - raises sensor alerts for zones in automatic (Pi-controlled) mode."""
     now=time.time() if now is None else now
     with LOCK:
         for zid,s in list(ACTIVE.items()):
-            z=zone(zid)
             if now>=s['ends_at']:
                 stop_one(zid,'maximum duration / daily allowance',now)
-            elif s['source']=='auto':
-                m=moisture(zid,now,True)
-                bands=thresholds(z)
-                if m is None or bands is None:
-                    stop_one(zid,'sensor missing or stale',now)
-                    notify('sensor_disconnected',zid,'Automatic watering suspended: sensor data missing or stale')
-                elif m>=bands[1]: stop_one(zid,'upper moisture threshold',now)
         # Device health alarms: suppress repeat alerts for an hour.
         with conn() as db:
             devices=[dict(x) for x in db.execute('SELECT * FROM devices WHERE last_seen IS NOT NULL')]
@@ -222,27 +218,19 @@ def tick(now=None):
                 with conn() as db:
                     recent=db.execute('SELECT 1 FROM notifications WHERE event_type=? AND message=? AND created_at>?',('device_disconnected',label,now-3600)).fetchone()
                 if not recent: notify('device_disconnected',None,label)
+        # Sensor health for zones the Pi waters automatically: alert, never actuate.
         with conn() as db:
             rows=db.execute("SELECT id FROM zones WHERE mode='auto' ORDER BY id").fetchall()
         for row in rows:
             zid=row['id']
-            if zid in ACTIVE or len(ACTIVE)>=int(setting('pump_capacity_zones')): continue
             z=zone(zid)
-            bands=thresholds(z)
-            m=moisture(zid,now)
-            if m is None or bands is None:
-                with conn() as db:
-                    mapped=db.execute('SELECT COUNT(*) n FROM zone_sensors WHERE zone_id=?',(zid,)).fetchone()['n']
-                    previously=db.execute('SELECT COUNT(*) n FROM readings WHERE zone_id=?',(zid,)).fetchone()['n']
-                    recent=db.execute('SELECT 1 FROM notifications WHERE event_type=? AND zone_id=? AND created_at>?',('sensor_disconnected',zid,now-3600)).fetchone()
-                if (mapped or previously) and not recent:
-                    notify('sensor_disconnected',zid,'Automatic mode suspended; assigned moisture readings unavailable or growth thresholds unconfigured')
-                continue
+            if moisture(zid,now) is not None and thresholds(z) is not None: continue
             with conn() as db:
-                last=db.execute("SELECT MAX(at) val FROM events WHERE zone_id=? AND action='stop'",(zid,)).fetchone()['val']
-            if m<bands[0] and (last is None or now-last>=z['cooldown_seconds']):
-                try: start_one(zid,'auto',now=now)
-                except HTTPException: pass
+                mapped=db.execute('SELECT COUNT(*) n FROM zone_sensors WHERE zone_id=?',(zid,)).fetchone()['n']
+                previously=db.execute('SELECT COUNT(*) n FROM readings WHERE zone_id=?',(zid,)).fetchone()['n']
+                recent=db.execute('SELECT 1 FROM notifications WHERE event_type=? AND zone_id=? AND created_at>?',('sensor_disconnected',zid,now-3600)).fetchone()
+            if (mapped or previously) and not recent:
+                notify('sensor_disconnected',zid,'Automatic mode: assigned moisture readings unavailable or growth thresholds unconfigured')
 
 
 async def background():

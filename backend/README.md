@@ -20,7 +20,7 @@ Test with `Authorization: Bearer <token>`. For LAN use `--host 0.0.0.0` only on 
 
 ## Current project assumptions
 
-- 1 Raspberry Pi decision-maker (represented by this service), 1 Arduino Mega on **USB Serial**, 2 ESP32s (Wi-Fi transport is a configurable placeholder pending final protocol).
+- 1 Raspberry Pi decision-maker (the edge controller in `edge/`; this service only monitors, see v0.4.0-alpha.3), 1 Arduino Mega on **USB Serial**, 2 ESP32s (Wi-Fi transport is a configurable placeholder pending final protocol).
 - 2 irrigation zones, 4 soil-moisture sensors and 3 water-level sensors planned. Assign the moisture sensors explicitly per zone with `POST /zones/{id}/sensors`; send moisture readings through `POST /telemetry`, water-level readings through `POST /water-levels`.
 - 2–4 valves undecided, so the number of valves and pump electrical ratings are **not** hardcoded. A capacity of 2 simultaneously active zones is the **simulated** starting setting, not proof of real pump capacity. Before any live actuation, validate pump output and permitted concurrent valve flow.
 - Every zone has configurable cooldown, max duration, daily **estimated** water allowance, growth stage, low/high moisture thresholds, plant, soil, and area. Automatic watering stops on upper threshold, timeout, stale sensor data, or daily allowance. Manual ON/OFF actions and timed watering are available. Manual sessions leave saved automatic mode unchanged.
