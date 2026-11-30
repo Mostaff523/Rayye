@@ -1,4 +1,4 @@
-"""Rayye v0.4.0-alpha.3: database-backed SIMULATION. Never drives GPIO or serial outputs.
+"""Rayye v0.4.0-alpha.4: database-backed SIMULATION. Never drives GPIO or serial outputs.
 The cloud is monitoring-only: watering decisions belong to the Pi edge controller."""
 import asyncio
 import csv
@@ -21,13 +21,19 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
-API_VERSION = '0.4.0-alpha.3'
+from app.firebase_auth import CertsUnavailable, FirebaseVerifier, TokenError
+
+API_VERSION = '0.4.0-alpha.4'
 
 # Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')
 DEPLOYMENT_TARGET = os.getenv('RAYYE_DEPLOYMENT_TARGET', 'local').strip().lower()
 CORS_ORIGINS = [origin.strip() for origin in os.getenv('RAYYE_CORS_ORIGINS', '').split(',') if origin.strip()]
 TOKEN = os.getenv('RAYYE_API_TOKEN', '')
+# Firebase ID tokens for the app (docs/ARCHITECTURE.md, "Auth"). Empty allowlist = no app user accepted.
+FIREBASE_PROJECT_ID = os.getenv('RAYYE_FIREBASE_PROJECT_ID', '').strip()
+FIREBASE_ALLOWED_UIDS = {u.strip() for u in os.getenv('RAYYE_FIREBASE_ALLOWED_UIDS', '').split(',') if u.strip()}
+FIREBASE = FirebaseVerifier()
 LOCK = RLock()
 AUTH = HTTPBearer(auto_error=False)
 TZ = ZoneInfo('Africa/Cairo')
@@ -37,9 +43,39 @@ ACTIVE = {}             # zone ID -> bounded simulated watering session
 SUBSCRIBERS = set()
 
 
+def is_device_token(candidate):
+    return bool(TOKEN) and isinstance(candidate, str) and secrets.compare_digest(candidate.encode(), TOKEN.encode())
+
+
 def auth(credentials: HTTPAuthorizationCredentials | None = Depends(AUTH)):
-    if not TOKEN or credentials is None or not secrets.compare_digest(credentials.credentials, TOKEN):
+    """Device routes: only the device token (RAYYE_API_TOKEN)."""
+    if credentials is None or not is_device_token(credentials.credentials):
         raise HTTPException(401, 'Bearer RAYYE_API_TOKEN required')
+    return 'device-token'
+
+
+def principal(candidate):
+    """Returns 'device-token' or 'firebase:<uid>', or raises 401 / 403 / 503."""
+    if is_device_token(candidate):
+        return 'device-token'
+    if not isinstance(candidate, str) or candidate.count('.') != 2:
+        raise HTTPException(401, 'Bearer token required (Firebase ID token or device token)')
+    try:
+        claims = FIREBASE.verify(candidate, FIREBASE_PROJECT_ID)
+    except TokenError as error:
+        raise HTTPException(401, str(error))
+    except CertsUnavailable:
+        raise HTTPException(503, 'Cannot verify Firebase tokens right now')
+    if claims['sub'] not in FIREBASE_ALLOWED_UIDS:
+        raise HTTPException(403, 'Firebase user not allowed (RAYYE_FIREBASE_ALLOWED_UIDS)')
+    return f"firebase:{claims['sub']}"
+
+
+def app_auth(credentials: HTTPAuthorizationCredentials | None = Depends(AUTH)):
+    """App routes: a Firebase ID token of an allowed user, or the device token (admin/ops)."""
+    if credentials is None:
+        raise HTTPException(401, 'Bearer token required (Firebase ID token or device token)')
+    return principal(credentials.credentials)
 
 
 def conn():
@@ -90,6 +126,7 @@ def init():
         for name in ['Sandy','Loamy','Clay','Coco coir']:
             db.execute('INSERT OR IGNORE INTO soils(name,notes) VALUES(?,?)',(name,'Starter entry; no universal sensor calibration implied'))
         # No fabricated thresholds for growth stages: user must enter validated values.
+        control.init_tables(db)
 
 
 def record_event(zone, action, reason, at=None):
@@ -106,6 +143,14 @@ def notify(kind, zone, message):
     with conn() as db:
         db.execute('INSERT INTO notifications(event_type,severity,zone_id,message,created_at) VALUES(?,?,?,?,?)',(kind,EVENT_SEVERITY[kind],zone,message,time.time()))
     # Push notifications are queued, not claimed delivered without an FCM implementation.
+
+
+def notify_once_per_hour(kind, zone, message, now=None):
+    now = time.time() if now is None else now
+    with conn() as db:
+        recent = db.execute('SELECT 1 FROM notifications WHERE event_type=? AND zone_id IS ? AND created_at>?', (kind, zone, now-3600)).fetchone()
+    if not recent:
+        notify(kind, zone, message)
 
 
 def setting(key):
@@ -128,7 +173,7 @@ def readings_for_zone(zid, now):
             mapped=db.execute('SELECT DISTINCT node_id device_id,sensor_id FROM readings WHERE zone_id=?',(zid,)).fetchall()
         result=[]
         for sensor in mapped:
-            r=db.execute('SELECT * FROM readings WHERE zone_id=? AND node_id=? AND sensor_id=? ORDER BY id DESC LIMIT 1',(zid,sensor['device_id'],sensor['sensor_id'])).fetchone()
+            r=db.execute('SELECT * FROM readings WHERE zone_id=? AND node_id=? AND sensor_id=? ORDER BY received_at DESC, id DESC LIMIT 1',(zid,sensor['device_id'],sensor['sensor_id'])).fetchone()
             result.append(dict(r) if r else None)
     return result
 
@@ -206,6 +251,7 @@ def tick(now=None):
     - raises sensor alerts for zones in automatic (Pi-controlled) mode."""
     now=time.time() if now is None else now
     with LOCK:
+        control.expire_commands(now)
         for zid,s in list(ACTIVE.items()):
             if now>=s['ends_at']:
                 stop_one(zid,'maximum duration / daily allowance',now)
@@ -350,17 +396,17 @@ def ready():
     except sqlite3.Error:
         raise HTTPException(status_code=503, detail='Database unavailable')
 
-@app.get('/setup',dependencies=[Depends(auth)])
+@app.get('/setup',dependencies=[Depends(app_auth)])
 def setup():
     with conn() as db: return {r['key']:json.loads(r['value']) for r in db.execute('SELECT * FROM configuration')}
 
-@app.put('/setup',dependencies=[Depends(auth)])
+@app.put('/setup',dependencies=[Depends(app_auth)])
 def setup_update(body:Config):
     with LOCK,conn() as db:
         for k,v in body.model_dump().items(): db.execute('INSERT OR REPLACE INTO configuration(key,value) VALUES(?,?)',(k,json.dumps(v)))
     return setup()
 
-@app.get('/devices',dependencies=[Depends(auth)])
+@app.get('/devices',dependencies=[Depends(app_auth)])
 def devices():
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM devices ORDER BY id')]
 
@@ -378,11 +424,11 @@ def heartbeat(device_id:str):
         if not cur.rowcount: raise HTTPException(404,'Device missing')
     return {'device_id':device_id,'received':True}
 
-@app.get('/zones',dependencies=[Depends(auth)])
+@app.get('/zones',dependencies=[Depends(app_auth)])
 def zones():
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM zones ORDER BY id')]
 
-@app.post('/zones',dependencies=[Depends(auth)],status_code=201)
+@app.post('/zones',dependencies=[Depends(app_auth)],status_code=201)
 def zone_create(body:Zone):
     with LOCK,conn() as db:
         data=body.model_dump()
@@ -392,7 +438,7 @@ def zone_create(body:Zone):
         zid=cur.lastrowid
     return zone(zid)
 
-@app.put('/zones/{zid}',dependencies=[Depends(auth)])
+@app.put('/zones/{zid}',dependencies=[Depends(app_auth)])
 def zone_update(zid:int,body:Zone):
     with LOCK:
         zone(zid)
@@ -402,7 +448,7 @@ def zone_update(zid:int,body:Zone):
             db.execute('UPDATE zones SET '+','.join(f'{key}=?' for key in data)+' WHERE id=?',(*data.values(),zid))
     return zone(zid)
 
-@app.delete('/zones/{zid}',dependencies=[Depends(auth)])
+@app.delete('/zones/{zid}',dependencies=[Depends(app_auth)])
 def zone_delete(zid:int):
     with LOCK:
         zone(zid)
@@ -412,7 +458,7 @@ def zone_delete(zid:int):
             db.execute('DELETE FROM zones WHERE id=?',(zid,))
     return {'deleted':zid}
 
-@app.post('/zones/{zid}/sensors',dependencies=[Depends(auth)])
+@app.post('/zones/{zid}/sensors',dependencies=[Depends(app_auth)])
 def assign_sensor(zid:int,body:SensorAssignment):
     zone(zid)
     with conn() as db:
@@ -448,13 +494,13 @@ def level(body:Level):
             notify('low_water_level',None,f'Water level {body.level_pct}% on {body.sensor_id}')
     return {'id':row_id}
 
-@app.get('/zones/{zid}/telemetry',dependencies=[Depends(auth)])
+@app.get('/zones/{zid}/telemetry',dependencies=[Depends(app_auth)])
 def history(zid:int,limit:int=100):
     zone(zid)
     if not 1<=limit<=1000: raise HTTPException(422,'Limit must be 1..1000')
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM readings WHERE zone_id=? ORDER BY id DESC LIMIT ?',(zid,limit))]
 
-@app.post('/zones/{zid}/manual',dependencies=[Depends(auth)])
+@app.post('/zones/{zid}/manual',dependencies=[Depends(app_auth)])
 def manual(zid:int,body:Manual):
     with LOCK:
         zone(zid)
@@ -463,11 +509,11 @@ def manual(zid:int,body:Manual):
             return {'zone_id':zid,'watering':False,'mode':zone(zid)['mode']}
         return start_one(zid,'manual',body.duration_seconds)
 
-@app.post('/zones/{zid}/water',dependencies=[Depends(auth)])
+@app.post('/zones/{zid}/water',dependencies=[Depends(app_auth)])
 def water(zid:int,body:Manual):
     return manual(zid,Manual(action='start',duration_seconds=body.duration_seconds))
 
-@app.post('/stop',dependencies=[Depends(auth)])
+@app.post('/stop',dependencies=[Depends(app_auth)])
 def emergency():
     with LOCK:
         with conn() as db:
@@ -476,30 +522,30 @@ def emergency():
         notify('emergency_shutdown',None,'Emergency stop invoked, automatic mode disabled')
     return {'pump_on':False,'automatic_modes_disabled':True}
 
-@app.get('/status',dependencies=[Depends(auth)])
+@app.get('/status',dependencies=[Depends(app_auth)])
 def status():
     now=time.time()
     with LOCK:
         return {'hardware':'simulated','pump_on':bool(ACTIVE),'active':list(ACTIVE.values()),'zones':[dict(z,moisture=moisture(z['id'],now),effective_thresholds=thresholds(z),estimated_daily_liters=daily_usage(z['id'],now)) for z in zones()]}
 
-@app.get('/events',dependencies=[Depends(auth)])
+@app.get('/events',dependencies=[Depends(app_auth)])
 def events(limit:int=100):
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT ?',(min(1000,max(1,limit)),))]
 
-@app.get('/notifications',dependencies=[Depends(auth)])
+@app.get('/notifications',dependencies=[Depends(app_auth)])
 def notifications():
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM notifications ORDER BY id DESC LIMIT 200')]
 
-@app.post('/notifications/{nid}/read',dependencies=[Depends(auth)])
+@app.post('/notifications/{nid}/read',dependencies=[Depends(app_auth)])
 def mark_read(nid:int):
     with conn() as db:
         result=db.execute('UPDATE notifications SET read_at=? WHERE id=?',(time.time(),nid))
         if not result.rowcount: raise HTTPException(404,'Notification not found')
     return {'read':nid}
 
-@app.get('/plants',dependencies=[Depends(auth)])
+@app.get('/plants',dependencies=[Depends(app_auth)])
 def plants(): return catalog_list('plants')
-@app.get('/soils',dependencies=[Depends(auth)])
+@app.get('/soils',dependencies=[Depends(app_auth)])
 def soils(): return catalog_list('soils')
 
 def catalog_list(table):
@@ -512,23 +558,23 @@ def add_catalog(table,body):
         except sqlite3.IntegrityError: raise HTTPException(409,'Duplicate name')
     return {'id':cur.lastrowid,**body.model_dump()}
 
-@app.post('/plants',dependencies=[Depends(auth)],status_code=201)
+@app.post('/plants',dependencies=[Depends(app_auth)],status_code=201)
 def add_plant(body:Catalog): return add_catalog('plants',body)
-@app.post('/soils',dependencies=[Depends(auth)],status_code=201)
+@app.post('/soils',dependencies=[Depends(app_auth)],status_code=201)
 def add_soil(body:Catalog): return add_catalog('soils',body)
 
-@app.put('/plants/{pid}/stages',dependencies=[Depends(auth)])
+@app.put('/plants/{pid}/stages',dependencies=[Depends(app_auth)])
 def stage_upsert(pid:int,body:Stage):
     with conn() as db:
         if not db.execute('SELECT 1 FROM plants WHERE id=?',(pid,)).fetchone(): raise HTTPException(404,'Plant missing')
         db.execute('INSERT INTO plant_stages(plant_id,stage,low,high) VALUES(?,?,?,?) ON CONFLICT(plant_id,stage) DO UPDATE SET low=excluded.low,high=excluded.high',(pid,body.stage,body.low,body.high))
     return {'plant_id':pid,**body.model_dump()}
 
-@app.get('/plants/{pid}/stages',dependencies=[Depends(auth)])
+@app.get('/plants/{pid}/stages',dependencies=[Depends(app_auth)])
 def stages(pid:int):
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM plant_stages WHERE plant_id=?',(pid,))]
 
-@app.get('/dashboard',dependencies=[Depends(auth)])
+@app.get('/dashboard',dependencies=[Depends(app_auth)])
 def dashboard():
     now=time.time()
     with conn() as db:
@@ -537,7 +583,7 @@ def dashboard():
         levels=[dict(r) for r in db.execute('SELECT w.* FROM water_levels w JOIN (SELECT device_id,sensor_id,MAX(id) id FROM water_levels GROUP BY device_id,sensor_id) x ON w.id=x.id')]
     return {'at_utc':datetime.fromtimestamp(now,timezone.utc).isoformat(),'active_zones':list(ACTIVE),'zones':status()['zones'],'unread_notifications':counts,'estimated_total_liters_completed_sessions':water,'water_levels':levels}
 
-@app.get('/reports/summary',dependencies=[Depends(auth)])
+@app.get('/reports/summary',dependencies=[Depends(app_auth)])
 def report_summary(period:Literal['day','week','month']='day',date:str|None=None):
     try: dt=datetime.strptime(date,'%Y-%m-%d').replace(tzinfo=TZ) if date else datetime.now(TZ)
     except ValueError: raise HTTPException(422,'date must be YYYY-MM-DD')
@@ -554,7 +600,7 @@ def report_summary(period:Literal['day','week','month']='day',date:str|None=None
     return {'period':period,'start_local':start.isoformat(),'end_local':end.isoformat(),'sensor_readings':count,'watering_sessions':water['sessions'],'estimated_liters':water['liters'],'fault_notifications':faults,'consumption_method':'estimated from configured flow rate, not measured'}
 
 REPORT_TABLES={'sensor_readings':('readings','received_at'),'watering_events':('watering_sessions','started_at'),'water_consumption':('watering_sessions','started_at'),'faults':('notifications','created_at')}
-@app.get('/exports/{kind}',dependencies=[Depends(auth)])
+@app.get('/exports/{kind}',dependencies=[Depends(app_auth)])
 def export_csv(kind:str,period:Literal['day','week','month']='month',date:str|None=None):
     if kind not in REPORT_TABLES: raise HTTPException(404,'Unknown report')
     span=report_summary(period,date)
@@ -581,7 +627,8 @@ async def live(websocket:WebSocket):
     try:
         supplied=await asyncio.wait_for(websocket.receive_json(), timeout=5)
         candidate=supplied.get('token') if isinstance(supplied,dict) else None
-        if not TOKEN or not isinstance(candidate,str) or not secrets.compare_digest(candidate,TOKEN):
+        try: principal(candidate)
+        except HTTPException:
             await websocket.close(code=1008)
             return
         while True:
@@ -590,3 +637,8 @@ async def live(websocket:WebSocket):
     except (WebSocketDisconnect,RuntimeError,asyncio.TimeoutError,ValueError):
         try: await websocket.close()
         except RuntimeError: pass
+
+
+# v0.4 control plane (actuators, command queue, telemetry batches). Imported last: it uses the names above.
+from app import control  # noqa: E402
+app.include_router(control.router)

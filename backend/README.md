@@ -1,4 +1,4 @@
-# Rayye Irrigation Backend v0.4.0-alpha.2 (Simulation, Azure-ready scaffold)
+# Rayye Irrigation Backend v0.4.0-alpha.4 (Simulation, Azure-ready scaffold)
 
 > **Alpha.** Builds on v0.3.1 and adds device registration for the Raspberry Pi edge controller and BLE ESP32 nodes. See `docs/IMPLEMENTATION_STATUS.md`. Sections below that mention v0.3.1 describe the inherited baseline.
 
@@ -39,6 +39,7 @@ Test with `Authorization: Bearer <token>`. For LAN use `--host 0.0.0.0` only on 
 | Zone creation and configuration | `POST /zones`, `PUT /zones/{id}` |
 | Sensor assignments and readings | `POST /zones/{id}/sensors`, `POST /telemetry`, `POST /water-levels` |
 | Device registration/heartbeat | `GET /devices`, `POST /devices`, `POST /devices/{id}/heartbeat` |
+| v0.4 actuators / commands / batches | see `docs/ARCHITECTURE.md` (repo root), "Cloud API v0.4" |
 | Manual timed or ON/OFF | `POST /zones/{id}/manual` with `{ "action":"start", "duration_seconds":30 }` or `{ "action":"stop" }` |
 | Emergency halt | `POST /stop` |
 | Starter plant and soil catalog | `GET/POST /plants`, `GET/POST /soils` |
