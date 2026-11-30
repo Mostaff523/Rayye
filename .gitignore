@@ -27,3 +27,9 @@ _archive/
 
 # Editors / tools
 .claude/
+
+# Tuya keys (Pi only)
+devices.json
+tinytuya.json
+tuya-raw.json
+snapshot.json

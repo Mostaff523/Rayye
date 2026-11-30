@@ -6,7 +6,7 @@ Funder check-in every **Thursday**. Fallbacks are listed at the bottom.
 - [x] Alpha backend deployed in isolation, Pi heartbeat through tunnel
 - [x] Repo restructure (app/, backend/, edge/, firmware/, docs/)
 - [ ] Edge code copied into `edge/`
-- [ ] Backend auto-watering → monitoring-only
+- [x] Backend auto-watering → monitoring-only (0.4.0-alpha.3, not yet deployed)
 - [ ] `edge/main.py` decision-maker service + systemd unit
 - [ ] Mega firmware: serial protocol, ACKs, boot-safe OFF, watchdog; bench test with LEDs
 
