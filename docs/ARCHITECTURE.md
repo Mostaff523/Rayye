@@ -36,7 +36,8 @@
 | esp32 | ble or wifi (its link to the Pi) |
 | arduino-mega | usb-serial |
 
-## Protocols (to be finalised in Week 1–2)
-- **Pi ↔ Mega serial:** line-based commands with IDs, e.g. `SET <id> <output> <0|1>` → `ACK <id>`;
-  periodic `PING` keeps the watchdog fed.
+## Protocols
+- **Pi ↔ Mega serial:** finalised 2026-11-30 as PROTO=1 – see **[SERIAL_PROTOCOL.md](SERIAL_PROTOCOL.md)**.
+  Line-based `<CMD> <id> [args]` → `ACK <id> …` / `NAK <id> <reason>`, plus `EVT` lines;
+  the Pi sends something every 1 s or the Mega switches everything OFF after 3 s.
 - **Pi ↔ Cloud:** heartbeat, telemetry batches, `GET` command queue, `POST` command ACK.

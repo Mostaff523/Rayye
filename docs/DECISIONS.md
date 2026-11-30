@@ -14,3 +14,6 @@
 | 2026-11-29 | Alpha runs isolated on the VM (port 8001, own volume and token) behind an SSH tunnel | Test without touching production |
 | 2026-11-29 | HTTP client retries once on connect/read errors, idempotent methods only | Fixes the uvicorn 5 s keep-alive race without duplicate POSTs |
 | 2026-11-30 | Repo docs (`docs/`) are the source of truth; one chat per workstream | Chat history gets lost; files don't |
+| 2026-11-30 | Pi ↔ Mega serial protocol frozen as PROTO=1 (`docs/SERIAL_PROTOCOL.md`); the Pi refuses a Mega with another PROTO | `edge/main.py` can be built against a fixed contract |
+| 2026-11-30 | Mega max-ON cap (30 min) latches: `SET x 1` is NAKed (`MAXON`) until the Pi sends `SET x 0` or `ALLOFF` | A Pi that re-sends its wanted state every second must not defeat the last-resort cap |
+| 2026-11-30 | Relays assumed active-LOW until the bench test confirms (`config.h`) | Matches the optocoupled boards; floating inputs stay OFF |

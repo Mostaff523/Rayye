@@ -11,20 +11,25 @@ _Last updated: 2026-11-30_
 - **Edge (Pi `rayyeport`):** heartbeat works end to end Pi → SSH tunnel → alpha:
   health check + `POST /devices/{id}/heartbeat`, `last_seen` recorded.
   One-shot HTTP retry added for the uvicorn keep-alive race. `edge/main.py` is still empty.
-- **Firmware:** Mega v0.1 written (`firmware/mega/rayye_mega/`): SET/ALLOFF/STATUS/PING with ACK/NAK,
-  boot-safe OFF, 3 s comms watchdog + master cut, AVR hardware watchdog, flow pulse count.
-  Not yet compiled or bench-tested. ESP32 not started.
+- **Firmware:** Mega 0.2.0 – serial protocol **finalised as PROTO=1** (`docs/SERIAL_PROTOCOL.md`).
+  Compiles with arduino-cli (6.4 KB flash); host test 51/51 pass; `tools/bench_test.py` passes
+  against the new Mega simulator (`host_test/mega_sim.cpp`). Relays assumed active-LOW.
+  **Not yet run on a real board** (LED bench test next). ESP32 not started.
 - **App:** Flutter 1.2.0, fully simulated (Random + 4 s timer). Firebase auth works.
   Supabase initialised but unused.
 - **Repo:** restructured into `app/ backend/ edge/ firmware/ docs/` (2026-11-30).
 
-## Next 3 tasks
+## Next tasks
 1. ~~Copy the edge code from the Pi into `edge/`~~ done 2026-11-30 (offline tests pass).
 2. Build + deploy backend 0.4.0-alpha.3 to the alpha container (replace alpha.2).
-3. Write `edge/main.py` as the decision-maker service (systemd).
+3. Write `edge/main.py` as the decision-maker service (systemd) – follow SERIAL_PROTOCOL.md §6;
+   test it against `firmware/mega/host_test/mega_sim`.
+4. LED bench test of the Mega: `python firmware/mega/tools/bench_test.py COM5` (README steps).
 
 ## Waiting on Mostafa
-- Active-LOW/HIGH result for the 6-ch and 1-ch relay boards (sets `RELAY_ACTIVE_LOW` / `MASTER_ACTIVE_LOW`).
+- Active-LOW/HIGH result for the 6-ch and 1-ch relay boards (sets `RELAY6_ACTIVE_LOW` / `MASTER_ACTIVE_LOW`;
+  firmware assumes active-LOW for now).
+- Which pump is P1 and which is P2 (distribution / submersible) – needed for the edge name map.
 - Valve and pump voltages/currents (relay contact rating, supply sizing).
 - Mega pin for SV1–SV4, pump 1–2, MV1, flow meter.
 - MV1: paired in the Tuya app. `edge/mv1_tuya.py` is a SIMULATED placeholder (final interface);
