@@ -7,7 +7,7 @@
 - Dart SDK constraint `>=3.4.0 <4.0.0` (builds on current Flutter)
 
 ### Removed
-- Supabase (package and initialisation), cloud_firestore, sqflite, path, path_provider
+- Supabase (package and initialisation), cloud_firestore, firebase_analytics, sqflite, path, path_provider
 
 ## [1.2.0] - 2026-09-22
 

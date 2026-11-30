@@ -34,11 +34,11 @@ _Last updated: 2026-12-01_
   against the Mega simulator (`host_test/mega_sim.cpp`). Relays assumed active-LOW.
   **Not yet run on a real board** (LED bench test next). ESP32 not started.
 - **App:** Flutter 1.2.0, fully simulated (Random + 4 s timer). Firebase auth works.
-  2026-12-01 (API prep): Supabase, cloud_firestore, sqflite, path, path_provider removed; Dart SDK
+  2026-12-01 (API prep): Supabase, cloud_firestore, firebase_analytics, sqflite, path, path_provider removed; Dart SDK
   constraint `>=3.4.0 <4.0.0` (builds on Flutter 3.41.5: `flutter analyze` 0 errors/warnings,
   13/13 tests, debug APK builds). Screens use the abstract `IrrigationService`; `main.dart` provides
   `SimulatedIrrigationService` – swap in an API implementation there. Next: `ApiIrrigationService`
-  (Firebase ID token → backend). firebase_analytics still in pubspec but unused.
+  (Firebase ID token → backend).
 - **Repo:** restructured into `app/ backend/ edge/ firmware/ docs/` (2026-11-30).
 
 ## Next tasks
