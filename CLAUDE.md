@@ -9,7 +9,12 @@ every Thursday, whole system due ~2026-12-20.
 - Give numbered step-by-step guides that explain what each step does and why.
 - Never ask Mostafa to type tokens or keys into commands; load them from files.
 - Never read, copy or commit `.pem`, `.alpha_token`, `.env`, `*.db`.
-- At the end of a chat: update `STATUS.md` (and `PLAN.md` / `DECISIONS.md` if they changed).
+- At the end of a chat: update `STATUS.md` (left uncommitted for Mostafa) (and `PLAN.md` / `DECISIONS.md` if they changed).
+
+## Git: Mostafa commits and pushes
+- Never run `git commit`, `git push`, `git merge`, `git rebase` or `gh pr` commands, and never open or merge PRs.
+- Work directly in the main checkout (no worktrees or new branches) and leave all changes uncommitted.
+- At the end of a task, list the changed files and suggest a commit message; Mostafa reviews, commits and pushes.
 
 ## Which docs per workstream
 | Chat | Read | Work in |
