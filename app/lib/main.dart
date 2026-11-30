@@ -8,23 +8,19 @@ import 'package:rayye/services/auth/bloc/auth_event.dart';
 import 'package:rayye/services/auth/bloc/auth_state.dart';
 import 'package:rayye/services/auth/firebase_auth_provider.dart';
 import 'package:rayye/services/irrigation/irrigation_service.dart';
+import 'package:rayye/services/irrigation/simulated_irrigation_service.dart';
 import 'package:rayye/views/forgot_password_view.dart';
 import 'package:rayye/views/login_view.dart';
 import 'package:rayye/views/register_view.dart';
 import 'package:rayye/screens/app_shell.dart';
 import 'package:rayye/theme/app_theme.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' hide AuthState;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(
-    url: "https://kyljykzolctlqlbcmytl.supabase.co",
-    // ignore: deprecated_member_use
-    anonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt5bGp5a3pvbGN0bHFsYmNteXRsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODk4MTk0NDIsImV4cCI6MjEwNTM5NTQ0Mn0.zDPvJyx21F--4n2WKw5C4sJYa5bH8BHHVca2aGfAtb4"
-  );
   runApp(
-    ChangeNotifierProvider(
-      create: (_) => IrrigationService(),
+    // Swap SimulatedIrrigationService for the API implementation here.
+    ChangeNotifierProvider<IrrigationService>(
+      create: (_) => SimulatedIrrigationService(),
       child: MaterialApp(
         supportedLocales: AppLocalizations.supportedLocales,
         localizationsDelegates: AppLocalizations.localizationsDelegates,
@@ -39,8 +35,6 @@ Future<void> main() async {
     ),
   );
 }
-
-final supabase = Supabase.instance.client;
 
 class HomePage extends StatefulWidget {
   const HomePage({Key? key}) : super(key: key);
