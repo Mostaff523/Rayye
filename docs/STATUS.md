@@ -19,7 +19,7 @@ _Last updated: 2026-11-30_
 - **Repo:** restructured into `app/ backend/ edge/ firmware/ docs/` (2026-11-30).
 
 ## Next 3 tasks
-1. Copy the edge code from the Pi into `edge/` and commit.
+1. ~~Copy the edge code from the Pi into `edge/`~~ done 2026-11-30 (offline tests pass).
 2. Build + deploy backend 0.4.0-alpha.3 to the alpha container (replace alpha.2).
 3. Write `edge/main.py` as the decision-maker service (systemd).
 
