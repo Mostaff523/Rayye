@@ -15,8 +15,8 @@ every Thursday, whole system due ~2026-12-20.
 | Chat | Read | Work in |
 |---|---|---|
 | Planning | STATUS, PLAN | docs/ |
-| Firmware | HARDWARE, ARCHITECTURE | firmware/ |
-| Edge | STATUS, ARCHITECTURE, HARDWARE | edge/ |
+| Firmware | HARDWARE, ARCHITECTURE, SERIAL_PROTOCOL | firmware/ |
+| Edge | STATUS, ARCHITECTURE, HARDWARE, SERIAL_PROTOCOL | edge/ |
 | Backend & deploy | STATUS, RUNBOOK | backend/ |
 | App | STATUS, ARCHITECTURE | app/ |
 | Debug: X | RUNBOOK | wherever the bug is |

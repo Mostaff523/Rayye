@@ -5,9 +5,10 @@
 //   * All outputs are OFF at boot.
 //   * Communication watchdog: Pi silent for LINK_TIMEOUT_MS -> everything OFF.
 //   * Hardware watchdog: main loop hangs -> Mega resets -> everything OFF.
-//   * Per-output hard cap on continuous ON time (last-resort safety net).
+//   * Per-output hard cap on continuous ON time (last-resort safety net). A
+//     capped output is latched OFF until the Pi sends SET <out> 0 or ALLOFF.
 //
-// Protocol: see firmware/mega/README.md. Wiring constants: config.h.
+// Protocol: docs/SERIAL_PROTOCOL.md (the contract with edge/). Wiring: config.h.
 // Built on firmware/mega/mega_watchdog_reference.ino.
 
 #include <avr/wdt.h>
@@ -37,10 +38,12 @@ enum LinkState { LINK_WAIT, LINK_OK, LINK_LOST };
 
 bool          outputOn[OUTPUT_COUNT];
 unsigned long outputOnSince[OUTPUT_COUNT];
+bool          maxOnLatched[OUTPUT_COUNT];  // hit the max-ON cap; refuses SET 1 until cleared
 bool          masterOn = false;
 
 LinkState     linkState = LINK_WAIT;
 unsigned long lastValidCmdMs = 0;
+uint16_t      linkTrips = 0;       // link watchdog trips since boot (saturates)
 
 volatile uint32_t flowPulses = 0;
 
@@ -83,12 +86,18 @@ void setOutput(uint8_t i, bool on) {
   }
 }
 
+// Every output and the master OFF. Does not touch the max-ON latches: the
+// watchdog uses this too, and only the Pi may clear a latch (ALLOFF command).
 void allOff() {
   for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
     digitalWrite(OUTPUTS[i].pin, levelFor(false, OUTPUTS[i].activeLow));
     outputOn[i] = false;
   }
   writeMaster(false);
+}
+
+void clearAllLatches() {
+  for (uint8_t i = 0; i < OUTPUT_COUNT; i++) maxOnLatched[i] = false;
 }
 
 int8_t findOutput(const char *name) {
@@ -121,14 +130,6 @@ void sendAckStart(const char *id) {
   Serial.print(id);
 }
 
-const char *linkName() {
-  switch (linkState) {
-    case LINK_OK:   return "OK";
-    case LINK_LOST: return "LOST";
-    default:        return "WAIT";
-  }
-}
-
 void printStatusFields() {
   for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
     Serial.print(' ');
@@ -140,8 +141,21 @@ void printStatusFields() {
     Serial.print(F(" MASTER="));
     Serial.print(masterOn ? '1' : '0');
   }
-  Serial.print(F(" LINK="));
-  Serial.print(linkName());
+  // Link watchdog trips since boot. (A LINK= field would always read OK here,
+  // because this very command just fed the watchdog.) The Pi compares TRIPS
+  // between STATUS replies to catch a trip whose EVT line it missed.
+  Serial.print(F(" TRIPS="));
+  Serial.print((unsigned int)linkTrips);
+  // Latched outputs as a comma list, "-" when none (one token, no spaces).
+  Serial.print(F(" MAXON="));
+  bool any = false;
+  for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
+    if (!maxOnLatched[i]) continue;
+    if (any) Serial.print(',');
+    Serial.print(OUTPUTS[i].name);
+    any = true;
+  }
+  if (!any) Serial.print('-');
   if (FLOW_ENABLED) {
     Serial.print(F(" FLOW="));
     Serial.print(readFlowPulses());
@@ -166,7 +180,7 @@ bool validId(const char *id) {
   if (n == 0 || n > 16) return false;
   for (size_t k = 0; k < n; k++) {
     char c = id[k];
-    if (!(isalnum(c) || c == '-' || c == '_')) return false;
+    if (!(isalnum((unsigned char)c) || c == '-' || c == '_')) return false;
   }
   return true;
 }
@@ -200,7 +214,9 @@ void handleLine(char *line) {
     if (strcmp(arg2, "1") == 0)      on = true;
     else if (strcmp(arg2, "0") == 0) on = false;
     else { sendNak(id, "BADVAL"); return; }
-    feedLinkWatchdog();
+    feedLinkWatchdog();                    // well-formed: the Pi is alive
+    if (on && maxOnLatched[idx]) { sendNak(id, "MAXON"); return; }
+    if (!on) maxOnLatched[idx] = false;    // SET x 0 = the Pi has seen the cap
     setOutput(idx, on);
     sendAckStart(id);
     Serial.print(' ');
@@ -212,6 +228,7 @@ void handleLine(char *line) {
     if (arg1) { sendNak(id, "BADARGS"); return; }
     feedLinkWatchdog();
     allOff();
+    clearAllLatches();
     sendAckStart(id); Serial.println(F(" ALLOFF"));
 
   } else if (strcasecmp(cmd, "STATUS") == 0) {
@@ -225,8 +242,20 @@ void handleLine(char *line) {
     if (arg1) { sendNak(id, "BADARGS"); return; }
     feedLinkWatchdog();
     sendAckStart(id);
-    Serial.print(F(" rayye-mega " FIRMWARE_VERSION " RELAY6="));
-    Serial.println(RELAY6_ACTIVE_LOW ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+    Serial.print(F(" FW=" FIRMWARE_VERSION " PROTO=" PROTOCOL_VERSION " RELAY6="));
+    Serial.print(RELAY6_ACTIVE_LOW ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+    if (MASTER_ENABLED) {
+      Serial.print(F(" MASTER="));
+      Serial.print(MASTER_ACTIVE_LOW ? F("ACTIVE_LOW") : F("ACTIVE_HIGH"));
+    } else {
+      Serial.print(F(" MASTER=NONE"));
+    }
+    Serial.print(F(" OUTPUTS="));
+    for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
+      if (i) Serial.print(',');
+      Serial.print(OUTPUTS[i].name);
+    }
+    Serial.println();
 
   } else {
     sendNak(id, "BADCMD");
@@ -262,6 +291,7 @@ void checkLinkWatchdog() {
   if (millis() - lastValidCmdMs > LINK_TIMEOUT_MS) {
     allOff();
     linkState = LINK_LOST;
+    if (linkTrips < 0xFFFF) linkTrips++;
     Serial.println(F("EVT WATCHDOG ALLOFF"));
   }
 }
@@ -272,6 +302,7 @@ void checkMaxOnTime() {
     if (outputOn[i] && OUTPUTS[i].maxOnMs > 0 &&
         now - outputOnSince[i] >= OUTPUTS[i].maxOnMs) {
       setOutput(i, false);
+      maxOnLatched[i] = true;
       Serial.print(F("EVT MAXON "));
       Serial.println(OUTPUTS[i].name);
     }
@@ -292,6 +323,7 @@ void setup() {
     pinMode(OUTPUTS[i].pin, OUTPUT);
     outputOn[i] = false;
     outputOnSince[i] = 0;
+    maxOnLatched[i] = false;
   }
   if (MASTER_ENABLED) {
     digitalWrite(MASTER_PIN, levelFor(false, MASTER_ACTIVE_LOW));
@@ -313,7 +345,7 @@ void setup() {
   // Announce boot so the Pi knows the Mega (re)started and every output is OFF.
   Serial.print(F("EVT BOOT "));
   printResetReason();
-  Serial.println(F(" " FIRMWARE_VERSION));
+  Serial.println(F(" FW=" FIRMWARE_VERSION " PROTO=" PROTOCOL_VERSION));
 
   lastValidCmdMs = millis();
 }

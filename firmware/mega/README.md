@@ -7,7 +7,8 @@ The Mega only switches outputs. The Pi decides everything (docs/DECISIONS.md).
 | `rayye_mega/rayye_mega.ino` | The firmware (open this folder in the Arduino IDE, board "Arduino Mega or Mega 2560") |
 | `rayye_mega/config.h` | Pins, relay polarity, timeouts. **Everything wiring-related is here.** |
 | `bench.py` | PC/Pi console for bench tests: keeps the link alive and adds command IDs |
-| `host_test/` | Protocol test that runs on a PC with g++ (no board needed) |
+| `tools/bench_test.py` | Automated bench check against the real board (LEDs or relays wired) |
+| `host_test/` | Protocol test + Mega simulator that run on a PC with g++ (no board needed) |
 | `mega_watchdog_reference.ino` | Original reference sketch, kept for comparison |
 
 ## Open items (must be confirmed before driving real valves/pumps)
@@ -22,40 +23,14 @@ The Mega only switches outputs. The Pi decides everything (docs/DECISIONS.md).
   P1 = D26, P2 = D27, master = D28, flow meter = D2. Confirm when wired.
 - **Max ON time** – 30 min hard cap per output (`VALVE_MAX_ON_MS`, `PUMP_MAX_ON_MS`). Tune later.
 
-## Serial protocol (115200 baud, lines end in `\n`, `\r` ignored)
+## Serial protocol
+**The protocol is specified in [docs/SERIAL_PROTOCOL.md](../../docs/SERIAL_PROTOCOL.md) (PROTO=1).**
+That file is the contract with `edge/`; keep it and the firmware in step and bump
+`PROTOCOL_VERSION` in `config.h` on any change the Pi must know about.
 
-Every command from the Pi is `<COMMAND> <id> [args]`. The `id` is 1–16 characters of
-`A–Z a–z 0–9 - _`. Commands and output names are case-insensitive.
-
-| Pi → Mega | Mega → Pi |
-|---|---|
-| `PING <id>` | `ACK <id> PONG` |
-| `SET <id> <output> <0\|1>` | `ACK <id> SV1=1` |
-| `ALLOFF <id>` | `ACK <id> ALLOFF` |
-| `STATUS <id>` | `ACK <id> SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 LINK=OK FLOW=1234 UP=56789` |
-| `VERSION <id>` | `ACK <id> rayye-mega 0.1.0 RELAY6=ACTIVE_LOW` |
-
-Outputs: `SV1 SV2 SV3 SV4 P1 P2`. MV1 is the Tuya valve and is switched by the Pi over Wi-Fi.
-`MASTER` cannot be set directly (see below). `FLOW` is the raw pulse count since boot
-(pulses per litre is still TBD, so the Pi converts). `UP` is milliseconds since boot.
-
-Errors: `NAK <id> <reason>` with `BADCMD`, `BADOUT`, `BADVAL`, `BADARGS`, or
-`NAK - BADID` / `NAK - TOOLONG` when there is no usable id.
-
-Unsolicited events from the Mega:
-| Event | Meaning |
-|---|---|
-| `EVT BOOT <POWERON\|RESET\|BROWNOUT\|WDT\|UNKNOWN> <version>` | Mega (re)started; all outputs are OFF |
-| `EVT WATCHDOG ALLOFF` | No valid command from the Pi for 3 s; everything switched OFF |
-| `EVT MAXON <output>` | An output hit its max ON time and was switched OFF |
-
-### Rules for the Pi side (`edge/`)
-- Send `PING` (or any command) **at least every 1 s**. Every ACKed command feeds the watchdog.
-- Opening the USB port resets the Mega. Wait for `EVT BOOT` before sending.
-- After `EVT BOOT` or `EVT WATCHDOG`, every output is OFF. The Mega does not restore anything;
-  the Pi must re-send `SET` if it still wants water running.
-- `SET` is idempotent, so the Pi can safely re-send it if an ACK is lost.
-- Re-sending `SET x 1` does **not** restart the max-ON timer.
+Quick reference: `PING`, `SET <out> <0|1>`, `ALLOFF`, `STATUS`, `VERSION`, each as
+`<CMD> <id> [args]` → `ACK <id> …` / `NAK <id> <reason>`; events `EVT BOOT`, `EVT WATCHDOG ALLOFF`,
+`EVT MAXON <out>`. Outputs `SV1 SV2 SV3 SV4 P1 P2`.
 
 ## Safety behaviour
 1. **Boot:** every output pin is written OFF before it is made an output; master relay OFF.
@@ -66,7 +41,8 @@ Unsolicited events from the Mega:
    `HW_WATCHDOG_ENABLED = false` and note it.
 4. **Master supply cut (D28):** ON only while at least one output is ON. Switching on: master
    first, 50 ms settle, then the load. Switching off: load first, then master.
-5. **Max ON time:** last-resort cap per output.
+5. **Max ON time:** last-resort cap per output (30 min). The output is then latched OFF:
+   `SET x 1` gets `NAK <id> MAXON` until the Pi sends `SET x 0` or `ALLOFF`.
 
 Status LED (D13 "L"): slow 1 Hz blink = link OK; fast 5 Hz blink = waiting for the Pi or link lost.
 
@@ -77,22 +53,43 @@ Do this for D22–D28 (D28 = master).
 
 1. Upload `rayye_mega`. Close the Arduino IDE Serial Monitor.
 2. `pip install pyserial`, then `python bench.py COM5` (your port).
-3. Expect `<< EVT BOOT ... 0.1.0` and all 7 LEDs OFF. On-board L LED blinks fast, then slowly
+3. Expect `<< EVT BOOT ... FW=0.2.0 PROTO=1` and all 7 LEDs OFF. On-board L LED blinks fast, then slowly
    once pings start.
 4. `SET SV1 1` → SV1 LED and master LED ON. `SET SV1 0` → both OFF.
 5. `SET SV2 1`, `SET P1 1` → both on, master on. `SET SV2 0` → master stays on (P1 still on).
 6. `ALLOFF` → everything OFF.
 7. `SET P2 1`, then `pause` → within ~3 s: `EVT WATCHDOG ALLOFF`, all LEDs OFF, L LED fast.
-   `resume`, `STATUS` → `LINK=OK`, all 0.
+   `resume`, `STATUS` → all 0, `TRIPS=1`.
 8. Error handling: `SET SV9 1` → `NAK ... BADOUT`; `SET SV1 5` → `NAK ... BADVAL`.
 9. Unplug/replug USB with an output ON → it comes back OFF with `EVT BOOT`.
 10. Optional flow check: tap D2 to GND a few times, `STATUS` → `FLOW` increases.
 
+## Compile (no board)
+arduino-cli is installed per-user at `%LOCALAPPDATA%\Programs\arduino-cli\arduino-cli.exe` (not on PATH; core `arduino:avr`).
+From the repo root:
+```
+arduino-cli compile --fqbn arduino:avr:mega:cpu=atmega2560 --warnings all firmware/mega/rayye_mega
+```
+Upload later with `arduino-cli upload -p COM5 --fqbn arduino:avr:mega:cpu=atmega2560 firmware/mega/rayye_mega`.
+
 ## Host test (no board)
+Needs a PC g++ (installed with winget: `BrechtSanders.WinLibs.POSIX.UCRT`).
 ```
 cd firmware/mega/host_test
-g++ -std=c++17 -Wall -Istubs -I../rayye_mega -x c++ test_protocol.cpp -o test_protocol
+g++ -std=c++17 -Wall -Wextra -Istubs -I../rayye_mega -x c++ test_protocol.cpp -o test_protocol
 ./test_protocol
 ```
-It runs boot state, every command, the NAKs, the link watchdog, and the max-ON cap against
-stubbed Arduino functions. It does not replace the LED bench test.
+It checks every rule in docs/SERIAL_PROTOCOL.md (boot state, each command, every NAK, master
+relay order, link-watchdog boundary, max-ON cap and latch) against stubbed Arduino functions.
+It does not replace the LED bench test.
+
+## Mega simulator (no board)
+`host_test/mega_sim.cpp` is the same firmware with a real-time clock and the serial port on
+stdin/stdout, so `edge/` code can be developed and tested against the real protocol logic:
+```
+cd firmware/mega/host_test
+g++ -std=c++17 -Wall -Istubs -I../rayye_mega -x c++ mega_sim.cpp -o mega_sim -static
+./mega_sim
+```
+Type commands (`PING a1`, `SET a2 SV1 1`, …); stay silent for 3 s to see the watchdog.
+From Python, start it with `subprocess.Popen(..., stdin=PIPE, stdout=PIPE)` and talk lines.

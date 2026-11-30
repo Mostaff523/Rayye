@@ -9,7 +9,10 @@
 
 #include <Arduino.h>
 
-#define FIRMWARE_VERSION "0.1.0"
+#define FIRMWARE_VERSION "0.2.0"
+// Serial protocol version (docs/SERIAL_PROTOCOL.md). Bump on any change the Pi
+// has to know about; the Pi refuses to drive a Mega with a different PROTO.
+#define PROTOCOL_VERSION "1"
 
 // ---------------------------------------------------------------------------
 // Relay polarity                                     !!! VERIFY BEFORE WIRING !!!
