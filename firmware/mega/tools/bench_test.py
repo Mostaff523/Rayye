@@ -1,4 +1,4 @@
-"""Automated bench test for rayye_mega against docs/SERIAL_PROTOCOL.md (PROTO=1).
+"""Automated bench test for rayye_mega against docs/SERIAL_PROTOCOL.md (PROTO=2).
 
     pip install pyserial
     python tools/bench_test.py COM5          # Windows
@@ -6,7 +6,7 @@
 
 Wire LEDs (5V -> 330 ohm -> LED -> pin, mimics active-LOW) or the relay board to D22-D28 first.
 Watch the LEDs while it runs: each output lights with the master (D28), then goes off.
-Takes about 15 s. Exit code 0 = all checks passed.
+Takes about 17 s. Exit code 0 = all checks passed.
 """
 import sys
 import time
@@ -64,8 +64,8 @@ boot = readline(5.0)
 check("boot event", boot, "EVT BOOT *")
 s.write(b"\n")
 check("version / protocol", cmd("VERSION"), "ACK FW=*")
-if "PROTO=1" not in cmd("VERSION"):
-    print("FAIL  Mega does not speak PROTO=1 - stop")
+if "PROTO=2" not in cmd("VERSION"):
+    print("FAIL  Mega does not speak PROTO=2 - stop")
     sys.exit(1)
 check("alloff", cmd("ALLOFF"), "ACK ALLOFF")
 
@@ -79,6 +79,18 @@ for out in ["SV1", "SV2", "SV3", "SV4", "P1", "P2"]:
 check("bad output", cmd("SET SV9 1"), "NAK BADOUT")
 check("bad value", cmd("SET SV1 2"), "NAK BADVAL")
 check("bad command", cmd("FOO"), "NAK BADCMD")
+
+print("      safe shutdown: P1 LED goes OFF first, SV1 + master LEDs ~1 s later ...")
+cmd("SET SV1 1")
+cmd("SET P1 1")
+check("ALLOFF", cmd("ALLOFF"), "ACK ALLOFF")
+st = status()
+check("  pump OFF, valve still ON", f"P1={st.get('P1')} SV1={st.get('SV1')}", "P1=0 SV1=1")
+check("  STOPPING=1", st.get("STOPPING", ""), "1")
+check("  SET refused while stopping", cmd("SET P1 1"), "NAK BUSY")
+time.sleep(1.2)
+st = status()
+check("  valve + master OFF after 1 s", f"{st.get('SV1')}{st.get('MASTER')}{st.get('STOPPING')}", "000")
 
 trips = int(status().get("TRIPS", "-1"))
 check("SET SV1 1 before going silent", cmd("SET SV1 1"), "ACK SV1=1")

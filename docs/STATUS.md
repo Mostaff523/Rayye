@@ -1,6 +1,6 @@
 # Rayye – Status
 
-_Last updated: 2026-11-30_
+_Last updated: 2026-12-01_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
@@ -11,9 +11,10 @@ _Last updated: 2026-11-30_
 - **Edge (Pi `rayyeport`):** heartbeat works end to end Pi → SSH tunnel → alpha:
   health check + `POST /devices/{id}/heartbeat`, `last_seen` recorded.
   One-shot HTTP retry added for the uvicorn keep-alive race. `edge/main.py` is still empty.
-- **Firmware:** Mega 0.2.0 – serial protocol **finalised as PROTO=1** (`docs/SERIAL_PROTOCOL.md`).
-  Compiles with arduino-cli (6.4 KB flash); host test 51/51 pass; `tools/bench_test.py` passes
-  against the new Mega simulator (`host_test/mega_sim.cpp`). Relays assumed active-LOW.
+- **Firmware:** Mega 0.3.0 – serial protocol **PROTO=2** (`docs/SERIAL_PROTOCOL.md`): adds the safe
+  shutdown order (pumps OFF → 1 s → valves → master) for ALLOFF, watchdog and max-ON.
+  Compiles with arduino-cli (6.7 KB flash); host test 80/80 pass; `tools/bench_test.py` passes
+  against the Mega simulator (`host_test/mega_sim.cpp`). Relays assumed active-LOW.
   **Not yet run on a real board** (LED bench test next). ESP32 not started.
 - **App:** Flutter 1.2.0, fully simulated (Random + 4 s timer). Firebase auth works.
   Supabase initialised but unused.
@@ -22,7 +23,8 @@ _Last updated: 2026-11-30_
 ## Next tasks
 1. ~~Copy the edge code from the Pi into `edge/`~~ done 2026-11-30 (offline tests pass).
 2. Build + deploy backend 0.4.0-alpha.3 to the alpha container (replace alpha.2).
-3. Write `edge/main.py` as the decision-maker service (systemd) – follow SERIAL_PROTOCOL.md §6;
+3. Write `edge/main.py` as the decision-maker service (systemd) – follow SERIAL_PROTOCOL.md §6
+   (PROTO=2: handle `NAK BUSY`/`STOPPING`, stop pumps 1 s before closing valves);
    test it against `firmware/mega/host_test/mega_sim`.
 4. LED bench test of the Mega: `python firmware/mega/tools/bench_test.py COM5` (README steps).
 

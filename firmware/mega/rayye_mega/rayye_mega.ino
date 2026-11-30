@@ -3,10 +3,13 @@
 // The Mega only executes. The Raspberry Pi decides (docs/DECISIONS.md).
 //   * Every command from the Pi carries an ID and gets ACK <id> or NAK <id>.
 //   * All outputs are OFF at boot.
-//   * Communication watchdog: Pi silent for LINK_TIMEOUT_MS -> everything OFF.
+//   * Communication watchdog: Pi silent for LINK_TIMEOUT_MS -> safe shutdown.
 //   * Hardware watchdog: main loop hangs -> Mega resets -> everything OFF.
-//   * Per-output hard cap on continuous ON time (last-resort safety net). A
-//     capped output is latched OFF until the Pi sends SET <out> 0 or ALLOFF.
+//   * Per-output hard cap on continuous ON time (last-resort safety net): any
+//     output reaching it -> safe shutdown, and that output is latched OFF
+//     until the Pi sends SET <out> 0 or ALLOFF.
+//   * Safe shutdown (ALLOFF, link watchdog, max-ON): pumps OFF first, valves
+//     PUMP_RUNDOWN_MS after the last pump stopped, then the master relay.
 //
 // Protocol: docs/SERIAL_PROTOCOL.md (the contract with edge/). Wiring: config.h.
 // Built on firmware/mega/mega_watchdog_reference.ino.
@@ -40,6 +43,12 @@ bool          outputOn[OUTPUT_COUNT];
 unsigned long outputOnSince[OUTPUT_COUNT];
 bool          maxOnLatched[OUTPUT_COUNT];  // hit the max-ON cap; refuses SET 1 until cleared
 bool          masterOn = false;
+
+// Safe shutdown in progress: pumps are OFF, valves close once the pumps have
+// run down. While set, SET <out> 1 is refused with NAK BUSY.
+bool          stopping = false;
+bool          pumpStopSeen = false;  // a pump has gone OFF since boot
+unsigned long lastPumpOffMs = 0;     // when the last pump went OFF
 
 LinkState     linkState = LINK_WAIT;
 unsigned long lastValidCmdMs = 0;
@@ -80,20 +89,45 @@ void setOutput(uint8_t i, bool on) {
     outputOn[i] = true;
     outputOnSince[i] = millis();
   } else {
+    if (outputOn[i] && OUTPUTS[i].isPump) {  // start of the pump run-down
+      lastPumpOffMs = millis();
+      pumpStopSeen = true;
+    }
     digitalWrite(OUTPUTS[i].pin, levelFor(false, OUTPUTS[i].activeLow));
     outputOn[i] = false;
     if (!anyOutputOn()) writeMaster(false); // load off first, then the supply
   }
 }
 
-// Every output and the master OFF. Does not touch the max-ON latches: the
-// watchdog uses this too, and only the Pi may clear a latch (ALLOFF command).
-void allOff() {
+// Step 2 of a safe shutdown, called from loop(): once every pump has been OFF
+// for PUMP_RUNDOWN_MS, close the valves (setOutput then drops the master).
+void serviceShutdown() {
+  if (!stopping) return;
+  if (anyOutputOn()) {
+    if (pumpStopSeen && millis() - lastPumpOffMs < PUMP_RUNDOWN_MS) return;
+    for (uint8_t i = 0; i < OUTPUT_COUNT; i++) setOutput(i, false);
+  }
+  stopping = false;
+}
+
+// Step 1 of a safe shutdown: pumps OFF now; valves follow in serviceShutdown().
+// If no pump ran in the last PUMP_RUNDOWN_MS the valves close straight away.
+// Does not touch the max-ON latches: only the Pi may clear them (ALLOFF).
+void startSafeShutdown() {
+  for (uint8_t i = 0; i < OUTPUT_COUNT; i++)
+    if (OUTPUTS[i].isPump) setOutput(i, false);
+  stopping = true;
+  serviceShutdown();
+}
+
+// Boot only: everything OFF at once (nothing can be running yet).
+void allOffNow() {
   for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
     digitalWrite(OUTPUTS[i].pin, levelFor(false, OUTPUTS[i].activeLow));
     outputOn[i] = false;
   }
   writeMaster(false);
+  stopping = false;
 }
 
 void clearAllLatches() {
@@ -156,6 +190,9 @@ void printStatusFields() {
     any = true;
   }
   if (!any) Serial.print('-');
+  // 1 while a safe shutdown is waiting for the pumps to run down.
+  Serial.print(F(" STOPPING="));
+  Serial.print(stopping ? '1' : '0');
   if (FLOW_ENABLED) {
     Serial.print(F(" FLOW="));
     Serial.print(readFlowPulses());
@@ -216,6 +253,7 @@ void handleLine(char *line) {
     else { sendNak(id, "BADVAL"); return; }
     feedLinkWatchdog();                    // well-formed: the Pi is alive
     if (on && maxOnLatched[idx]) { sendNak(id, "MAXON"); return; }
+    if (on && stopping)          { sendNak(id, "BUSY");  return; }
     if (!on) maxOnLatched[idx] = false;    // SET x 0 = the Pi has seen the cap
     setOutput(idx, on);
     sendAckStart(id);
@@ -227,7 +265,7 @@ void handleLine(char *line) {
   } else if (strcasecmp(cmd, "ALLOFF") == 0) {
     if (arg1) { sendNak(id, "BADARGS"); return; }
     feedLinkWatchdog();
-    allOff();
+    startSafeShutdown();                   // ACK now; valves may close up to 1 s later
     clearAllLatches();
     sendAckStart(id); Serial.println(F(" ALLOFF"));
 
@@ -289,24 +327,29 @@ void pollSerial() {
 void checkLinkWatchdog() {
   if (linkState != LINK_OK) return;        // nothing to protect before the first command
   if (millis() - lastValidCmdMs > LINK_TIMEOUT_MS) {
-    allOff();
+    startSafeShutdown();
     linkState = LINK_LOST;
     if (linkTrips < 0xFFFF) linkTrips++;
     Serial.println(F("EVT WATCHDOG ALLOFF"));
   }
 }
 
+// Any output over its cap -> latch it, report it, and shut the whole system
+// down in safe order (closing one valve under a running pump is not safe).
 void checkMaxOnTime() {
+  if (stopping) return;                    // everything is going OFF already
   unsigned long now = millis();
+  bool capped = false;
   for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
-    if (outputOn[i] && OUTPUTS[i].maxOnMs > 0 &&
+    if (outputOn[i] && !maxOnLatched[i] && OUTPUTS[i].maxOnMs > 0 &&
         now - outputOnSince[i] >= OUTPUTS[i].maxOnMs) {
-      setOutput(i, false);
       maxOnLatched[i] = true;
       Serial.print(F("EVT MAXON "));
       Serial.println(OUTPUTS[i].name);
+      capped = true;
     }
   }
+  if (capped) startSafeShutdown();
 }
 
 void updateStatusLed() {
@@ -329,7 +372,7 @@ void setup() {
     digitalWrite(MASTER_PIN, levelFor(false, MASTER_ACTIVE_LOW));
     pinMode(MASTER_PIN, OUTPUT);
   }
-  allOff();
+  allOffNow();
 
   pinMode(STATUS_LED_PIN, OUTPUT);
 
@@ -355,5 +398,6 @@ void loop() {
   pollSerial();
   checkLinkWatchdog();
   checkMaxOnTime();
+  serviceShutdown();
   updateStatusLed();
 }

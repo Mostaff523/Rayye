@@ -33,7 +33,24 @@ std::string tick() { Serial.out.clear(); loop(); return Serial.out; }
 // active-LOW (config.h default): ON = LOW, OFF = HIGH
 bool on(int pin)  { return pinLevel[pin] == LOW; }
 bool off(int pin) { return pinLevel[pin] == HIGH; }
-const int SV1 = 22, SV2 = 23, SV3 = 24, P1 = 26, MASTER = 28;
+const int SV1 = 22, SV2 = 23, SV3 = 24, P1 = 26, P2 = 27, MASTER = 28;
+
+bool stopping1(const std::string &id) {
+  return send("STATUS " + id).find(" STOPPING=1 ") != std::string::npos;
+}
+
+// PING once a second until an EVT appears (max n seconds); return the EVT lines.
+std::string pingUntilEvent(int seconds) {
+  std::string events;
+  for (int k = 0; k < seconds; k++) {
+    fakeMillis += 1000;
+    std::string out = send("PING k");
+    for (size_t a = 0, b; (b = out.find('\n', a)) != std::string::npos; a = b + 1)
+      if (out.compare(a, 3, "EVT") == 0) events += out.substr(a, b - a + 1);
+    if (!events.empty()) break;
+  }
+  return events;
+}
 
 // STATUS minus the UP= field, which depends on time.
 std::string statusNoUp(const std::string &id) {
@@ -46,7 +63,7 @@ int main() {
   // --- boot -----------------------------------------------------------------
   captureResetFlags();
   setup();
-  CHECK_EQ("boot event", Serial.out, "EVT BOOT POWERON FW=0.2.0 PROTO=1\n");
+  CHECK_EQ("boot event", Serial.out, "EVT BOOT POWERON FW=0.3.0 PROTO=2\n");
   bool allOffAtBoot = true;
   for (int p = 22; p <= 28; p++) allOffAtBoot &= off(p);
   CHECK("all outputs + master OFF at boot", allOffAtBoot);
@@ -56,11 +73,11 @@ int main() {
 
   // --- handshake ------------------------------------------------------------
   CHECK_EQ("VERSION", send("VERSION v1"),
-           "ACK v1 FW=0.2.0 PROTO=1 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW "
+           "ACK v1 FW=0.3.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW "
            "OUTPUTS=SV1,SV2,SV3,SV4,P1,P2\n");
   CHECK_EQ("PING", send("PING a1"), "ACK a1 PONG\n");
   CHECK_EQ("STATUS idle", statusNoUp("s1"),
-           "ACK s1 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=0 MAXON=- FLOW=0\n");
+           "ACK s1 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=0 MAXON=- STOPPING=0 FLOW=0\n");
 
   // --- SET and the master relay ---------------------------------------------
   CHECK_EQ("SET SV1 1", send("SET a2 SV1 1"), "ACK a2 SV1=1\n");
@@ -101,7 +118,7 @@ int main() {
   fakeMillis += 5000;
   CHECK_EQ("trip reported once", tick(), "");
   CHECK_EQ("TRIPS counts the trip", statusNoUp("w2"),
-           "ACK w2 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=1 MAXON=- FLOW=0\n");
+           "ACK w2 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=1 MAXON=- STOPPING=0 FLOW=0\n");
   CHECK("link OK again after a command", linkState == LINK_OK);
 
   send("SET w3 SV1 1");
@@ -128,7 +145,7 @@ int main() {
   CHECK("SV2 OFF after cap", off(SV2) && off(MASTER));
   CHECK_EQ("SET 1 refused while latched", lastReply, "NAK m1805 MAXON\n");
   CHECK_EQ("STATUS shows latch", statusNoUp("m2"),
-           "ACK m2 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=2 MAXON=SV2 FLOW=0\n");
+           "ACK m2 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=2 MAXON=SV2 STOPPING=0 FLOW=0\n");
   CHECK_EQ("other outputs unaffected", send("SET m3 SV3 1"), "ACK m3 SV3=1\n");
   send("SET m4 SV3 0");
   CHECK_EQ("SET 0 clears the latch", send("SET m5 SV2 0"), "ACK m5 SV2=0\n");
@@ -139,6 +156,71 @@ int main() {
   send("ALLOFF m8");
   CHECK_EQ("ALLOFF clears the latch", send("SET m9 SV2 1"), "ACK m9 SV2=1\n");
   send("ALLOFF m10");
+
+  // --- safe shutdown order: pumps OFF, wait 1 s, valves OFF, master OFF -----
+  send("SET o1 SV1 1"); send("SET o2 SV3 1"); send("SET o3 P1 1"); send("SET o4 P2 1");
+  CHECK_EQ("ALLOFF is ACKed at once", send("ALLOFF o5"), "ACK o5 ALLOFF\n");
+  CHECK("ALLOFF: P1 and P2 OFF first", off(P1) && off(P2));
+  CHECK("ALLOFF: valves and master still ON", on(SV1) && on(SV3) && on(MASTER));
+  CHECK("STATUS shows STOPPING=1", stopping1("o6"));
+  CHECK_EQ("SET 1 refused while stopping", send("SET o7 P1 1"), "NAK o7 BUSY\n");
+  CHECK("refused SET left P1 OFF", off(P1));
+  fakeMillis += 999; tick();
+  CHECK("valves still open at 999 ms", on(SV1) && on(SV3) && on(MASTER));
+  fakeMillis += 1; tick();
+  CHECK("valves + master OFF at 1000 ms", off(SV1) && off(SV3) && off(MASTER));
+  CHECK("STOPPING=0 when done", !stopping1("o8"));
+  CHECK_EQ("SET accepted after shutdown", send("SET o9 SV1 1"), "ACK o9 SV1=1\n");
+
+  // No pump ran in the last second -> nothing to wait for.
+  CHECK_EQ("ALLOFF with valves only", send("ALLOFF o10"), "ACK o10 ALLOFF\n");
+  CHECK("valves-only ALLOFF closes at once", off(SV1) && off(MASTER) && !stopping1("o11"));
+
+  // The Pi stopped P1 400 ms before ALLOFF: valves wait the remaining 600 ms.
+  send("SET r1 SV2 1"); send("SET r2 P1 1"); send("SET r3 P1 0");
+  fakeMillis += 400;
+  send("ALLOFF r4");
+  fakeMillis += 599; tick();
+  CHECK("run-down counts from the pump stop", on(SV2));
+  fakeMillis += 1; tick();
+  CHECK("valve closes 1 s after the pump stop", off(SV2) && off(MASTER));
+
+  // SET x 0 is still accepted while stopping (closing early is safe: pumps are OFF).
+  send("SET r5 SV1 1"); send("SET r6 P2 1"); send("ALLOFF r7");
+  CHECK_EQ("SET 0 accepted while stopping", send("SET r8 SV1 0"), "ACK r8 SV1=0\n");
+  CHECK("closing the last valve drops the master", off(SV1) && off(MASTER));
+  fakeMillis += 1000; tick();
+  CHECK("stopping ends", !stopping1("r9"));
+
+  // Link watchdog: same order.
+  send("SET g1 SV1 1"); send("SET g2 P2 1");
+  fakeMillis = lastValidCmdMs + 3001;
+  CHECK_EQ("watchdog trip", tick(), "EVT WATCHDOG ALLOFF\n");
+  CHECK("watchdog: P2 OFF first", off(P2) && on(SV1) && on(MASTER));
+  fakeMillis += 1000; tick();
+  CHECK("watchdog: valve + master OFF 1 s later", off(SV1) && off(MASTER));
+
+  // Max-ON on a valve while a pump runs: whole system shuts down in order,
+  // only the capped valve is latched.
+  send("SET h1 SV2 1");
+  fakeMillis += 1000;
+  send("SET h2 SV3 1"); send("SET h3 P1 1");
+  CHECK_EQ("cap on SV2 reported once", pingUntilEvent(1900), "EVT MAXON SV2\n");
+  CHECK("max-ON: P1 OFF first", off(P1) && on(SV2) && on(SV3) && on(MASTER));
+  fakeMillis += 1000; tick();
+  CHECK("max-ON: valves + master OFF 1 s later", off(SV2) && off(SV3) && off(MASTER));
+  CHECK("only SV2 latched", send("STATUS h4").find(" MAXON=SV2 ") != std::string::npos);
+  CHECK_EQ("P1 not latched", send("SET h5 P1 1"), "ACK h5 P1=1\n");
+  CHECK_EQ("SV2 still latched", send("SET h6 SV2 1"), "NAK h6 MAXON\n");
+
+  // Max-ON on a pump: pump OFF at once, valve 1 s later.
+  send("ALLOFF h7");
+  send("SET i1 P2 1"); fakeMillis += 1000; send("SET i2 SV4 1");
+  CHECK_EQ("cap on P2 reported once", pingUntilEvent(1900), "EVT MAXON P2\n");
+  CHECK("pump cap: P2 OFF at once, valve still ON", off(P2) && on(25) && on(MASTER));
+  fakeMillis += 1000; tick();
+  CHECK("pump cap: valve + master OFF 1 s later", off(25) && off(MASTER));
+  send("ALLOFF i3");
 
   // --- flow meter ---------------------------------------------------------------
   onFlowPulse(); onFlowPulse(); onFlowPulse();

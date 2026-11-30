@@ -24,7 +24,7 @@ The Mega only switches outputs. The Pi decides everything (docs/DECISIONS.md).
 - **Max ON time** – 30 min hard cap per output (`VALVE_MAX_ON_MS`, `PUMP_MAX_ON_MS`). Tune later.
 
 ## Serial protocol
-**The protocol is specified in [docs/SERIAL_PROTOCOL.md](../../docs/SERIAL_PROTOCOL.md) (PROTO=1).**
+**The protocol is specified in [docs/SERIAL_PROTOCOL.md](../../docs/SERIAL_PROTOCOL.md) (PROTO=2).**
 That file is the contract with `edge/`; keep it and the firmware in step and bump
 `PROTOCOL_VERSION` in `config.h` on any change the Pi must know about.
 
@@ -34,15 +34,20 @@ Quick reference: `PING`, `SET <out> <0|1>`, `ALLOFF`, `STATUS`, `VERSION`, each 
 
 ## Safety behaviour
 1. **Boot:** every output pin is written OFF before it is made an output; master relay OFF.
-2. **Link watchdog:** 3 s without a valid command → all OFF + master OFF, LED blinks fast.
+2. **Link watchdog:** 3 s without a valid command → safe shutdown (6.), LED blinks fast.
    It only arms after the first valid command, so a Mega with no Pi just sits with everything OFF.
 3. **Hardware watchdog (2 s):** if the firmware hangs, the Mega resets → boot state (all OFF).
    Very old Mega bootloaders loop forever after a watchdog reset; if that happens set
    `HW_WATCHDOG_ENABLED = false` and note it.
 4. **Master supply cut (D28):** ON only while at least one output is ON. Switching on: master
    first, 50 ms settle, then the load. Switching off: load first, then master.
-5. **Max ON time:** last-resort cap per output (30 min). The output is then latched OFF:
-   `SET x 1` gets `NAK <id> MAXON` until the Pi sends `SET x 0` or `ALLOFF`.
+5. **Max ON time:** last-resort cap per output (30 min). That output is latched
+   (`SET x 1` gets `NAK <id> MAXON` until `SET x 0` or `ALLOFF`) and the whole system does a
+   safe shutdown (6.).
+6. **Safe shutdown order** (`ALLOFF`, link watchdog, max-ON): P1 + P2 OFF → wait
+   `PUMP_RUNDOWN_MS` (1 s, from the last pump stop) → SV1–SV4 OFF → master OFF. Non-blocking;
+   during the wait `STATUS` shows `STOPPING=1` and `SET x 1` gets `NAK <id> BUSY`.
+   A hardware-watchdog reset or power loss still drops everything at once.
 
 Status LED (D13 "L"): slow 1 Hz blink = link OK; fast 5 Hz blink = waiting for the Pi or link lost.
 
@@ -53,12 +58,14 @@ Do this for D22–D28 (D28 = master).
 
 1. Upload `rayye_mega`. Close the Arduino IDE Serial Monitor.
 2. `pip install pyserial`, then `python bench.py COM5` (your port).
-3. Expect `<< EVT BOOT ... FW=0.2.0 PROTO=1` and all 7 LEDs OFF. On-board L LED blinks fast, then slowly
+3. Expect `<< EVT BOOT ... FW=0.3.0 PROTO=2` and all 7 LEDs OFF. On-board L LED blinks fast, then slowly
    once pings start.
 4. `SET SV1 1` → SV1 LED and master LED ON. `SET SV1 0` → both OFF.
 5. `SET SV2 1`, `SET P1 1` → both on, master on. `SET SV2 0` → master stays on (P1 still on).
-6. `ALLOFF` → everything OFF.
-7. `SET P2 1`, then `pause` → within ~3 s: `EVT WATCHDOG ALLOFF`, all LEDs OFF, L LED fast.
+6. `SET SV2 1` again, then `ALLOFF` → P1 LED OFF at once, SV2 LED and master LED OFF about 1 s
+   later (safe shutdown order). `SET P1 1` straight after `ALLOFF` → `NAK ... BUSY`.
+7. `SET SV1 1`, `SET P2 1`, then `pause` → within ~3 s: `EVT WATCHDOG ALLOFF`, P2 LED OFF,
+   SV1 + master LEDs OFF 1 s later, L LED fast.
    `resume`, `STATUS` → all 0, `TRIPS=1`.
 8. Error handling: `SET SV9 1` → `NAK ... BADOUT`; `SET SV1 5` → `NAK ... BADVAL`.
 9. Unplug/replug USB with an output ON → it comes back OFF with `EVT BOOT`.
