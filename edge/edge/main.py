@@ -1,0 +1,849 @@
+"""Rayye edge controller - the Pi is the decision-maker (docs/DECISIONS.md).
+
+Every tick (0.2 s) the controller:
+  1. keeps the Mega link alive (PING every < 1 s, STATUS every 10 s / 1 s while pumping),
+  2. reads the soil (2 per zone) / tank level / rain sensors,
+  3. decides: start a zone when it is dry, stop it when wet / too long / unsafe,
+  4. reconciles the outputs it wants with what the Mega reports (re-sends after a
+     Mega reboot or watchdog trip),
+  5. logs events + telemetry to SQLite (and optionally heartbeats to the cloud).
+
+Hydraulics (edge/interlocks.py, docs/HARDWARE.md):
+    water tank -SV1-+
+                    +-> P1 -> MV1 -> flow meter -+-SV3-> Zone 1
+    fert. tank -SV2-+                            +-SV4-> Zone 2
+One zone run:
+    start: source valve (SV1 or SV2) + zone valve (SV3/SV4) ON, MV1 open  ->  P1 ON
+    stop:  P1 + P2 OFF -> 1 s -> zone + source valve OFF -> MV1 closed
+           (same order as the Mega's PROTO=2 safe shutdown, which handles lockout /
+           shutdown via ALLOFF; while it runs (STOPPING=1) the Pi sends no SETs)
+Every SET ... 1 is checked against the hard interlocks first, and the state the Mega
+reports is checked every tick (breach -> P1 OFF + lockout).
+
+Open decisions are kept as clearly marked HOOKS in Controller:
+    tank_empty()     "tank empty, stop pump" rule (ultrasonic logic TBD)
+    select_source()  water vs fertigation (manual or scheduled for now; trigger TBD)
+    refill_wanted()  P2 refill of the water tank (TBD - never runs yet)
+
+Run in simulation (no hardware):
+    python -m edge.main --duration 120 --speed 30
+    python -m edge.main --scenario noflow
+    python -m edge.main --source fert
+Real Mega (LED bench) with simulated sensors + MV1:
+    python -m edge.main --port COM5
+"""
+
+import argparse
+import logging
+import signal
+import sys
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from edge.config import Config
+from edge.interlocks import (MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, check_switch_on,
+                             violations)
+from edge.mega_link import (OUTPUTS, PUMPS, LinkDown, MegaLink, ProcessTransport,
+                            ProtocolMismatch, RealClock, SerialTransport)
+from edge.mv1_tuya import MV1Valve
+from edge.storage import Storage
+
+log = logging.getLogger("rayye.main")
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+# --------------------------------------------------------------------------
+# Plant layout (confirmed 2026-11-30, docs/HARDWARE.md). One ESP32 node per zone,
+# two soil sensors per node; the zone's moisture is the mean of the sensors reporting.
+# --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Zone:
+    name: str
+    valve: str
+    sensors: tuple
+
+
+ZONES = (
+    Zone("1", "SV3", ("SM1A", "SM1B")),   # ESP32 node 1
+    Zone("2", "SV4", ("SM2A", "SM2B")),   # ESP32 node 2
+)
+PUMP = MAIN_PUMP                          # P1, centrifugal main pump
+
+
+@dataclass
+class Settings:
+    dry_pct: float = 30.0          # start watering below this
+    wet_pct: float = 45.0          # stop at or above this
+    max_run_s: float = 10 * 60     # Pi limit per run, well below the Mega's 30 min cap
+    soak_s: float = 15 * 60        # wait after a run before the same zone again
+    tank_empty_pct: float = 15.0   # PLACEHOLDER for the tank-empty hook (ultrasonic logic TBD)
+    source: str = "water"          # manual source choice: "water" (SV1) or "fert" (SV2)
+    source_mode: str = "manual"    # "manual" or "schedule" (fertigation trigger TBD)
+    fert_hours: tuple = ()         # schedule mode: local hours (0-23) that use fertigation
+    flow_check: bool = True
+    flow_grace_s: float = 8.0      # pump may run this long before flow must show
+    flow_window_s: float = 5.0
+    min_flow_lpm: float = 0.5
+    pulses_per_litre: float = 450.0  # TBD for the real meter
+    status_stopping_s: float = 0.25  # STATUS poll while the Mega runs a safe shutdown
+    mv1_timeout_s: float = 30.0
+    status_idle_s: float = 10.0
+    status_running_s: float = 1.0
+    reconnect_s: float = 5.0
+    mismatch_retry_s: float = 60.0
+    reboot_limit: int = 3          # Mega reboots within reboot_window_s -> lockout
+    reboot_window_s: float = 600.0
+    telemetry_s: float = 30.0
+    tick_s: float = 0.2
+    print_s: float = 2.0
+    zones: tuple = field(default=ZONES)
+
+
+# --------------------------------------------------------------------------
+# MV1 runs in a worker thread: a real motorised valve takes 3-10 s to travel,
+# and the control loop must keep pinging the Mega meanwhile.
+# --------------------------------------------------------------------------
+class MV1Control:
+
+    def __init__(self, valve, clock, run_async=True):
+        self.valve = valve
+        self.clock = clock
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="mv1") if run_async else None
+        self.target = None
+        self.failed = None
+        self._future = None
+        self._pending = None
+        self._since = None
+
+    @property
+    def state(self):
+        return self.valve.state
+
+    @property
+    def busy(self):
+        return self._future is not None
+
+    def request(self, target):
+        if self.busy:
+            if target != self.target:
+                self._pending = target
+            return
+        self._pending = None
+        if self.valve.state == target and self.failed is None:
+            self.target = target
+            return
+        self.target = target
+        self.failed = None
+        self._since = self.clock.now()
+        fn = self.valve.open if target == "open" else self.valve.close
+        if self._pool is not None:
+            self._future = self._pool.submit(fn)
+        else:
+            self._future = Future()
+            try:
+                self._future.set_result(fn())
+            except Exception as error:  # noqa: BLE001 - driver errors become a failure
+                self._future.set_exception(error)
+
+    def poll(self, timeout_s):
+        if self._future is None:
+            return
+        if not self._future.done():
+            if self.clock.now() - self._since > timeout_s:
+                self.failed = f"MV1 did not reach '{self.target}' within {timeout_s:.0f} s"
+            return
+        try:
+            ok = self._future.result()
+            error = None
+        except Exception as exc:  # noqa: BLE001
+            ok, error = False, exc
+        self._future = None
+        if not ok:
+            self.failed = f"MV1 did not reach '{self.target}'" + (f": {error}" if error else "")
+        if self._pending:
+            self.request(self._pending)
+
+    def close_blocking(self):
+        if self._future is not None:
+            try:
+                self._future.result(timeout=30)
+            except Exception:  # noqa: BLE001
+                pass
+            self._future = None
+        try:
+            self.valve.close()
+        except Exception as error:  # noqa: BLE001
+            log.error("MV1 close on shutdown failed: %s", error)
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+
+
+# --------------------------------------------------------------------------
+# The decision-maker
+# --------------------------------------------------------------------------
+class Controller:
+
+    def __init__(self, link, mv1, read_sensors, storage, clock=RealClock,
+                 settings=None, simulated=True, wallclock=time.localtime):
+        self.link = link
+        self.mv1 = mv1
+        self.read_sensors = read_sensors
+        self.storage = storage
+        self.clock = clock
+        self.s = settings or Settings()
+        self.simulated = simulated
+        self.wallclock = wallclock
+        self.zones = {z.name: z for z in self.s.zones}
+
+        self.wanted = {name: False for name in OUTPUTS}
+        self.phase = "idle"            # idle | opening | running | stopping
+        self.zone = None
+        self.source = None             # source of the current run: "water" | "fert"
+        self.phase_since = clock.now()
+        self.run_started = None
+        self.stop_reason = None
+        self._soak_after = True
+        self.last_run_end = {}         # zone -> time
+        self.sensors = {}
+        self.flow_lpm = 0.0
+
+        self.mismatch = None
+        self.lockout = storage.get_setting("controller_lockout", None)
+        self._next_connect = clock.now()
+        self._next_status = clock.now()
+        self._next_telemetry = clock.now()
+        self._next_print = clock.now()
+        self._flow_samples = []        # (time, pulses)
+        self._pump_on_since = None
+        self._reboots = []
+        self._stop = threading.Event()
+        self.started_at = clock.now()
+
+        if self.lockout:
+            log.critical("LOCKED OUT: %s - no watering until reset (--reset-lockout)", self.lockout)
+
+    # ------------------------------------------------------------ events/alerts
+    def event(self, severity, message):
+        getattr(log, {"critical": "critical", "warning": "warning"}.get(severity, "info"))(message)
+        self.storage.log_event(severity, message)
+
+    def set_lockout(self, reason):
+        if not self.lockout:
+            self.lockout = reason
+            self.storage.set_setting("controller_lockout", reason)
+            self.event("critical", f"LOCKOUT: {reason}")
+        if self.phase in ("opening", "running"):
+            self._stop_run(f"lockout: {reason}")
+        if self.link.ready:
+            try:
+                self.link.command("ALLOFF")   # Mega safe shutdown: pumps now, valves 1 s later
+            except LinkDown:
+                pass
+
+    def reset_lockout(self):
+        if self.lockout:
+            self.event("info", f"Lockout reset (was: {self.lockout})")
+        self.lockout = None
+        self.storage.set_setting("controller_lockout", None)
+
+    # -------------------------------------------------------------- main loop
+    def run(self, duration=None, hook=None):
+        """Loop until stop() / Ctrl+C / duration (seconds) is reached."""
+        end = None if duration is None else self.clock.now() + duration
+        try:
+            while not self._stop.is_set() and (end is None or self.clock.now() < end):
+                self.tick()
+                if hook:
+                    hook(self)
+                self.clock.sleep(self.s.tick_s)
+        except KeyboardInterrupt:
+            log.info("Ctrl+C")
+        finally:
+            self.shutdown()
+
+    def stop(self):
+        self._stop.set()
+
+    def tick(self):
+        now = self.clock.now()
+
+        if not self.link.ready:
+            if self.phase in ("opening", "running"):
+                self._stop_run("Mega link down")
+            self._connect(now)
+
+        try:
+            if self.link.ready or self.link.needs_handshake:
+                self.link.poll()
+                self._handle_events(now)
+                if self.link.needs_handshake:
+                    log.info("Re-handshake after Mega reboot")
+                    self.link.handshake()
+                    self._flow_samples.clear()
+                if self.clock.now() >= self._next_status:
+                    self.link.status()
+                    self._schedule_status()
+                    self._handle_events(now)
+        except (LinkDown, ProtocolMismatch) as error:
+            self._link_lost(error)
+
+        self.sensors = self.read_sensors()
+        self.mv1.poll(self.s.mv1_timeout_s)
+        self._track_flow(self.clock.now())
+        self._check_interlocks()
+        self._decide(self.clock.now())
+
+        try:
+            if self.link.ready:
+                self._reconcile()
+                self._handle_events(now)
+                self.link.keepalive()
+        except LinkDown as error:
+            self._link_lost(error)
+
+        now = self.clock.now()
+        if now >= self._next_telemetry:
+            self._next_telemetry = now + self.s.telemetry_s
+            self.storage.save_telemetry(Config.DEVICE_ID, self.snapshot(), simulated=self.simulated)
+        if now >= self._next_print:
+            self._next_print = now + self.s.print_s
+            print(self.status_line(), flush=True)
+
+    def shutdown(self):
+        log.info("Shutting down: everything OFF")
+        self.wanted = {name: False for name in OUTPUTS}
+        if self.link.ready:
+            try:
+                self.link.command("ALLOFF")   # Mega does the safe order (pumps -> 1 s -> valves)
+                if not self.link.wait_stopped(2.5):
+                    log.error("Mega still STOPPING after ALLOFF")
+            except LinkDown:
+                pass
+        self.mv1.close_blocking()             # pumps are OFF by now
+        self.link.close()
+        self.flow_lpm = 0.0
+        self.event("info", "Controller stopped (outputs OFF, MV1 closed)")
+
+    # ---------------------------------------------------------------- the link
+    def _connect(self, now):
+        if now < self._next_connect:
+            return
+        try:
+            self.link.connect()
+            self.mismatch = None
+            self.event("info", f"Mega link up (FW={self.link.version.get('FW')} "
+                               f"PROTO={self.link.version.get('PROTO')})")
+            self.link.take_events()        # BOOT from our own port open: expected
+            self._schedule_status()
+        except ProtocolMismatch as error:
+            if self.mismatch != str(error):
+                self.event("critical", f"{error} - refusing to drive outputs")
+            self.mismatch = str(error)
+            self.link.close()
+            self._next_connect = now + self.s.mismatch_retry_s
+        except LinkDown as error:
+            self.event("warning", f"Mega connect failed: {error}")
+            self.link.close()
+            self._next_connect = now + self.s.reconnect_s
+
+    def _link_lost(self, error):
+        self.event("critical" if isinstance(error, ProtocolMismatch) else "warning",
+                   f"Mega link lost: {error} - Mega watchdog starts a safe shutdown within 3 s")
+        self.link.close()
+        self._next_connect = self.clock.now()
+        if self.phase in ("opening", "running"):
+            # No soak: if the zone is still dry it starts again once the link is back.
+            self._stop_run("Mega link down", soak=False)
+        self._count_glitch(self.clock.now(), "Mega link lost")
+
+    def _count_glitch(self, now, what):
+        """Mega reboots / link losses. Too many = power or cable problem (e.g. pump inrush
+        browning out the Mega): stop trying to water and wait for a human."""
+        self._reboots = [t for t in self._reboots if now - t < self.s.reboot_window_s] + [now]
+        if len(self._reboots) >= self.s.reboot_limit:
+            self.set_lockout(f"{what}: {len(self._reboots)} Mega reboots/link losses in "
+                             f"{self.s.reboot_window_s / 60:.0f} min (power supply? cable?)")
+
+    def _schedule_status(self):
+        busy = self.link.state.get(PUMP) or self.phase in ("opening", "running", "stopping")
+        every = self.s.status_running_s if busy else self.s.status_idle_s
+        if self.link.stopping:
+            every = self.s.status_stopping_s   # watch the Mega's run-down closely
+        self._next_status = self.clock.now() + every
+
+    def _handle_events(self, now):
+        for name, detail in self.link.take_events():
+            if name in ("BOOT", "REBOOT_DETECTED"):
+                severity = "warning" if detail in ("WDT", "BROWNOUT") or name == "REBOOT_DETECTED" else "info"
+                self.event(severity, f"Mega rebooted ({detail}) - outputs were cut, restoring wanted state")
+                self._flow_samples.clear()
+                self._count_glitch(now, "Mega rebooted")
+            elif name in ("WATCHDOG", "TRIPS"):
+                self.event("warning", f"Mega link watchdog tripped ({detail}) - safe shutdown; "
+                                      f"re-sending wanted outputs once STOPPING=0")
+            elif name in ("MAXON", "MAXON_NAK"):
+                self.set_lockout(f"Mega max-ON cap hit on {detail} (Pi timer should have stopped it)")
+            elif name == "BUSY":
+                log.info("Mega busy (safe shutdown running): SET %s 1 refused - retry after STOPPING=0",
+                         detail)
+            else:
+                self.event("warning", f"Mega {name}: {detail}")
+            self._next_status = self.clock.now()   # check STATUS after every EVT
+
+    def _reconcile(self):
+        """Make the Mega match self.wanted. OFF pumps -> OFF valves -> ON valves -> ON pumps.
+
+        PROTO=2 rules: while the Mega runs a safe shutdown (STOPPING=1) send nothing - it
+        refuses ON with NAK BUSY, and an early valve OFF would cut its pump run-down. Outside
+        of that, a valve only goes OFF once every pump has been OFF for >= 1 s (section 6.9).
+        """
+        if self.link.stopping:
+            return
+        def order(item):
+            name, on = item
+            pump = name in PUMPS
+            return (0 if not on and pump else 1 if not on else 2 if not pump else 3)
+        for name, on in sorted(self.wanted.items(), key=order):
+            if self.link.state[name] == on:
+                continue
+            if not on and name not in PUMPS and not self.link.valves_may_close():
+                continue                   # pumps first, then 1 s, then valves
+            if on and (self.lockout or name in self.link.latched):
+                continue
+            if on and name != REFILL_PUMP and self.phase not in ("opening", "running"):
+                continue                   # only an active run may switch the water path ON
+            if on and name == PUMP and not self._pump_allowed():
+                continue
+            if on and check_switch_on(self.link.state, self.mv1.state == "open", name):
+                continue                   # hard interlock: never send it
+            reply = self.link.set_output(name, on)
+            if reply.ok:
+                continue
+            if reply.reason == "BUSY":
+                self._next_status = self.clock.now()   # watch STOPPING, decide again after
+                return
+            if reply.reason != "MAXON":
+                self.set_lockout(f"Mega refused SET {name} {int(on)}: {reply.reason}")
+                return
+
+    def _pump_allowed(self):
+        """P1 only for this run's path: its source + zone valve confirmed ON, MV1 open.
+        (check_switch_on() then enforces the hard interlocks on top.)"""
+        z = self.zones.get(self.zone)
+        return (z is not None and self.source in SOURCE_VALVES and self.mv1.state == "open"
+                and self.link.state[SOURCE_VALVES[self.source]] and self.link.state[z.valve])
+
+    def _check_interlocks(self):
+        """What the Mega REPORTS must satisfy the interlocks too (stuck relay, wiring
+        fault, MV1 closing on its own...). Breach -> P1 OFF at once + lockout."""
+        if not self.link.ready:
+            return
+        broken = violations(self.link.state, self.mv1.state == "open")
+        if broken:
+            try:
+                if self.link.state[PUMP]:
+                    self.link.set_output(PUMP, False)
+            except LinkDown:
+                pass
+            self.set_lockout("interlock: " + "; ".join(broken))
+
+    # --------------------------------------------------------------- the rules
+    # ---- HOOKS for rules that are not decided yet (docs/STATUS.md "Waiting on Mostafa")
+    def tank_empty(self, source):
+        """HOOK - "tank empty, stop pump" rule for the tank feeding P1.
+
+        Tank levels come from ultrasonic sensors; their activation logic is TBD.
+        PLACEHOLDER rule: level below Settings.tank_empty_pct (or no reading) = empty.
+        Return a reason string to stop / block P1, or None if the tank may be used.
+        """
+        level = self.sensors.get("tank_pct", {}).get(source)
+        if level is None:
+            return f"{source} tank level missing"
+        if level < self.s.tank_empty_pct:
+            return f"{source} tank empty ({level:.0f}% < {self.s.tank_empty_pct:.0f}%)"
+        return None
+
+    def select_source(self):
+        """HOOK - which tank feeds the next run: "water" (SV1) or "fert" (SV2).
+
+        Fertigation trigger TBD. For now: manual (Settings.source / --source) or a
+        schedule of local hours (Settings.fert_hours, --source schedule).
+        """
+        if self.s.source_mode == "schedule":
+            return "fert" if self.wallclock().tm_hour in self.s.fert_hours else "water"
+        return self.s.source
+
+    def refill_wanted(self):
+        """HOOK - should P2 (submersible, well -> water tank) run now?
+
+        P2's role is an assumption and its control logic (tank level thresholds) is TBD,
+        so it never runs yet. Return True to have reconcile switch P2 ON.
+        """
+        return False
+
+    def _inhibit(self, source=None):
+        if self.lockout:
+            return f"lockout: {self.lockout}"
+        if self.mismatch:
+            return "Mega PROTO mismatch"
+        if not self.link.ready:
+            return "Mega link down"
+        empty = self.tank_empty(source or self.select_source())
+        if empty:
+            return empty
+        if self.sensors.get("rain"):
+            return "rain"
+        return None
+
+    def _moisture(self, zone):
+        """Mean of the zone's sensors that report; None if none does."""
+        readings = self.sensors.get("soil_moisture", {})
+        values = [readings[s] for s in zone.sensors if readings.get(s) is not None]
+        return round(sum(values) / len(values), 1) if values else None
+
+    def _decide(self, now):
+        self.wanted[REFILL_PUMP] = (bool(self.refill_wanted()) and not self.lockout
+                                    and self.phase != "stopping")
+        inhibit = self._inhibit(self.source)
+
+        if self.phase == "idle":
+            if (self.mv1.state != "closed" and not self.mv1.busy and not self.mv1.failed
+                    and not self.link.state[PUMP]):
+                self.mv1.request("closed")
+            if inhibit or self.mv1.busy:
+                return
+            candidates = []
+            for z in self.zones.values():
+                m = self._moisture(z)
+                if m is None:
+                    continue
+                if m < self.s.dry_pct and now - self.last_run_end.get(z.name, float("-inf")) >= self.s.soak_s:
+                    candidates.append((m, z.name))
+            if candidates:
+                self._start_run(min(candidates)[1], now)
+
+        elif self.phase == "opening":
+            if inhibit:
+                return self._stop_run(inhibit)
+            if self.mv1.failed:
+                return self.set_lockout(self.mv1.failed)
+            z = self.zones[self.zone]
+            self.wanted[SOURCE_VALVES[self.source]] = True
+            self.wanted[z.valve] = True
+            if self._pump_allowed():
+                self.wanted[PUMP] = True
+                self.phase, self.phase_since = "running", now
+                self.run_started = now
+                self.event("info", f"Zone {z.name}: P1 ON from the {self.source} tank "
+                                   f"(moisture {self._moisture(z)}%)")
+                self._schedule_status()
+            elif now - self.phase_since > self.s.mv1_timeout_s + 5:
+                self.set_lockout(f"Zone {z.name}: water path did not open in time")
+
+        elif self.phase == "running":
+            z = self.zones[self.zone]
+            m = self._moisture(z)
+            if inhibit:
+                self._stop_run(inhibit)
+            elif m is None:
+                self._stop_run(f"zone {z.name} soil sensors not reporting")
+            elif m >= self.s.wet_pct:
+                self._stop_run(f"wet ({m:.1f}% >= {self.s.wet_pct:.0f}%)")
+            elif now - self.run_started >= self.s.max_run_s:
+                self._stop_run(f"max run time {self.s.max_run_s / 60:.0f} min reached")
+            elif self._no_flow(now):
+                self.set_lockout(f"no flow ({self.flow_lpm:.1f} L/min) {self.s.flow_grace_s:.0f} s "
+                                 f"after pump start - dry-running pump?")
+
+        elif self.phase == "stopping":
+            # Pi ends the run itself: ALL pumps OFF first; the valves go OFF only once
+            # every pump has been OFF for 1 s (reconcile enforces it via valves_may_close).
+            z = self.zones.get(self.zone)
+            for p in PUMPS:
+                self.wanted[p] = False
+            pumps_off = not self.link.ready or not any(self.link.state[p] for p in PUMPS)
+            if pumps_off:
+                path = (z.valve, SOURCE_VALVES[self.source])
+                for v in path:
+                    self.wanted[v] = False
+                valves_off = not self.link.ready or not any(self.link.state[v] for v in path)
+                if valves_off:
+                    self.mv1.request("closed")
+                    if self.mv1.state == "closed" and not self.mv1.busy:
+                        self.event("info", f"Zone {z.name}: run finished ({self.stop_reason})")
+                        if self._soak_after:
+                            self.last_run_end[z.name] = now
+                        self._to_idle(now)
+                    elif self.mv1.failed:
+                        self.set_lockout(self.mv1.failed)
+                        self._to_idle(now)
+
+    def _to_idle(self, now):
+        self.phase, self.phase_since, self.zone, self.source = "idle", now, None, None
+
+    def _start_run(self, zone_name, now):
+        z = self.zones[zone_name]
+        self.zone = zone_name
+        self.source = self.select_source()
+        self.phase, self.phase_since = "opening", now
+        self.stop_reason = None
+        self.event("info", f"Zone {zone_name}: dry ({self._moisture(z)}% < {self.s.dry_pct:.0f}%) - "
+                           f"opening {SOURCE_VALVES[self.source]} ({self.source} tank) + MV1 + {z.valve}")
+        self.mv1.request("open")
+        self._schedule_status()
+
+    def _stop_run(self, reason, soak=True):
+        if self.phase not in ("opening", "running"):
+            return
+        self.stop_reason = reason
+        self._soak_after = soak
+        self.event("info", f"Zone {self.zone}: stopping - {reason}")
+        self.wanted[PUMP] = False
+        self.phase, self.phase_since = "stopping", self.clock.now()
+        self.run_started = None
+
+    # ------------------------------------------------------------------- flow
+    def _track_flow(self, now):
+        pump_on = self.link.ready and self.link.state[PUMP]
+        if pump_on and self._pump_on_since is None:
+            self._pump_on_since = now
+            self._flow_samples.clear()
+        elif not pump_on:
+            self._pump_on_since = None
+
+        pulses = self.link.flow_pulses
+        at = self.link.last_status_at
+        if pulses is None or at is None:
+            return
+        if self._flow_samples and self._flow_samples[-1][0] == at:
+            return
+        if self._flow_samples and pulses < self._flow_samples[-1][1]:
+            self._flow_samples.clear()     # counter reset (Mega reboot)
+        self._flow_samples.append((at, pulses))
+        self._flow_samples = [(t, p) for t, p in self._flow_samples if at - t <= self.s.flow_window_s]
+        if len(self._flow_samples) >= 2:
+            (t0, p0), (t1, p1) = self._flow_samples[0], self._flow_samples[-1]
+            if t1 > t0:
+                self.flow_lpm = (p1 - p0) / self.s.pulses_per_litre / (t1 - t0) * 60.0
+        if not pump_on:
+            self.flow_lpm = 0.0            # nothing pushes water with the pump off
+
+    def _no_flow(self, now):
+        if not self.s.flow_check or self._pump_on_since is None:
+            return False
+        if now - self._pump_on_since < self.s.flow_grace_s:
+            return False
+        window_full = (len(self._flow_samples) >= 2 and
+                       self._flow_samples[-1][0] - self._flow_samples[0][0] >= self.s.flow_window_s * 0.6)
+        return window_full and self.flow_lpm < self.s.min_flow_lpm
+
+    # ---------------------------------------------------------------- reports
+    def snapshot(self):
+        return {
+            "phase": self.phase,
+            "zone": self.zone,
+            "source": self.source,
+            "lockout": self.lockout,
+            "sensors": self.sensors,
+            "outputs": dict(self.link.state),
+            "wanted": dict(self.wanted),
+            "mv1": self.mv1.state,
+            "flow_lpm": round(self.flow_lpm, 2),
+            "link": "up" if self.link.ready else "down",
+            "mega_trips": self.link.trips,
+        }
+
+    def status_line(self):
+        t = self.clock.now() - self.started_at
+        moist = " ".join(f"Z{z.name} {m:4.1f}%" if (m := self._moisture(z)) is not None
+                         else f"Z{z.name}   -- " for z in self.zones.values())
+        tanks = " ".join(f"{k} {v:3.0f}%" for k, v in sorted(self.sensors.get("tank_pct", {}).items()))
+        outs = "".join(str(int(self.link.state[n])) for n in OUTPUTS)
+        phase = self.phase + (f" Z{self.zone}/{self.source}" if self.zone else "")
+        extra = f" | LOCKOUT: {self.lockout}" if self.lockout else ""
+        if not self.link.ready:
+            extra += " | LINK DOWN"
+        elif self.link.stopping:
+            extra += " | MEGA STOPPING"
+        return (f"[{t:6.1f}s] {phase:<18} | {moist} | tanks {tanks} | MV1 {self.mv1.state:<6} | "
+                f"SV1-4,P1,P2 {outs} | flow {self.flow_lpm:4.1f} L/min{extra}")
+
+
+# --------------------------------------------------------------------------
+# Simulation scenarios: one fault injected shortly after the first pump start
+# --------------------------------------------------------------------------
+SCENARIOS = {
+    "normal":   "Zone 1 is dry: SV1 + SV3 + MV1 -> P1, water until wet, close everything",
+    "noflow":   "Pipe blocked 3 s after pump start -> no-flow lockout",
+    "reboot":   "Mega brown-out 5 s into the run -> link lost in bootloader, reconnect, zone restarts",
+    "stall":    "Pi control loop hangs 4 s -> Mega watchdog cuts outputs, Pi restores them",
+    "tankempty": "Water tank drops below the tank-empty level mid-run -> P1 stops, no restart",
+    "interlock": "SV2 relay sticks ON mid-run (both sources open) -> P1 OFF + lockout",
+    "mute":     "Serial cable dead for 4 s -> link down, outputs cut, reconnect",
+    "rain":     "Rain starts mid-run -> run stops",
+}
+
+
+class ScenarioHook:
+
+    def __init__(self, name, clock, mega=None, world=None, delay_s=5.0):
+        self.name = name
+        self.clock = clock
+        self.mega = mega
+        self.world = world
+        self.delay_s = 3.0 if name == "noflow" else delay_s
+        self.fired = False
+        self._pump_seen = None
+
+    def __call__(self, controller):
+        if self.fired or self.name == "normal":
+            return
+        now = self.clock.now()
+        if self._pump_seen is None:
+            if controller.phase == "running":
+                self._pump_seen = now
+            return
+        if now - self._pump_seen < self.delay_s:
+            return
+        self.fired = True
+        log.warning(">>> SCENARIO '%s': %s", self.name, SCENARIOS[self.name])
+        if self.name == "noflow":
+            self.world.pipe_blocked = True
+        elif self.name == "reboot":
+            self.mega.reboot("BROWNOUT")
+        elif self.name == "stall":
+            self.clock.sleep(4.0)           # the Pi stops talking
+        elif self.name == "tankempty":
+            self.world.tanks["water"] = 10.0
+        elif self.name == "interlock":
+            self.mega._set("SV2", True)     # fault on the Mega side, not a Pi command
+        elif self.name == "mute":
+            self.mega.mute(4.0)
+        elif self.name == "rain":
+            self.world.rain = True
+
+
+def build_simulation(clock, settings, storage, speed=30.0, mega_proto="2", mega_max_on_s=None,
+                     moisture=None, tanks=None, mv1_travel_s=0.5, mv1_async=True,
+                     mega_transport=None, wallclock=time.localtime):
+    """Controller wired to SimulatedMega (or another transport) + World + simulated MV1."""
+    from edge.mega_sim import SimulatedMega, World
+
+    sim_mega = SimulatedMega(clock, proto=mega_proto, pulses_per_litre=settings.pulses_per_litre,
+                             **({"max_on_s": mega_max_on_s} if mega_max_on_s else {}))
+    valve = MV1Valve(travel_s=mv1_travel_s)
+    world = World(clock, sim_mega, valve,
+                  sensor_valves={s: z.valve for z in settings.zones for s in z.sensors},
+                  speed=speed, seed=1, tanks=tanks,
+                  moisture=moisture or {"SM1A": 26.0, "SM1B": 28.0, "SM2A": 37.0, "SM2B": 39.0})
+    transport = mega_transport or sim_mega
+    link = MegaLink(lambda: transport, clock=clock)
+    if mega_transport is not None:
+        world.outputs = lambda: link.state   # water follows what the other Mega reports
+    mv1 = MV1Control(valve, clock, run_async=mv1_async)
+    controller = Controller(link, mv1, world.read_sensors, storage, clock=clock,
+                            settings=settings, simulated=True, wallclock=wallclock)
+    return controller, sim_mega, world
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Rayye edge decision-maker")
+    parser.add_argument("--duration", type=float, help="stop after N seconds (default: run forever)")
+    parser.add_argument("--speed", type=float, default=30.0,
+                        help="simulation: soil/tank change N x faster than real time (default 30)")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="normal")
+    parser.add_argument("--source", choices=("water", "fert", "schedule"), default="water",
+                        help="which tank feeds P1: water (SV1), fert (SV2), or schedule (--fert-hours)")
+    parser.add_argument("--fert-hours", default="",
+                        help="schedule mode: comma list of local hours using fertigation, e.g. 6,18")
+    parser.add_argument("--port", help="drive a REAL Mega on this serial port (bench test)")
+    parser.add_argument("--mega-sim", help="path to the compiled C++ firmware simulator (host_test/mega_sim)")
+    parser.add_argument("--db", help="SQLite file (default: data/sim.db in simulation)")
+    parser.add_argument("--reset-lockout", action="store_true", help="clear a stored lockout and start")
+    parser.add_argument("--cloud", action="store_true", help="also send cloud heartbeats (needs .env)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
+
+    if not Config.SIMULATION_MODE:
+        print("SIMULATION_MODE=false, but real sensor input (ESP32 over BLE) and the real MV1 "
+              "driver are not written yet. Run with SIMULATION_MODE=true.", file=sys.stderr)
+        return 2
+
+    clock = RealClock
+    settings = Settings()
+    if args.source == "schedule":
+        settings.source_mode = "schedule"
+        settings.fert_hours = tuple(int(h) for h in args.fert_hours.split(",") if h.strip())
+    else:
+        settings.source = args.source
+    if args.port or args.mega_sim:
+        # The C++ simulator / real board have no idea about our simulated water: FLOW stays 0.
+        settings.flow_check = False
+    db = Path(args.db) if args.db else BASE_DIR / "data" / "sim.db"
+    storage = Storage(db)
+
+    transport = None
+    if args.port:
+        transport = SerialTransport(args.port)
+    elif args.mega_sim:
+        transport = ProcessTransport(args.mega_sim)
+
+    controller, sim_mega, world = build_simulation(clock, settings, storage, speed=args.speed,
+                                                   mega_transport=transport)
+    # Each simulated run is a fresh world, so a lockout from an earlier sim run is cleared.
+    if args.reset_lockout or controller.lockout:
+        controller.reset_lockout()
+
+    if transport is not None and args.scenario not in ("normal", "stall", "tankempty", "rain"):
+        parser.error(f"scenario '{args.scenario}' needs the built-in Python Mega simulator")
+
+    hook = ScenarioHook(args.scenario, clock, mega=sim_mega, world=world)
+
+    mega_desc = args.port or args.mega_sim or "Python SimulatedMega"
+    print(f"Rayye edge controller | SIMULATION_MODE | Mega: {mega_desc} | MV1: simulated | "
+          f"sensors: simulated x{args.speed:g} | source: {args.source} | scenario: {args.scenario} | log: {db}")
+
+    def on_signal(*_):
+        controller.stop()
+    for sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, on_signal)
+            except (ValueError, OSError):
+                pass
+
+    if args.cloud:
+        _start_heartbeat_thread(controller)
+
+    controller.run(duration=args.duration, hook=hook)
+    print(controller.status_line())
+    return 0
+
+
+def _start_heartbeat_thread(controller):
+    """Cloud heartbeat on its own thread: a slow HTTP call must never delay the Mega keep-alive."""
+    if not Config.API_BASE_URL:
+        log.warning("--cloud given but API_BASE_URL is empty (.env) - no heartbeats")
+        return
+    from edge.heartbeat import HeartbeatManager
+    manager = HeartbeatManager()
+
+    def loop():
+        while not controller._stop.wait(manager.interval):
+            try:
+                result = manager.check()
+                log.info("Cloud heartbeat: %s", "ONLINE" if result["online"] else "UNAVAILABLE")
+            except Exception as error:  # noqa: BLE001 - never kill the thread
+                log.warning("Heartbeat failed: %s", error)
+    threading.Thread(target=loop, name="heartbeat", daemon=True).start()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

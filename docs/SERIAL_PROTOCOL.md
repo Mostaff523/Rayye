@@ -113,9 +113,10 @@ defeat the cap. The Pi's own run-time limits must stay well below 30 min.
 9. **Own sequencing:** to end a watering run without `ALLOFF`, `SET` the pumps to 0 first, wait
    1 s, then `SET` the valves to 0 (same order as the Mega's safe shutdown).
 
-Name mapping (the Pi decides, but record it here when known): `P1` = Pump 1 (TBD:
-distribution or submersible), `P2` = Pump 2 (TBD). `edge/edge/simulator.py` currently uses
-`distribution_pump` / `submersible_pump`.
+Name mapping (the Pi decides; full layout and interlocks in HARDWARE.md): `SV1` = water tank
+outlet, `SV2` = fertigation tank outlet, `SV3` = Zone 1, `SV4` = Zone 2, `P1` = centrifugal main
+pump, `P2` = submersible well pump refilling the water tank (assumption). The protocol does not
+change: the interlocks live on the Pi (`edge/edge/interlocks.py`).
 
 ## 7. Example session
 ```
