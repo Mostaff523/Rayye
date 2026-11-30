@@ -1,0 +1,16 @@
+# Rayye – Decisions
+
+| Date | Decision | Why |
+|---|---|---|
+| 2026-11-29 | Own roadmap; the unfinished 26-Nov roadmap is dropped | It was incomplete |
+| 2026-11-29 | **The Pi is the decision-maker** | Watering keeps working if the internet/cloud is down |
+| 2026-11-29 | Cloud = config, history, alerts, command relay; cloud `tick()` becomes monitoring-only | One place decides – avoids two controllers fighting |
+| 2026-11-29 | Commands reach the Pi by polling, with command IDs and ACKs | No inbound ports on the Pi; every command is confirmed |
+| 2026-11-29 | Mega watchdog: all outputs OFF if the Pi goes silent; boot state is OFF | A crashed Pi must never leave water running |
+| 2026-11-29 | Telemetry uploaded in batches; POSTs are never auto-retried | Retrying POSTs can create duplicates |
+| 2026-11-29 | Per-device tokens (before production) | One leaked token shouldn't expose every device |
+| 2026-11-29 | Backend verifies Firebase ID tokens instead of a static app token | A token baked into the app can be extracted |
+| 2026-11-29 | Monorepo: app/, backend/, edge/, firmware/, docs/ | One place, one history, solo project |
+| 2026-11-29 | Alpha runs isolated on the VM (port 8001, own volume and token) behind an SSH tunnel | Test without touching production |
+| 2026-11-29 | HTTP client retries once on connect/read errors, idempotent methods only | Fixes the uvicorn 5 s keep-alive race without duplicate POSTs |
+| 2026-11-30 | Repo docs (`docs/`) are the source of truth; one chat per workstream | Chat history gets lost; files don't |
