@@ -1,0 +1,301 @@
+"""SIMULATION_MODE stand-ins: a Python Mega and a tiny plant-bed model.
+
+SimulatedMega behaves like firmware 0.2.0 (PROTO=1, rayye_mega.ino): boot OFF,
+EVT BOOT after the port opens, link watchdog (3 s), MAXON cap + latch, master
+relay, FLOW pulse counter, STATUS/VERSION replies. It is a *transport* for
+MegaLink, so edge code cannot tell it from the USB port.
+
+World is the plant bed: soil moisture per sensor, reservoir level, rain, and
+flow (pump P1 on + MV1 open + a field valve open -> water flows). It feeds the
+Mega's FLOW counter and stands in for the ESP32 soil nodes.
+
+Both run on a clock (now()/sleep()), so the checks can use FakeClock and run
+an hour of simulated time in a second.
+"""
+
+import random
+
+from edge.mega_link import OUTPUTS
+
+FW = "0.2.0"
+LINK_TIMEOUT_S = 3.0
+MAX_ON_S = 30 * 60
+BOOT_DELAY_S = 1.5        # bootloader time after the DTR reset
+MAX_LINE_LEN = 64
+PULSES_PER_LITRE = 450.0  # TBD for the real meter (HARDWARE.md); typical YF-S201
+
+
+class FakeClock:
+    """Virtual time: sleep() just moves the clock forward."""
+
+    def __init__(self, start=1000.0):
+        self.t = float(start)
+
+    def now(self):
+        return self.t
+
+    def sleep(self, seconds):
+        if seconds > 0:
+            self.t += seconds
+
+
+class SimulatedMega:
+
+    def __init__(self, clock, max_on_s=MAX_ON_S, boot_delay_s=BOOT_DELAY_S,
+                 proto="1", pulses_per_litre=PULSES_PER_LITRE):
+        self.clock = clock
+        self.max_on_s = max_on_s
+        self.boot_delay_s = boot_delay_s
+        self.proto = proto
+        self.pulses_per_litre = pulses_per_litre
+        self.flow_lpm = lambda: 0.0     # World replaces this
+
+        self.received = []              # (time, line) - for the checks
+        self.connected = False
+        self.muted_until = float("-inf")
+        self._first_power = True
+        self._out = []
+        self._last_advance = clock.now()
+        self._power_on("POWERON")
+
+    # ---------------------------------------------------------------- transport
+    def open(self):
+        # Opening the port pulses DTR, which resets the Mega.
+        self.connected = True
+        self._out = []
+        if not self._first_power:
+            self._power_on("RESET")
+        self._first_power = False
+
+    def close(self):
+        # The Mega keeps running (and its watchdog will trip); the bytes go nowhere.
+        self.connected = False
+        self._out = []
+
+    def write_line(self, line):
+        self._advance()
+        if not self.connected:
+            raise OSError("port closed")
+        if self.clock.now() < self.muted_until or not self.booted:
+            return                      # cable dead / bootloader still running
+        self.received.append((self.clock.now(), line))
+        if len(line) > MAX_LINE_LEN:
+            self._send("NAK - TOOLONG")
+            return
+        self._handle(line)
+
+    def read_line(self, timeout):
+        deadline = self.clock.now() + timeout
+        while True:
+            self._advance()
+            if self._out:
+                return self._out.pop(0)
+            remaining = deadline - self.clock.now()
+            if remaining <= 0:
+                return None
+            self.clock.sleep(min(remaining, 0.01))
+
+    # ------------------------------------------------------------ fault hooks
+    def reboot(self, reason="BROWNOUT"):
+        """Power glitch: everything OFF, BOOT event after the bootloader."""
+        self._power_on(reason)
+
+    def mute(self, seconds):
+        """Cable 'unplugged': nothing in, nothing out."""
+        self.muted_until = self.clock.now() + seconds
+
+    @property
+    def any_on(self):
+        return any(self.outputs.values())
+
+    # ---------------------------------------------------------------- firmware
+    def _power_on(self, reason):
+        self.outputs = {name: False for name in OUTPUTS}
+        self.on_since = {name: 0.0 for name in OUTPUTS}
+        self.latched = {name: False for name in OUTPUTS}
+        self.master = False
+        self.link_ok = False
+        self.trips = 0
+        self.pulses = 0.0
+        self.booted = False
+        self.boot_reason = reason
+        self.boot_at = self.clock.now() + self.boot_delay_s
+        self.boot_time = self.boot_at
+        self.last_cmd = self.boot_at
+
+    def _send(self, line):
+        if self.connected and self.clock.now() >= self.muted_until:
+            self._out.append(line)
+
+    def _advance(self):
+        now = self.clock.now()
+        dt = max(0.0, now - self._last_advance)
+        self._last_advance = now
+
+        if not self.booted:
+            if now < self.boot_at:
+                return
+            self.booted = True
+            self._send(f"EVT BOOT {self.boot_reason} FW={FW} PROTO={self.proto}")
+
+        self.pulses += self.flow_lpm() * self.pulses_per_litre / 60.0 * dt
+
+        if self.link_ok and now - self.last_cmd > LINK_TIMEOUT_S:
+            self._all_off()
+            self.link_ok = False
+            self.trips += 1
+            self._send("EVT WATCHDOG ALLOFF")
+
+        for name in OUTPUTS:
+            if self.outputs[name] and now - self.on_since[name] >= self.max_on_s:
+                self._set(name, False)
+                self.latched[name] = True
+                self._send(f"EVT MAXON {name}")
+
+    def _set(self, name, on):
+        if on:
+            if self.outputs[name]:
+                return                  # idempotent: keep the original start time
+            self.master = True
+            self.outputs[name] = True
+            self.on_since[name] = self.clock.now()
+        else:
+            self.outputs[name] = False
+            if not self.any_on:
+                self.master = False
+
+    def _all_off(self):
+        for name in OUTPUTS:
+            self.outputs[name] = False
+        self.master = False
+
+    def _feed(self):
+        self.last_cmd = self.clock.now()
+        self.link_ok = True
+
+    def _handle(self, line):
+        parts = line.split()
+        if not parts:
+            return
+        cmd = parts[0].upper()
+        cid = parts[1] if len(parts) > 1 else None
+        args = parts[2:]
+        if not cid or len(cid) > 16 or not all(c.isalnum() or c in "-_" for c in cid):
+            self._send("NAK - BADID")
+            return
+
+        if cmd == "PING":
+            if args:
+                return self._send(f"NAK {cid} BADARGS")
+            self._feed()
+            self._send(f"ACK {cid} PONG")
+
+        elif cmd == "SET":
+            if len(args) != 2:
+                return self._send(f"NAK {cid} BADARGS")
+            name = args[0].upper()
+            if name not in self.outputs:
+                return self._send(f"NAK {cid} BADOUT")
+            if args[1] not in ("0", "1"):
+                return self._send(f"NAK {cid} BADVAL")
+            self._feed()
+            on = args[1] == "1"
+            if on and self.latched[name]:
+                return self._send(f"NAK {cid} MAXON")
+            if not on:
+                self.latched[name] = False
+            self._set(name, on)
+            self._send(f"ACK {cid} {name}={args[1]}")
+
+        elif cmd == "ALLOFF":
+            if args:
+                return self._send(f"NAK {cid} BADARGS")
+            self._feed()
+            self._all_off()
+            self.latched = {name: False for name in OUTPUTS}
+            self._send(f"ACK {cid} ALLOFF")
+
+        elif cmd == "STATUS":
+            if args:
+                return self._send(f"NAK {cid} BADARGS")
+            self._feed()
+            fields = " ".join(f"{n}={int(self.outputs[n])}" for n in OUTPUTS)
+            latched = ",".join(n for n in OUTPUTS if self.latched[n]) or "-"
+            up = int((self.clock.now() - self.boot_time) * 1000) & 0xFFFFFFFF
+            self._send(f"ACK {cid} {fields} MASTER={int(self.master)} TRIPS={self.trips} "
+                       f"MAXON={latched} FLOW={int(self.pulses) & 0xFFFFFFFF} UP={up}")
+
+        elif cmd == "VERSION":
+            if args:
+                return self._send(f"NAK {cid} BADARGS")
+            self._feed()
+            self._send(f"ACK {cid} FW={FW} PROTO={self.proto} RELAY6=ACTIVE_LOW "
+                       f"MASTER=ACTIVE_LOW OUTPUTS={','.join(OUTPUTS)}")
+        else:
+            self._send(f"NAK {cid} BADCMD")
+
+
+class World:
+    """Plant bed + reservoir. speed > 1 makes soil and tank change faster
+    (protocol timing always stays real)."""
+
+    def __init__(self, clock, mega, mv1, sensor_valves, pump="P1", speed=1.0, seed=None,
+                 moisture=None, reservoir_pct=80.0, tank_litres=200.0, nominal_lpm=6.0,
+                 dry_pct_per_min=0.3, wet_pct_per_min=2.0):
+        self.clock = clock
+        self.mega = mega
+        self.mv1 = mv1
+        self.sensor_valves = dict(sensor_valves)   # {"SM1": ("SV1",), ...}
+        self.pump = pump
+        self.speed = speed
+        self.rng = random.Random(seed)
+        self.moisture = dict(moisture or {s: 40.0 for s in self.sensor_valves})
+        self.reservoir_pct = reservoir_pct
+        self.tank_litres = tank_litres
+        self.nominal_lpm = nominal_lpm
+        self.dry_rate = dry_pct_per_min
+        self.wet_rate = wet_pct_per_min
+        self.rain = False
+        self.pipe_blocked = False                 # fault: pump runs, nothing flows
+        self.sensors_offline = set()              # fault: an ESP32 node stops reporting
+        self._last = clock.now()
+        self.outputs = lambda: self.mega.outputs  # main.py swaps this for link.state with another Mega
+        mega.flow_lpm = self.flow_lpm
+
+    def _open_valves(self):
+        out = self.outputs()
+        return {sv for sv in ("SV1", "SV2", "SV3", "SV4") if out.get(sv)}
+
+    def flow_lpm(self):
+        if (self.pipe_blocked or not self.outputs().get(self.pump)
+                or self.mv1.state != "open" or self.reservoir_pct <= 0
+                or not self._open_valves()):
+            return 0.0
+        return self.nominal_lpm
+
+    def step(self):
+        now = self.clock.now()
+        minutes = max(0.0, now - self._last) / 60.0 * self.speed
+        self._last = now
+        flow = self.flow_lpm()
+        open_valves = self._open_valves()
+        for sensor, valves in self.sensor_valves.items():
+            m = self.moisture[sensor] - self.dry_rate * minutes
+            if flow > 0 and open_valves.intersection(valves):
+                m += self.wet_rate * minutes
+            if self.rain:
+                m += 1.0 * minutes
+            self.moisture[sensor] = min(100.0, max(0.0, m))
+        used = flow * minutes
+        self.reservoir_pct = max(0.0, self.reservoir_pct - 100.0 * used / self.tank_litres)
+
+    def read_sensors(self):
+        """What the ESP32 nodes + level sensor would report right now."""
+        self.step()
+        noise = lambda: self.rng.uniform(-0.2, 0.2)
+        return {
+            "soil_moisture": {s: round(v + noise(), 1) for s, v in self.moisture.items()
+                              if s not in self.sensors_offline},
+            "reservoir_pct": round(self.reservoir_pct, 1),
+            "rain": self.rain,
+        }
