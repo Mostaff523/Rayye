@@ -19,7 +19,7 @@ _Last updated: 2026-11-30_
   Supabase initialised but unused.
 - **Repo:** restructured into `app/ backend/ edge/ firmware/ docs/` (2026-11-30).
 
-## Next 3 tasks
+## Next tasks
 1. ~~Copy the edge code from the Pi into `edge/`~~ done 2026-11-30 (offline tests pass).
 2. Build + deploy backend 0.4.0-alpha.3 to the alpha container (replace alpha.2).
 3. Write `edge/main.py` as the decision-maker service (systemd) – follow SERIAL_PROTOCOL.md §6;
