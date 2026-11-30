@@ -14,7 +14,9 @@ Hydraulics (edge/interlocks.py, docs/HARDWARE.md):
     fert. tank -SV2-+                            +-SV4-> Zone 2
 One zone run:
     start: source valve (SV1 or SV2) + zone valve (SV3/SV4) ON, MV1 open  ->  P1 ON
-    stop:  P1 OFF -> 2 s -> zone + source valve OFF -> MV1 closed
+    stop:  P1 + P2 OFF -> 1 s -> zone + source valve OFF -> MV1 closed
+           (same order as the Mega's PROTO=2 safe shutdown, which handles lockout /
+           shutdown via ALLOFF; while it runs (STOPPING=1) the Pi sends no SETs)
 Every SET ... 1 is checked against the hard interlocks first, and the state the Mega
 reports is checked every tick (breach -> P1 OFF + lockout).
 
@@ -87,7 +89,7 @@ class Settings:
     flow_window_s: float = 5.0
     min_flow_lpm: float = 0.5
     pulses_per_litre: float = 450.0  # TBD for the real meter
-    pump_off_settle_s: float = 2.0   # pump off -> wait -> close valves
+    status_stopping_s: float = 0.25  # STATUS poll while the Mega runs a safe shutdown
     mv1_timeout_s: float = 30.0
     status_idle_s: float = 10.0
     status_running_s: float = 1.0
@@ -238,8 +240,7 @@ class Controller:
             self._stop_run(f"lockout: {reason}")
         if self.link.ready:
             try:
-                self.link.set_output(PUMP, False)
-                self.link.command("ALLOFF")
+                self.link.command("ALLOFF")   # Mega safe shutdown: pumps now, valves 1 s later
             except LinkDown:
                 pass
 
@@ -317,11 +318,12 @@ class Controller:
         self.wanted = {name: False for name in OUTPUTS}
         if self.link.ready:
             try:
-                self.link.set_output(PUMP, False)
-                self.link.command("ALLOFF")
+                self.link.command("ALLOFF")   # Mega does the safe order (pumps -> 1 s -> valves)
+                if not self.link.wait_stopped(2.5):
+                    log.error("Mega still STOPPING after ALLOFF")
             except LinkDown:
                 pass
-        self.mv1.close_blocking()
+        self.mv1.close_blocking()             # pumps are OFF by now
         self.link.close()
         self.flow_lpm = 0.0
         self.event("info", "Controller stopped (outputs OFF, MV1 closed)")
@@ -350,7 +352,7 @@ class Controller:
 
     def _link_lost(self, error):
         self.event("critical" if isinstance(error, ProtocolMismatch) else "warning",
-                   f"Mega link lost: {error} - Mega watchdog cuts outputs within 3 s")
+                   f"Mega link lost: {error} - Mega watchdog starts a safe shutdown within 3 s")
         self.link.close()
         self._next_connect = self.clock.now()
         if self.phase in ("opening", "running"):
@@ -367,8 +369,10 @@ class Controller:
                              f"{self.s.reboot_window_s / 60:.0f} min (power supply? cable?)")
 
     def _schedule_status(self):
-        busy = self.link.state.get(PUMP) or self.phase in ("opening", "running")
+        busy = self.link.state.get(PUMP) or self.phase in ("opening", "running", "stopping")
         every = self.s.status_running_s if busy else self.s.status_idle_s
+        if self.link.stopping:
+            every = self.s.status_stopping_s   # watch the Mega's run-down closely
         self._next_status = self.clock.now() + every
 
     def _handle_events(self, now):
@@ -379,15 +383,26 @@ class Controller:
                 self._flow_samples.clear()
                 self._count_glitch(now, "Mega rebooted")
             elif name in ("WATCHDOG", "TRIPS"):
-                self.event("warning", f"Mega link watchdog tripped ({detail}) - re-sending wanted outputs")
+                self.event("warning", f"Mega link watchdog tripped ({detail}) - safe shutdown; "
+                                      f"re-sending wanted outputs once STOPPING=0")
             elif name in ("MAXON", "MAXON_NAK"):
                 self.set_lockout(f"Mega max-ON cap hit on {detail} (Pi timer should have stopped it)")
+            elif name == "BUSY":
+                log.info("Mega busy (safe shutdown running): SET %s 1 refused - retry after STOPPING=0",
+                         detail)
             else:
                 self.event("warning", f"Mega {name}: {detail}")
             self._next_status = self.clock.now()   # check STATUS after every EVT
 
     def _reconcile(self):
-        """Make the Mega match self.wanted. OFF pumps -> OFF valves -> ON valves -> ON pumps."""
+        """Make the Mega match self.wanted. OFF pumps -> OFF valves -> ON valves -> ON pumps.
+
+        PROTO=2 rules: while the Mega runs a safe shutdown (STOPPING=1) send nothing - it
+        refuses ON with NAK BUSY, and an early valve OFF would cut its pump run-down. Outside
+        of that, a valve only goes OFF once every pump has been OFF for >= 1 s (section 6.9).
+        """
+        if self.link.stopping:
+            return
         def order(item):
             name, on = item
             pump = name in PUMPS
@@ -395,6 +410,8 @@ class Controller:
         for name, on in sorted(self.wanted.items(), key=order):
             if self.link.state[name] == on:
                 continue
+            if not on and name not in PUMPS and not self.link.valves_may_close():
+                continue                   # pumps first, then 1 s, then valves
             if on and (self.lockout or name in self.link.latched):
                 continue
             if on and name != REFILL_PUMP and self.phase not in ("opening", "running"):
@@ -404,7 +421,12 @@ class Controller:
             if on and check_switch_on(self.link.state, self.mv1.state == "open", name):
                 continue                   # hard interlock: never send it
             reply = self.link.set_output(name, on)
-            if not reply.ok and reply.reason != "MAXON":
+            if reply.ok:
+                continue
+            if reply.reason == "BUSY":
+                self._next_status = self.clock.now()   # watch STOPPING, decide again after
+                return
+            if reply.reason != "MAXON":
                 self.set_lockout(f"Mega refused SET {name} {int(on)}: {reply.reason}")
                 return
 
@@ -484,7 +506,8 @@ class Controller:
         return round(sum(values) / len(values), 1) if values else None
 
     def _decide(self, now):
-        self.wanted[REFILL_PUMP] = bool(self.refill_wanted()) and not self.lockout
+        self.wanted[REFILL_PUMP] = (bool(self.refill_wanted()) and not self.lockout
+                                    and self.phase != "stopping")
         inhibit = self._inhibit(self.source)
 
         if self.phase == "idle":
@@ -537,10 +560,13 @@ class Controller:
                                  f"after pump start - dry-running pump?")
 
         elif self.phase == "stopping":
+            # Pi ends the run itself: ALL pumps OFF first; the valves go OFF only once
+            # every pump has been OFF for 1 s (reconcile enforces it via valves_may_close).
             z = self.zones.get(self.zone)
-            self.wanted[PUMP] = False
-            pump_off = not self.link.ready or not self.link.state[PUMP]
-            if pump_off and now - self.phase_since >= self.s.pump_off_settle_s:
+            for p in PUMPS:
+                self.wanted[p] = False
+            pumps_off = not self.link.ready or not any(self.link.state[p] for p in PUMPS)
+            if pumps_off:
                 path = (z.valve, SOURCE_VALVES[self.source])
                 for v in path:
                     self.wanted[v] = False
@@ -641,6 +667,8 @@ class Controller:
         extra = f" | LOCKOUT: {self.lockout}" if self.lockout else ""
         if not self.link.ready:
             extra += " | LINK DOWN"
+        elif self.link.stopping:
+            extra += " | MEGA STOPPING"
         return (f"[{t:6.1f}s] {phase:<18} | {moist} | tanks {tanks} | MV1 {self.mv1.state:<6} | "
                 f"SV1-4,P1,P2 {outs} | flow {self.flow_lpm:4.1f} L/min{extra}")
 
@@ -699,7 +727,7 @@ class ScenarioHook:
             self.world.rain = True
 
 
-def build_simulation(clock, settings, storage, speed=30.0, mega_proto="1", mega_max_on_s=None,
+def build_simulation(clock, settings, storage, speed=30.0, mega_proto="2", mega_max_on_s=None,
                      moisture=None, tanks=None, mv1_travel_s=0.5, mv1_async=True,
                      mega_transport=None, wallclock=time.localtime):
     """Controller wired to SimulatedMega (or another transport) + World + simulated MV1."""

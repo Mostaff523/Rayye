@@ -40,7 +40,9 @@ reports every tick. A breach (stuck relay, wiring fault) → P1 OFF + lockout. A
 did not command is only seen through STATUS, so detection takes up to ~1.2 s while pumping.
 The Mega does **not** enforce these (it only switches outputs; see DECISIONS.md).
 
-Start order: SV1/SV2 + SV3/SV4 ON and MV1 open → P1 ON. Stop: P1 OFF → 2 s → valves OFF → MV1 closed.
+Start order: SV1/SV2 + SV3/SV4 ON and MV1 open → P1 ON. Stop: P1 + P2 OFF → 1 s → valves OFF →
+MV1 closed – the same order the Mega uses for its own safe shutdown (PROTO=2: ALLOFF, link
+watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop everything at once.
 
 ## Output map (pins proposed 2026-11-30 – confirm when wired)
 | Output | Role | Type | Mega pin | Relay | Notes |

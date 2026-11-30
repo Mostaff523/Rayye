@@ -1,9 +1,12 @@
 """SIMULATION_MODE stand-ins: a Python Mega and a tiny plant-bed model.
 
-SimulatedMega behaves like firmware 0.2.0 (PROTO=1, rayye_mega.ino): boot OFF,
+SimulatedMega behaves like firmware 0.3.0 (PROTO=2, rayye_mega.ino): boot OFF,
 EVT BOOT after the port opens, link watchdog (3 s), MAXON cap + latch, master
-relay, FLOW pulse counter, STATUS/VERSION replies. It is a *transport* for
-MegaLink, so edge code cannot tell it from the USB port.
+relay, FLOW pulse counter, STATUS/VERSION replies, and the safe shutdown used by
+ALLOFF / watchdog / max-ON (pumps OFF -> 1 s after the last pump stop -> valves
+OFF -> master OFF; STOPPING=1 and NAK BUSY meanwhile). It is a *transport* for
+MegaLink, so edge code cannot tell it from the USB port. `transitions` logs every
+output change so the checks can prove no valve closed under a running pump.
 
 World is the plant: water + fertigation tanks, P2 refill, soil moisture (2 sensors
 per zone), rain, and flow (P1 on + one source valve + MV1 open + a zone valve open ->
@@ -17,13 +20,14 @@ an hour of simulated time in a second.
 import random
 
 from edge.interlocks import MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, ZONE_VALVES, violations
-from edge.mega_link import OUTPUTS
+from edge.mega_link import OUTPUTS, PUMPS
 
-FW = "0.2.0"
+FW = "0.3.0"
 LINK_TIMEOUT_S = 3.0
 MAX_ON_S = 30 * 60
 BOOT_DELAY_S = 1.5        # bootloader time after the DTR reset
 MAX_LINE_LEN = 64
+PUMP_RUNDOWN_S = 1.0      # config.h PUMP_RUNDOWN_MS
 PULSES_PER_LITRE = 450.0  # TBD for the real meter (HARDWARE.md); typical YF-S201
 
 
@@ -44,7 +48,7 @@ class FakeClock:
 class SimulatedMega:
 
     def __init__(self, clock, max_on_s=MAX_ON_S, boot_delay_s=BOOT_DELAY_S,
-                 proto="1", pulses_per_litre=PULSES_PER_LITRE):
+                 proto="2", pulses_per_litre=PULSES_PER_LITRE):
         self.clock = clock
         self.max_on_s = max_on_s
         self.boot_delay_s = boot_delay_s
@@ -53,6 +57,8 @@ class SimulatedMega:
         self.flow_lpm = lambda: 0.0     # World replaces this
 
         self.received = []              # (time, line) - for the checks
+        self.transitions = []           # (time, output, on) - for the checks
+        self.sent = []                  # (time, line) the Mega emitted - for the checks
         self.connected = False
         self.muted_until = float("-inf")
         self._first_power = True
@@ -116,6 +122,9 @@ class SimulatedMega:
         self.on_since = {name: 0.0 for name in OUTPUTS}
         self.latched = {name: False for name in OUTPUTS}
         self.master = False
+        self.stopping = False
+        self.pump_stop_seen = False
+        self.last_pump_off = 0.0
         self.link_ok = False
         self.trips = 0
         self.pulses = 0.0
@@ -126,6 +135,7 @@ class SimulatedMega:
         self.last_cmd = self.boot_at
 
     def _send(self, line):
+        self.sent.append((self.clock.now(), line))
         if self.connected and self.clock.now() >= self.muted_until:
             self._out.append(line)
 
@@ -142,17 +152,25 @@ class SimulatedMega:
 
         self.pulses += self.flow_lpm() * self.pulses_per_litre / 60.0 * dt
 
+        # loop(): checkLinkWatchdog -> checkMaxOnTime -> serviceShutdown
         if self.link_ok and now - self.last_cmd > LINK_TIMEOUT_S:
-            self._all_off()
+            self._start_safe_shutdown()
             self.link_ok = False
             self.trips += 1
             self._send("EVT WATCHDOG ALLOFF")
 
-        for name in OUTPUTS:
-            if self.outputs[name] and now - self.on_since[name] >= self.max_on_s:
-                self._set(name, False)
-                self.latched[name] = True
-                self._send(f"EVT MAXON {name}")
+        if not self.stopping:
+            capped = False
+            for name in OUTPUTS:
+                if (self.outputs[name] and not self.latched[name]
+                        and now - self.on_since[name] >= self.max_on_s):
+                    self.latched[name] = True
+                    self._send(f"EVT MAXON {name}")
+                    capped = True
+            if capped:
+                self._start_safe_shutdown()
+
+        self._service_shutdown()
 
     def _set(self, name, on):
         if on:
@@ -161,15 +179,34 @@ class SimulatedMega:
             self.master = True
             self.outputs[name] = True
             self.on_since[name] = self.clock.now()
+            self.transitions.append((self.clock.now(), name, True))
         else:
+            if self.outputs[name]:
+                if name in PUMPS:       # start of the pump run-down
+                    self.last_pump_off = self.clock.now()
+                    self.pump_stop_seen = True
+                self.transitions.append((self.clock.now(), name, False))
             self.outputs[name] = False
             if not self.any_on:
                 self.master = False
 
-    def _all_off(self):
-        for name in OUTPUTS:
-            self.outputs[name] = False
-        self.master = False
+    def _start_safe_shutdown(self):
+        """Step 1: pumps OFF now; valves follow in _service_shutdown()."""
+        for name in PUMPS:
+            self._set(name, False)
+        self.stopping = True
+        self._service_shutdown()
+
+    def _service_shutdown(self):
+        """Step 2: once every pump has been OFF for 1 s, close the valves (master follows)."""
+        if not self.stopping:
+            return
+        if self.any_on:
+            if self.pump_stop_seen and self.clock.now() - self.last_pump_off < PUMP_RUNDOWN_S:
+                return
+            for name in OUTPUTS:
+                self._set(name, False)
+        self.stopping = False
 
     def _feed(self):
         self.last_cmd = self.clock.now()
@@ -204,6 +241,8 @@ class SimulatedMega:
             on = args[1] == "1"
             if on and self.latched[name]:
                 return self._send(f"NAK {cid} MAXON")
+            if on and self.stopping:
+                return self._send(f"NAK {cid} BUSY")
             if not on:
                 self.latched[name] = False
             self._set(name, on)
@@ -213,7 +252,7 @@ class SimulatedMega:
             if args:
                 return self._send(f"NAK {cid} BADARGS")
             self._feed()
-            self._all_off()
+            self._start_safe_shutdown()  # ACK now; valves may close up to 1 s later
             self.latched = {name: False for name in OUTPUTS}
             self._send(f"ACK {cid} ALLOFF")
 
@@ -225,7 +264,8 @@ class SimulatedMega:
             latched = ",".join(n for n in OUTPUTS if self.latched[n]) or "-"
             up = int((self.clock.now() - self.boot_time) * 1000) & 0xFFFFFFFF
             self._send(f"ACK {cid} {fields} MASTER={int(self.master)} TRIPS={self.trips} "
-                       f"MAXON={latched} FLOW={int(self.pulses) & 0xFFFFFFFF} UP={up}")
+                       f"MAXON={latched} STOPPING={int(self.stopping)} "
+                       f"FLOW={int(self.pulses) & 0xFFFFFFFF} UP={up}")
 
         elif cmd == "VERSION":
             if args:

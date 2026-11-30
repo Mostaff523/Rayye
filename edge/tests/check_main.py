@@ -7,7 +7,10 @@ Hydraulics under test (docs/HARDWARE.md):
     water tank -SV1-+
                     +-> P1 -> MV1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
     fert. tank -SV2-+                            +-SV4-> Zone 2 (SM2A, SM2B)
-Every run also asserts that World saw no interlock breach (unless the test injects one).
+Every run also asserts (unless the test injects a fault):
+  * World saw no interlock breach, and
+  * the Mega never closed a valve while a pump ran or within 1 s of the last pump stop
+    (PROTO=2 shutdown order - whether the Pi or the Mega did the closing).
 """
 
 import logging
@@ -17,7 +20,7 @@ from types import SimpleNamespace
 
 from edge.interlocks import check_switch_on, violations
 from edge.main import ScenarioHook, Settings, build_simulation
-from edge.mega_link import LinkDown, MegaLink
+from edge.mega_link import PUMPS, LinkDown, MegaLink
 from edge.mega_sim import FakeClock, SimulatedMega
 from edge.storage import Storage
 
@@ -54,6 +57,27 @@ def events(storage):
         return [r["message"] for r in db.execute("SELECT message FROM events ORDER BY id")]
 
 
+def valve_order_faults(mega):
+    """Valve OFF transitions that happened with a pump ON or < 1 s after the last pump OFF."""
+    faults = []
+    pumps_on = set()
+    last_pump_off = float("-inf")
+    for t, name, on in mega.transitions:
+        if name in PUMPS:
+            if on:
+                pumps_on.add(name)
+            else:
+                pumps_on.discard(name)
+                last_pump_off = t
+        elif not on and (pumps_on or t - last_pump_off < 1.0 - 1e-9):
+            faults.append((round(t, 2), name, sorted(pumps_on), round(t - last_pump_off, 2)))
+    return faults
+
+
+def busy_naks(mega):
+    return [line for _, line in mega.sent if line.endswith(" BUSY")]
+
+
 def run(controller, clock, seconds, scenario=None, mega=None, world=None, hook=None,
         breaches_ok=False):
     if scenario:
@@ -61,6 +85,8 @@ def run(controller, clock, seconds, scenario=None, mega=None, world=None, hook=N
     controller.run(duration=seconds, hook=hook)
     if world is not None and not breaches_ok:
         assert world.breaches == [], f"interlock breached: {world.breaches}"
+        assert valve_order_faults(world.mega) == [], \
+            f"valve closed under / too soon after a pump: {valve_order_faults(world.mega)}"
 
 
 def check(title, fn):
@@ -105,7 +131,9 @@ def t_normal(folder):
     t_p_off = s[n.index("P1 0")][0]
     for valve in ("SV3 0", "SV1 0"):
         assert n.index("P1 0") < n.index(valve), "pump off before valves off"
-        assert s[n.index(valve)][0] - t_p_off >= 2.0, "valves close >= 2 s after P1 off"
+        gap = s[n.index(valve)][0] - t_p_off
+        assert 1.0 <= gap < 1.5, f"valves close 1 s after P1 off (was {gap:.2f} s)"
+    assert busy_naks(mega) == [], "the Pi never sends SET x 1 into a safe shutdown"
     assert min(world.moisture["SM1A"], world.moisture["SM1B"]) >= 40.0, world.moisture
     assert "SV4 1" not in n and "SV2 1" not in n, "zone 2 not dry, source = water"
     assert world.litres_used["fert"] == 0 and world.litres_used["water"] > 0
@@ -283,6 +311,10 @@ def t_stall(folder):
     assert mega.trips == 1, mega.trips
     assert any("watchdog tripped" in e for e in events(storage)), events(storage)
     assert ons(mega).count("P1 1") == 2, "P1 re-sent after the watchdog trip"
+    assert busy_naks(mega) == [], "restore waits for STOPPING=0 (no NAK BUSY)"
+    trip = [t for t, line in mega.sent if line == "EVT WATCHDOG ALLOFF"][0]
+    restore = [t for t, x in sets(mega) if x.endswith(" 1") and t > trip][0]
+    assert restore - trip >= 1.0, f"re-sent {restore - trip:.2f} s after the trip, before run-down"
     assert c.lockout is None and not mega.any_on
 
 
@@ -313,16 +345,79 @@ def t_maxrun(folder):
 def t_mega_maxon(folder):
     settings = Settings(print_s=1e9, max_run_s=600)
     clock, c, mega, world, storage = make(folder, settings=settings, speed=1.0, mega_max_on_s=10)
-    run(c, clock, 40, world=world, breaches_ok=True)   # Mega cuts outputs on its own
-    assert c.lockout and ("max-ON" in c.lockout or "interlock" in c.lockout), c.lockout
+    run(c, clock, 40, world=world)   # PROTO=2: whole-system safe shutdown, no interlock breach
+    assert c.lockout and "max-ON" in c.lockout, c.lockout
     assert not mega.any_on and not any(mega.latched.values())
 
 
 def t_proto_mismatch(folder):
-    clock, c, mega, world, storage = make(folder, mega_proto="2")
+    # A Mega still on firmware 0.2.0 (PROTO=1) has no safe shutdown: refuse it.
+    clock, c, mega, world, storage = make(folder, mega_proto="1")
     run(c, clock, 30, world=world)
-    assert c.mismatch and "PROTO=2" in c.mismatch
+    assert c.mismatch and "PROTO=1" in c.mismatch and "PROTO=2" in c.mismatch, c.mismatch
     assert sets(mega) == [], "no SET sent to a Mega with another PROTO"
+
+
+def t_mega_safe_shutdown(folder):
+    # Firmware 0.3.0 behaviour of the Python Mega (mirrors host_test/test_protocol.cpp).
+    clock = FakeClock()
+    mega = SimulatedMega(clock)
+    link = MegaLink(lambda: mega, clock=clock)
+    link.connect()
+    for out in ("SV1", "SV3", "P1"):
+        assert link.set_output(out, True).ok
+    assert link.command("ALLOFF").ok
+    assert not mega.outputs["P1"] and mega.outputs["SV1"] and mega.outputs["SV3"], mega.outputs
+    assert link.stopping and not link.state["P1"] and link.state["SV1"], "ACK != all off"
+    link.status()
+    assert link.stopping, "STATUS STOPPING=1 during the run-down"
+    reply = link.set_output("SV4", True)
+    assert not reply.ok and reply.reason == "BUSY"
+    assert ("BUSY", "SV4") in link.take_events()
+    assert link.set_output("P2", False).ok, "SET x 0 is always accepted"
+    clock.sleep(0.5)
+    link.status()
+    assert link.stopping and mega.outputs["SV1"], "valves wait 1 s after the pump"
+    assert link.wait_stopped(2.0) and not mega.any_on
+    assert valve_order_faults(mega) == []
+    # No pump ran in the last second -> valves close at once.
+    clock.sleep(2.0)
+    assert link.set_output("SV2", True).ok
+    link.command("ALLOFF")
+    assert not mega.any_on and not mega.stopping
+
+
+def t_busy_handled(folder):
+    # The Mega starts a safe shutdown the Pi did not see (EVT lost) and the Pi tries a
+    # SET 1: NAK BUSY must not lock out; the Pi waits for STOPPING=0 and restores the run.
+    clock, c, mega, world, storage = make(folder)
+    done = {"x": False}
+
+    def hook(ctrl):
+        if not done["x"] and ctrl.phase == "running" and clock.now() - ctrl.run_started > 3:
+            done["x"] = True
+            mega._start_safe_shutdown()          # pumps off, no EVT sent
+            ctrl.link.state["P1"] = False        # Pi sees P1 off, not STOPPING -> SET P1 1
+    run(c, clock, 40, world=world, hook=hook)
+    assert len(busy_naks(mega)) == 1, busy_naks(mega)
+    assert c.lockout is None, c.lockout
+    t_busy = [t for t, line in mega.sent if line.endswith(" BUSY")][0]
+    p1_on = [t for t, x in sets(mega) if x == "P1 1"]
+    assert len(p1_on) == 3, "start, refused (BUSY), restored"
+    assert p1_on[2] - t_busy >= 1.0, "restored only after the Mega's run-down"
+    assert any("run finished (wet" in e for e in events(storage)), events(storage)
+
+
+def t_pi_stop_order_with_refill(folder):
+    # P2 running (refill hook) when a zone run ends: Pi stops P1 AND P2, waits 1 s, then
+    # closes the valves; P2 may restart afterwards.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0})
+    c.refill_wanted = lambda: True
+    run(c, clock, 40, world=world)
+    n = names(mega)
+    i_p1, i_p2, i_sv3 = n.index("P1 0"), n.index("P2 0"), n.index("SV3 0")
+    assert max(i_p1, i_p2) < i_sv3, n
+    assert valve_order_faults(mega) == []
 
 
 def t_link_unit(folder):
@@ -330,7 +425,7 @@ def t_link_unit(folder):
     mega = SimulatedMega(clock)
     link = MegaLink(lambda: mega, clock=clock)
     link.connect()
-    assert link.ready and link.version["PROTO"] == "1"
+    assert link.ready and link.version["PROTO"] == "2" and link.version["FW"] == "0.3.0"
     assert link.set_output("SV3", True).ok and link.state["SV3"]
     mega.mute(5)
     try:
@@ -363,7 +458,10 @@ TESTS = [
     ("Rain mid-run -> stop", t_rain),
     ("Pi max run time -> stop", t_maxrun),
     ("Mega max-ON cap -> lockout", t_mega_maxon),
-    ("Wrong PROTO -> refuse to drive", t_proto_mismatch),
+    ("Old firmware (PROTO=1) -> refuse to drive", t_proto_mismatch),
+    ("PROTO=2 safe shutdown: pumps -> 1 s -> valves, NAK BUSY", t_mega_safe_shutdown),
+    ("NAK BUSY mid-run -> no lockout, restore after STOPPING=0", t_busy_handled),
+    ("Run end stops P1 and P2, then 1 s, then valves", t_pi_stop_order_with_refill),
     ("MegaLink timeout -> LinkDown", t_link_unit),
 ]
 

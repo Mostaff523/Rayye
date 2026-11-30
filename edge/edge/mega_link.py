@@ -1,8 +1,14 @@
-"""Pi side of the Pi <-> Mega serial link (PROTO=1, docs/SERIAL_PROTOCOL.md).
+"""Pi side of the Pi <-> Mega serial link (PROTO=2, docs/SERIAL_PROTOCOL.md).
 
 MegaLink follows SERIAL_PROTOCOL.md section 6:
-  open -> wait for EVT BOOT -> VERSION (require PROTO=1) -> ALLOFF -> STATUS -> run.
+  open -> wait for EVT BOOT -> VERSION (require PROTO=2) -> ALLOFF
+       -> STATUS until STOPPING=0 -> run.
 One command in flight, 500 ms reply timeout, one retry, two timeouts = link down.
+
+PROTO=2 safe shutdown: ALLOFF, the link watchdog and a max-ON cap make the Mega stop
+the pumps at once and close the valves 1 s after the last pump stopped (STOPPING=1
+meanwhile; SET x 1 gets NAK BUSY). So an ACK of ALLOFF does NOT mean "all off": only
+the pumps are known OFF until a STATUS says otherwise.
 
 The link talks to a *transport* with three methods, so the same code drives the
 real board, the C++ firmware simulator or the Python simulator:
@@ -22,7 +28,7 @@ import time
 
 log = logging.getLogger("rayye.mega")
 
-PROTO = "1"
+PROTO = "2"
 OUTPUTS = ("SV1", "SV2", "SV3", "SV4", "P1", "P2")
 PUMPS = ("P1", "P2")
 
@@ -30,6 +36,8 @@ REPLY_TIMEOUT_S = 0.5
 BOOT_WAIT_S = 5.0
 KEEPALIVE_S = 0.8          # protocol: something every 1 s; keep a margin
 MAX_LINE_LEN = 64
+PUMP_RUNDOWN_S = 1.0       # pumps OFF -> wait this long -> valves OFF (both sides use it)
+STOP_WAIT_S = 2.5          # handshake: how long STOPPING=1 may last before we give up
 
 
 class LinkDown(Exception):
@@ -88,6 +96,8 @@ class MegaLink:
         # What the Mega reported last (ACKs, STATUS, EVTs).
         self.state = {name: False for name in OUTPUTS}
         self.latched = set()          # MAXON latches
+        self.stopping = False         # Mega safe shutdown in progress (STATUS STOPPING=1)
+        self.pumps_off_at = float("-inf")  # when a pump was last seen going OFF
         self.trips = None
         self.up_ms = None
         self.flow_pulses = None
@@ -139,7 +149,20 @@ class MegaLink:
         self.up_ms = None
         self.flow_pulses = None
         self.status()
+        if not self.wait_stopped(STOP_WAIT_S):
+            raise LinkDown(f"Mega still STOPPING {STOP_WAIT_S:.1f} s after ALLOFF")
         self.ready = True
+
+    def wait_stopped(self, timeout):
+        """Poll STATUS until the Mega's safe shutdown is over (STOPPING=0). The polls
+        also keep the link watchdog fed. Returns False on timeout."""
+        deadline = self.clock.now() + timeout
+        while self.stopping:
+            if self.clock.now() >= deadline:
+                return False
+            self.clock.sleep(0.1)
+            self.status()
+        return True
 
     def close(self):
         self.ready = False
@@ -242,11 +265,12 @@ class MegaLink:
         if cmd == "SET":
             for name, value in parse_kv(tokens).items():
                 if name in self.state:
-                    self.state[name] = value == "1"
+                    self._set_state(name, value == "1")
                     if value == "0":
                         self.latched.discard(name)
         elif cmd == "ALLOFF":
-            self._all_off()
+            # Safe shutdown started: pumps are OFF now, valves follow <= 1 s later.
+            self._safe_shutdown_started()
             self.latched.clear()
         elif cmd == "STATUS":
             self._on_status(parse_kv(tokens))
@@ -255,8 +279,12 @@ class MegaLink:
         if reply.reason == "MAXON" and args:
             name = str(args[0]).upper()
             self.latched.add(name)
-            self.state[name] = False
+            self._set_state(name, False)
             self.events.append(("MAXON_NAK", name))
+        elif reply.reason == "BUSY" and args:
+            # Safe shutdown in progress: not an error, decide again once STOPPING=0.
+            self.stopping = True
+            self.events.append(("BUSY", str(args[0]).upper()))
         else:
             log.error("Mega refused '%s %s': %s (edge bug)", cmd, " ".join(map(str, args)), reply.reason)
             self.events.append(("NAK", f"{cmd} {reply.reason}"))
@@ -264,7 +292,11 @@ class MegaLink:
     def _on_status(self, kv):
         for name in OUTPUTS:
             if name in kv:
-                self.state[name] = kv[name] == "1"
+                self._set_state(name, kv[name] == "1")
+        if "STOPPING" in kv:
+            self.stopping = kv["STOPPING"] == "1"
+        else:
+            log.error("STATUS without STOPPING (PROTO=2 field): %s", kv)
         latched = kv.get("MAXON", "-")
         self.latched = set() if latched == "-" else set(latched.split(","))
 
@@ -292,7 +324,8 @@ class MegaLink:
     def _on_evt(self, tokens):
         name = tokens[1] if len(tokens) > 1 else "?"
         if name == "BOOT":
-            self._all_off()
+            self._all_off()               # a reboot drops everything at once
+            self.stopping = False
             self.latched.clear()
             self.trips = None
             self.up_ms = None
@@ -301,21 +334,38 @@ class MegaLink:
             self.events.append(("BOOT", reason))
             self.needs_handshake = True
         elif name == "WATCHDOG":
-            self._all_off()
+            self._safe_shutdown_started()
             if self.trips is not None:
                 self.trips += 1       # so the next STATUS does not report it twice
             self.events.append(("WATCHDOG", "ALLOFF"))
         elif name == "MAXON" and len(tokens) > 2:
+            # PROTO=2: the output is latched and the WHOLE system does a safe shutdown.
             out = tokens[2].upper()
-            self.state[out] = False
             self.latched.add(out)
+            self._safe_shutdown_started()
             self.events.append(("MAXON", out))
         else:
             self.events.append(("EVT", " ".join(tokens[1:])))
 
     def _all_off(self):
         for name in OUTPUTS:
-            self.state[name] = False
+            self._set_state(name, False)
+
+    def _safe_shutdown_started(self):
+        """Pumps OFF now; valves stay as reported until STATUS shows them closed."""
+        for name in PUMPS:
+            self._set_state(name, False)
+        self.stopping = True
+
+    def _set_state(self, name, on):
+        if name in PUMPS and self.state.get(name) and not on:
+            self.pumps_off_at = self.clock.now()
+        self.state[name] = on
+
+    def valves_may_close(self):
+        """Pi's own sequencing (section 6.9): every pump OFF for >= 1 s."""
+        return (not any(self.state[p] for p in PUMPS)
+                and self.clock.now() - self.pumps_off_at >= PUMP_RUNDOWN_S)
 
 
 # --------------------------------------------------------------------------
