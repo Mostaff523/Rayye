@@ -11,13 +11,16 @@ _Last updated: 2026-12-01_
 - **Edge (Pi `rayyeport`):** heartbeat works end to end Pi → SSH tunnel → alpha:
   health check + `POST /devices/{id}/heartbeat`, `last_seen` recorded.
   One-shot HTTP retry added for the uvicorn keep-alive race.
-- **Edge decision-maker:** `edge/edge/main.py` written (2026-11-30) – runs in SIMULATION_MODE only.
-  `mega_link.py` = PROTO=1 client (SERIAL_PROTOCOL §6), `mega_sim.py` = Python Mega + plant-bed model.
-  Dry → MV1 open → SV → pump; wet / 10 min / unsafe → pump off → 2 s → SV off → MV1 closed.
-  Stops on low tank, rain, missing sensor, link down; **lockout** (manual reset) on no flow, Mega MAXON,
-  MV1 failure, or 3 Mega reboots/link losses in 10 min. Offline check `python -m tests.check_main`
-  15/15 pass (virtual time); live runs pass against the Python sim and the C++ `mega_sim` (incl.
-  Pi-stall → Mega watchdog → restore). Not yet: systemd unit, real sensors (ESP32), real MV1, cloud commands.
+- **Edge decision-maker:** `edge/edge/main.py` (2026-11-30, PR #3) – runs in SIMULATION_MODE only.
+  Follows the confirmed hydraulic layout (HARDWARE.md): source SV1 (water) or SV2 (fert) + zone SV3/SV4
+  + MV1 open → P1; stop P1 → 2 s → valves off → MV1 closed. Hard interlocks in `interlocks.py`
+  (never SV1+SV2; P1 only with exactly one source, MV1 open, ≥1 zone valve), checked before every
+  SET and on every Mega STATUS (breach → P1 off + lockout). Zone moisture = mean of its 2 sensors.
+  Stops on tank empty, rain, missing sensors, link down; **lockout** (manual reset) on interlock
+  breach, no flow, Mega MAXON, MV1 failure, 3 Mega reboots/link losses in 10 min. Hooks left for
+  the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 never runs yet).
+  `python -m tests.check_main` 23/23 pass (virtual time); live runs pass against the Python sim and
+  the C++ `mega_sim`. Not yet: systemd unit, real sensors (ESP32), real MV1, cloud commands.
 - **Firmware:** Mega 0.3.0 – serial protocol **PROTO=2** (`docs/SERIAL_PROTOCOL.md`): adds the safe
   shutdown order (pumps OFF → 1 s → valves → master) for ALLOFF, watchdog and max-ON.
   Compiles with arduino-cli (6.7 KB flash); host test 80/80 pass; `tools/bench_test.py` passes
@@ -37,17 +40,25 @@ _Last updated: 2026-12-01_
 ## Waiting on Mostafa
 - Active-LOW/HIGH result for the 6-ch and 1-ch relay boards (sets `RELAY6_ACTIVE_LOW` / `MASTER_ACTIVE_LOW`;
   firmware assumes active-LOW for now).
-- Which pump is P1 and which is P2 (distribution / submersible) – needed for the edge name map.
-- Zone map for `edge/main.py` (proposed: Field A = SV1 + sensor SM1, Field B = SV2 + SM2, pump P1,
-  MV1 = main line; SV3/SV4/P2 unused) and the flow meter's pulses per litre (450 assumed).
+- Confirm **P2** = submersible pump in the simulated well, refilling the water tank (assumption),
+  and when it should run (`refill_wanted()` hook in `edge/main.py`; P2 never runs until then).
+- **Tank-empty rule** for the ultrasonic tank sensors: activation logic, thresholds, one sensor per
+  tank? Hook `tank_empty()` in `edge/main.py` – placeholder: < 15 % (or no reading) = stop / block P1.
+- **Fertigation trigger** (when to use SV2 instead of SV1). For now manual (`--source fert`) or by
+  hour (`--source schedule --fert-hours 6,18`); hook `select_source()`.
+- **Further interlocks** beyond the 4 hard ones in HARDWARE.md (e.g. P2 vs water-tank level).
+- Flow meter YF-S201C: bucket-test calibration of pulses per litre (450 used until then).
 - Valve and pump voltages/currents (relay contact rating, supply sizing).
 - Mega pin for SV1–SV4, pump 1–2, MV1, flow meter.
 - MV1: paired in the Tuya app. `edge/mv1_tuya.py` is a SIMULATED placeholder (final interface);
   real tinytuya driver needs the local key from the wizard (devices.json, Pi only).
-- Soil sensor model and number of ESP32 nodes.
+- Soil sensor model (2 per zone, 2 ESP32 nodes – confirmed) and dry/wet calibration.
 
 ## Known issues / cautions
 - Pi had a brown-out reboot on 2026-11-29 – check the power supply.
 - Pi shell history may still contain the alpha token – clear it.
 - `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
+- Mega max-ON cap is per output: SV1/SV3 switch on before P1, so if the 30 min cap is ever reached
+  the Mega cuts a valve up to ~1 s before P1 (P1 briefly against a closed path). The Pi's 10 min run
+  limit keeps this from happening; a firmware fix (cut P1 when any valve caps) is an option.
 - Pi `.env` points at production; alpha runs use command-line overrides only.

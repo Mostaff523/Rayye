@@ -5,9 +5,10 @@ EVT BOOT after the port opens, link watchdog (3 s), MAXON cap + latch, master
 relay, FLOW pulse counter, STATUS/VERSION replies. It is a *transport* for
 MegaLink, so edge code cannot tell it from the USB port.
 
-World is the plant bed: soil moisture per sensor, reservoir level, rain, and
-flow (pump P1 on + MV1 open + a field valve open -> water flows). It feeds the
-Mega's FLOW counter and stands in for the ESP32 soil nodes.
+World is the plant: water + fertigation tanks, P2 refill, soil moisture (2 sensors
+per zone), rain, and flow (P1 on + one source valve + MV1 open + a zone valve open ->
+water flows). It feeds the Mega's FLOW counter, stands in for the ESP32 soil nodes
+and the ultrasonic tank sensors, and records any interlock breach.
 
 Both run on a clock (now()/sleep()), so the checks can use FakeClock and run
 an hour of simulated time in a second.
@@ -15,6 +16,7 @@ an hour of simulated time in a second.
 
 import random
 
+from edge.interlocks import MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, ZONE_VALVES, violations
 from edge.mega_link import OUTPUTS
 
 FW = "0.2.0"
@@ -236,40 +238,52 @@ class SimulatedMega:
 
 
 class World:
-    """Plant bed + reservoir. speed > 1 makes soil and tank change faster
-    (protocol timing always stays real)."""
+    """The plant (docs/HARDWARE.md):
 
-    def __init__(self, clock, mega, mv1, sensor_valves, pump="P1", speed=1.0, seed=None,
-                 moisture=None, reservoir_pct=80.0, tank_litres=200.0, nominal_lpm=6.0,
-                 dry_pct_per_min=0.3, wet_pct_per_min=2.0):
+        water tank -SV1-+
+                        +-> P1 -> MV1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
+        fert. tank -SV2-+                            +-SV4-> Zone 2 (SM2A, SM2B)
+        well -> P2 -> water tank (refill)
+
+    speed > 1 makes soil and tanks change faster (protocol timing stays real).
+    `breaches` records every moment the real outputs broke an interlock - the
+    checks assert it stays empty, independently of what the controller thinks.
+    """
+
+    def __init__(self, clock, mega, mv1, sensor_valves, speed=1.0, seed=None,
+                 moisture=None, tanks=None, tank_litres=None, nominal_lpm=6.0,
+                 refill_lpm=4.0, dry_pct_per_min=0.3, wet_pct_per_min=2.0):
         self.clock = clock
         self.mega = mega
         self.mv1 = mv1
-        self.sensor_valves = dict(sensor_valves)   # {"SM1": ("SV1",), ...}
-        self.pump = pump
+        self.sensor_valves = dict(sensor_valves)   # {"SM1A": "SV3", ...}
         self.speed = speed
         self.rng = random.Random(seed)
         self.moisture = dict(moisture or {s: 40.0 for s in self.sensor_valves})
-        self.reservoir_pct = reservoir_pct
-        self.tank_litres = tank_litres
+        self.tanks = dict(tanks or {"water": 80.0, "fert": 60.0})          # % full
+        self.tank_litres = dict(tank_litres or {"water": 200.0, "fert": 50.0})
         self.nominal_lpm = nominal_lpm
+        self.refill_lpm = refill_lpm
         self.dry_rate = dry_pct_per_min
         self.wet_rate = wet_pct_per_min
         self.rain = False
         self.pipe_blocked = False                 # fault: pump runs, nothing flows
-        self.sensors_offline = set()              # fault: an ESP32 node stops reporting
+        self.sensors_offline = set()              # fault: a soil sensor stops reporting
+        self.breaches = []                        # (time, [interlock violations])
+        self.litres_used = {"water": 0.0, "fert": 0.0}
         self._last = clock.now()
         self.outputs = lambda: self.mega.outputs  # main.py swaps this for link.state with another Mega
         mega.flow_lpm = self.flow_lpm
 
-    def _open_valves(self):
-        out = self.outputs()
-        return {sv for sv in ("SV1", "SV2", "SV3", "SV4") if out.get(sv)}
+    def _sources(self, out):
+        return [name for name, valve in SOURCE_VALVES.items() if out.get(valve)]
 
     def flow_lpm(self):
-        if (self.pipe_blocked or not self.outputs().get(self.pump)
-                or self.mv1.state != "open" or self.reservoir_pct <= 0
-                or not self._open_valves()):
+        out = self.outputs()
+        sources = self._sources(out)
+        if (self.pipe_blocked or not out.get(MAIN_PUMP) or self.mv1.state != "open"
+                or not any(out.get(v) for v in ZONE_VALVES) or not sources
+                or any(self.tanks[s] <= 0 for s in sources)):
             return 0.0
         return self.nominal_lpm
 
@@ -277,25 +291,37 @@ class World:
         now = self.clock.now()
         minutes = max(0.0, now - self._last) / 60.0 * self.speed
         self._last = now
+        out = self.outputs()
+
+        broken = violations(out, self.mv1.state == "open")
+        if broken and (not self.breaches or self.breaches[-1][1] != broken):
+            self.breaches.append((now, broken))
+
         flow = self.flow_lpm()
-        open_valves = self._open_valves()
-        for sensor, valves in self.sensor_valves.items():
+        for sensor, valve in self.sensor_valves.items():
             m = self.moisture[sensor] - self.dry_rate * minutes
-            if flow > 0 and open_valves.intersection(valves):
+            if flow > 0 and out.get(valve):
                 m += self.wet_rate * minutes
             if self.rain:
                 m += 1.0 * minutes
             self.moisture[sensor] = min(100.0, max(0.0, m))
-        used = flow * minutes
-        self.reservoir_pct = max(0.0, self.reservoir_pct - 100.0 * used / self.tank_litres)
+
+        sources = self._sources(out)
+        for source in sources:
+            litres = flow * minutes / len(sources)
+            self.litres_used[source] += litres
+            self.tanks[source] = max(0.0, self.tanks[source] - 100.0 * litres / self.tank_litres[source])
+        if out.get(REFILL_PUMP):
+            self.tanks["water"] = min(100.0, self.tanks["water"]
+                                      + 100.0 * self.refill_lpm * minutes / self.tank_litres["water"])
 
     def read_sensors(self):
-        """What the ESP32 nodes + level sensor would report right now."""
+        """What the 2 ESP32 nodes + the ultrasonic tank sensors would report right now."""
         self.step()
         noise = lambda: self.rng.uniform(-0.2, 0.2)
         return {
             "soil_moisture": {s: round(v + noise(), 1) for s, v in self.moisture.items()
                               if s not in self.sensors_offline},
-            "reservoir_pct": round(self.reservoir_pct, 1),
+            "tank_pct": {k: round(v, 1) for k, v in self.tanks.items()},
             "rain": self.rain,
         }

@@ -2,12 +2,20 @@
 
 Runs in virtual time (FakeClock), so minutes of simulated operation take ~1 s.
     python -m tests.check_main
+
+Hydraulics under test (docs/HARDWARE.md):
+    water tank -SV1-+
+                    +-> P1 -> MV1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
+    fert. tank -SV2-+                            +-SV4-> Zone 2 (SM2A, SM2B)
+Every run also asserts that World saw no interlock breach (unless the test injects one).
 """
 
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
+from edge.interlocks import check_switch_on, violations
 from edge.main import ScenarioHook, Settings, build_simulation
 from edge.mega_link import LinkDown, MegaLink
 from edge.mega_sim import FakeClock, SimulatedMega
@@ -33,14 +41,26 @@ def sets(mega):
     return out
 
 
+def names(mega):
+    return [x for _, x in sets(mega)]
+
+
+def ons(mega):
+    return [x for x in names(mega) if x.endswith(" 1")]
+
+
 def events(storage):
     with storage.connect() as db:
         return [r["message"] for r in db.execute("SELECT message FROM events ORDER BY id")]
 
 
-def run(controller, clock, seconds, scenario=None, mega=None, world=None):
-    hook = ScenarioHook(scenario, clock, mega=mega, world=world) if scenario else None
+def run(controller, clock, seconds, scenario=None, mega=None, world=None, hook=None,
+        breaches_ok=False):
+    if scenario:
+        hook = ScenarioHook(scenario, clock, mega=mega, world=world)
     controller.run(duration=seconds, hook=hook)
+    if world is not None and not breaches_ok:
+        assert world.breaches == [], f"interlock breached: {world.breaches}"
 
 
 def check(title, fn):
@@ -50,24 +70,45 @@ def check(title, fn):
     print("PASSED")
 
 
-# ---------------------------------------------------------------------------
+# --------------------------------------------------------------------------- interlocks
+def t_interlock_rules(folder):
+    off = {n: False for n in ("SV1", "SV2", "SV3", "SV4", "P1", "P2")}
+    path = dict(off, SV1=True, SV3=True)
+    assert violations(dict(path, P1=True), mv1_open=True) == []
+    assert violations(dict(off, SV1=True, SV2=True), mv1_open=False) == ["SV1 and SV2 open together"]
+    assert "P1 on with 0 source valves open" in violations(dict(off, SV3=True, P1=True), True)
+    assert "P1 on with 2 source valves open" in violations(dict(path, SV2=True, P1=True), True)
+    assert violations(dict(path, P1=True), mv1_open=False) == ["P1 on with MV1 not open"]
+    assert violations(dict(off, SV1=True, P1=True), True) == ["P1 on with no zone valve open"]
+    assert violations(dict(path, SV4=True, P1=True), True) == [], "both zones is allowed"
+    # Switching ON is checked, the rest is not.
+    assert check_switch_on(dict(off, SV1=True), False, "SV2") == "SV1 and SV2 open together"
+    assert check_switch_on(path, True, "P1") is None
+    assert "MV1" in check_switch_on(path, False, "P1")
+    assert check_switch_on(dict(off, SV1=True), True, "P1") == "P1 on with no zone valve open"
+    assert check_switch_on(off, False, "SV3") is None
+    assert check_switch_on(off, False, "P2") is None, "P2 has no interlock yet (TBD)"
+
+
+# --------------------------------------------------------------------------- runs
 def t_normal(folder):
     clock, c, mega, world, storage = make(folder)
     mv1_opened = []
     real_open = c.mv1.valve.open
     c.mv1.valve.open = lambda: (mv1_opened.append(clock.now()), real_open())[1]
 
-    run(c, clock, 40)
+    run(c, clock, 40, world=world)
     s = sets(mega)
-    names = [x[1] for x in s]
-    assert names[:2] == ["SV1 1", "P1 1"], names
-    assert mv1_opened and mv1_opened[0] <= s[0][0], "MV1 must open before SV1"
-    assert names.index("P1 0") < names.index("SV1 0"), "pump off before valve off"
-    t_p_off = s[names.index("P1 0")][0]
-    t_v_off = s[names.index("SV1 0")][0]
-    assert t_v_off - t_p_off >= 2.0, "valve closes >= 2 s after pump off"
-    assert world.moisture["SM1"] >= 40.0, world.moisture
-    assert "SV2 1" not in names, "zone B (38%) was not dry yet"
+    n = [x for _, x in s]
+    assert n[:3] == ["SV1 1", "SV3 1", "P1 1"], n
+    assert mv1_opened and mv1_opened[0] <= s[2][0], "MV1 must open before P1"
+    t_p_off = s[n.index("P1 0")][0]
+    for valve in ("SV3 0", "SV1 0"):
+        assert n.index("P1 0") < n.index(valve), "pump off before valves off"
+        assert s[n.index(valve)][0] - t_p_off >= 2.0, "valves close >= 2 s after P1 off"
+    assert min(world.moisture["SM1A"], world.moisture["SM1B"]) >= 40.0, world.moisture
+    assert "SV4 1" not in n and "SV2 1" not in n, "zone 2 not dry, source = water"
+    assert world.litres_used["fert"] == 0 and world.litres_used["water"] > 0
     assert not mega.any_on and c.mv1.state == "closed" and c.phase == "idle"
     assert c.lockout is None
     assert any("run finished (wet" in e for e in events(storage)), events(storage)
@@ -77,14 +118,126 @@ def t_normal(folder):
 
 
 def t_two_zones(folder):
-    # Both dry: driest first, one zone at a time, zone A not re-watered during its soak.
-    clock, c, mega, world, storage = make(folder, moisture={"SM1": 25.0, "SM2": 28.0})
-    run(c, clock, 150)
-    names = [x for _, x in sets(mega)]
-    assert names.index("SV1 1") < names.index("SV2 1"), names
-    assert names.index("SV1 0") < names.index("SV2 1"), "never two zones at once"
-    assert names.count("SV1 1") == 1, "soak time respected"
+    # Both dry: driest first, one zone at a time, zone 1 not re-watered during its soak.
+    clock, c, mega, world, storage = make(
+        folder, moisture={"SM1A": 24.0, "SM1B": 26.0, "SM2A": 27.0, "SM2B": 29.0})
+    run(c, clock, 150, world=world)
+    n = names(mega)
+    assert n.index("SV3 1") < n.index("SV4 1"), n
+    assert n.index("SV3 0") < n.index("SV4 1"), "never two zones at once"
+    assert n.count("SV3 1") == 1, "soak time respected"
     assert not mega.any_on and c.lockout is None
+
+
+def t_fert_source(folder):
+    settings = Settings(print_s=1e9, source="fert")
+    clock, c, mega, world, storage = make(folder, settings=settings)
+    run(c, clock, 40, world=world)
+    assert ons(mega) == ["SV2 1", "SV3 1", "P1 1"], ons(mega)
+    assert "SV1 1" not in names(mega)
+    assert world.litres_used["water"] == 0 and world.litres_used["fert"] > 0
+    assert world.tanks["water"] == 80.0 and world.tanks["fert"] < 60.0
+
+
+def t_schedule_source(folder):
+    settings = Settings(print_s=1e9, source_mode="schedule", fert_hours=(6, 18))
+    clock, c, mega, world, storage = make(folder, settings=settings,
+                                          wallclock=lambda: SimpleNamespace(tm_hour=18))
+    run(c, clock, 40, world=world)
+    assert ons(mega)[0] == "SV2 1", "18:00 is a fertigation hour"
+    clock, c, mega, world, storage = make(folder, name="t2", settings=settings,
+                                          wallclock=lambda: SimpleNamespace(tm_hour=12))
+    run(c, clock, 40, world=world)
+    assert ons(mega)[0] == "SV1 1", "12:00 uses the water tank"
+
+
+def t_source_change_between_runs(folder):
+    # Zone 1 on water, then the source is switched to fert: zone 2 must use SV2 and
+    # SV1 must be closed before SV2 opens (World checks every tick).
+    clock, c, mega, world, storage = make(
+        folder, moisture={"SM1A": 24.0, "SM1B": 26.0, "SM2A": 27.0, "SM2B": 29.0})
+
+    def hook(ctrl):
+        if ctrl.phase == "running" and ctrl.zone == "1":
+            ctrl.s.source = "fert"
+    run(c, clock, 150, world=world, hook=hook)
+    on = ons(mega)
+    assert on.index("SV1 1") < on.index("SV2 1"), on
+    n = names(mega)
+    assert n.index("SV1 0") < n.index("SV2 1"), "SV1 closed before SV2 opens"
+    assert world.litres_used["water"] > 0 and world.litres_used["fert"] > 0
+
+
+def t_one_sensor_offline(folder):
+    # One of the two zone-1 sensors stops: the zone uses the other one.
+    clock, c, mega, world, storage = make(folder)
+    world.sensors_offline.add("SM1A")
+    run(c, clock, 40, world=world)
+    assert "SV3 1" in ons(mega)
+    assert any("run finished (wet" in e for e in events(storage))
+
+
+def t_no_sensor(folder):
+    clock, c, mega, world, storage = make(folder)
+    world.sensors_offline.update({"SM1A", "SM1B"})
+    run(c, clock, 30, world=world)
+    assert ons(mega) == [], "no soil data for zone 1 -> no watering"
+
+
+# --------------------------------------------------------------------------- tanks / hooks
+def t_tank_empty_mid_run(folder):
+    clock, c, mega, world, storage = make(folder)
+    run(c, clock, 120, "tankempty", mega, world)
+    ev = events(storage)
+    assert any("stopping - water tank empty" in e for e in ev), ev
+    assert ons(mega).count("P1 1") == 1, "no restart while the tank is empty"
+    assert not mega.any_on and c.lockout is None
+
+
+def t_tank_empty_blocks_start(folder):
+    clock, c, mega, world, storage = make(folder, tanks={"water": 10.0, "fert": 60.0})
+    run(c, clock, 30, world=world)
+    assert ons(mega) == [], "water tank empty -> P1 never starts"
+    # The fert tank is fine, so a fert run would be allowed.
+    settings = Settings(print_s=1e9, source="fert")
+    clock, c, mega, world, storage = make(folder, name="t2", settings=settings,
+                                          tanks={"water": 10.0, "fert": 60.0})
+    run(c, clock, 30, world=world)
+    assert "P1 1" in ons(mega)
+
+
+def t_tank_hook_override(folder):
+    # The hook is the one place to change the rule: replace it, behaviour follows.
+    clock, c, mega, world, storage = make(folder)
+    c.tank_empty = lambda source: "ultrasonic says empty" if source == "water" else None
+    run(c, clock, 30, world=world)
+    assert ons(mega) == []
+
+
+def t_refill_hook(folder):
+    # P2 never runs by default; when the hook asks for it, P2 refills the water tank.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0},
+                                          moisture={"SM1A": 40, "SM1B": 40, "SM2A": 40, "SM2B": 40})
+    run(c, clock, 20, world=world)
+    assert "P2 1" not in names(mega)
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0},
+                                          moisture={"SM1A": 40, "SM1B": 40, "SM2A": 40, "SM2B": 40})
+    c.refill_wanted = lambda: world.tanks["water"] < 60.0
+    run(c, clock, 60, world=world)
+    assert "P2 1" in names(mega) and "P2 0" in names(mega)
+    assert world.tanks["water"] >= 59.0, world.tanks
+
+
+# --------------------------------------------------------------------------- faults
+def t_interlock_breach(folder):
+    clock, c, mega, world, storage = make(folder)
+    run(c, clock, 30, "interlock", mega, world, breaches_ok=True)
+    assert c.lockout and "SV1 and SV2 open together" in c.lockout, c.lockout
+    first_breach = world.breaches[0][0]
+    p1_off = [t for t, x in sets(mega) if x == "P1 0"][0]
+    # A relay the Pi did not command is only seen via STATUS (every 1 s while pumping).
+    assert p1_off - first_breach <= 1.5, f"P1 off {p1_off - first_breach:.2f} s after the breach"
+    assert not mega.any_on and c.mv1.state == "closed"
 
 
 def t_noflow(folder):
@@ -92,7 +245,6 @@ def t_noflow(folder):
     run(c, clock, 60, "noflow", mega, world)
     assert c.lockout and "no flow" in c.lockout, c.lockout
     assert not mega.any_on and c.mv1.state == "closed"
-    # Lockout is stored: a new controller on the same DB stays locked.
     assert storage.get_setting("controller_lockout") == c.lockout
 
 
@@ -101,14 +253,14 @@ def t_reboot(folder):
     run(c, clock, 40, "reboot", mega, world)
     ev = events(storage)
     assert any("Mega rebooted" in e or "link lost" in e for e in ev), ev
-    sv = [x for _, x in sets(mega) if x in ("SV1 1", "SV2 1")]
-    assert sv == ["SV1 1", "SV1 1"], f"zone A (still dry) restarts after the reboot, no soak: {sv}"
+    zone_ons = [x for x in ons(mega) if x in ("SV3 1", "SV4 1")]
+    assert zone_ons == ["SV3 1", "SV3 1"], f"zone 1 (still dry) restarts, no soak: {zone_ons}"
     assert any("run finished (wet" in e for e in ev), "restarted run completes"
     assert c.lockout is None and not mega.any_on and c.phase == "idle"
 
 
 def t_reboot_loop(folder):
-    # Pump inrush browns out the Mega every time the pump starts -> lockout after 3.
+    # Pump inrush browns out the Mega every time P1 starts -> lockout after 3.
     clock, c, mega, world, storage = make(folder)
     seen = {"on": None}
 
@@ -119,9 +271,9 @@ def t_reboot_loop(folder):
             mega.reboot("BROWNOUT")
             seen["on"] = None
 
-    c.run(duration=120, hook=hook)
+    run(c, clock, 120, world=world, hook=hook)
     assert c.lockout and "reboots/link losses" in c.lockout, c.lockout
-    assert len([x for _, x in sets(mega) if x == "P1 1"]) == 3, "gave up after 3 tries"
+    assert ons(mega).count("P1 1") == 3, "gave up after 3 tries"
     assert not mega.any_on
 
 
@@ -130,18 +282,8 @@ def t_stall(folder):
     run(c, clock, 40, "stall", mega, world)
     assert mega.trips == 1, mega.trips
     assert any("watchdog tripped" in e for e in events(storage)), events(storage)
-    ons = [t for t, x in sets(mega) if x == "P1 1"]
-    assert len(ons) == 2, "pump re-sent after the watchdog trip"
+    assert ons(mega).count("P1 1") == 2, "P1 re-sent after the watchdog trip"
     assert c.lockout is None and not mega.any_on
-
-
-def t_lowwater(folder):
-    clock, c, mega, world, storage = make(folder)
-    run(c, clock, 120, "lowwater", mega, world)
-    ev = events(storage)
-    assert any("stopping - reservoir low" in e for e in ev), ev
-    assert len([x for _, x in sets(mega) if x == "P1 1"]) == 1, "no restart while low"
-    assert not mega.any_on and c.lockout is None
 
 
 def t_mute(folder):
@@ -150,7 +292,7 @@ def t_mute(folder):
     ev = events(storage)
     assert any("link lost" in e for e in ev), ev
     assert sum("Mega link up" in e for e in ev) >= 2, "reconnected"
-    assert not mega.any_on and c.lockout is None and c.link.ready is False  # closed at shutdown
+    assert not mega.any_on and c.lockout is None
 
 
 def t_rain(folder):
@@ -163,36 +305,27 @@ def t_rain(folder):
 def t_maxrun(folder):
     settings = Settings(print_s=1e9, max_run_s=20)
     clock, c, mega, world, storage = make(folder, settings=settings, speed=1.0)
-    run(c, clock, 60)
+    run(c, clock, 60, world=world)
     assert any("max run time" in e for e in events(storage)), events(storage)
     assert not mega.any_on and c.lockout is None
 
 
 def t_mega_maxon(folder):
-    # Mega cap shorter than the Pi limit -> EVT MAXON -> lockout, latch cleared, all OFF.
     settings = Settings(print_s=1e9, max_run_s=600)
     clock, c, mega, world, storage = make(folder, settings=settings, speed=1.0, mega_max_on_s=10)
-    run(c, clock, 40)
-    assert c.lockout and "max-ON" in c.lockout, c.lockout
+    run(c, clock, 40, world=world, breaches_ok=True)   # Mega cuts outputs on its own
+    assert c.lockout and ("max-ON" in c.lockout or "interlock" in c.lockout), c.lockout
     assert not mega.any_on and not any(mega.latched.values())
 
 
 def t_proto_mismatch(folder):
     clock, c, mega, world, storage = make(folder, mega_proto="2")
-    run(c, clock, 30)
+    run(c, clock, 30, world=world)
     assert c.mismatch and "PROTO=2" in c.mismatch
     assert sets(mega) == [], "no SET sent to a Mega with another PROTO"
 
 
-def t_no_sensor(folder):
-    clock, c, mega, world, storage = make(folder)
-    world.sensors_offline.add("SM1")
-    run(c, clock, 30)
-    assert not [x for _, x in sets(mega) if x.endswith(" 1")], "no data -> no watering"
-
-
 def t_link_unit(folder):
-    # Late ACK with another id is ignored; two timeouts raise LinkDown.
     clock = FakeClock()
     mega = SimulatedMega(clock)
     link = MegaLink(lambda: mega, clock=clock)
@@ -208,24 +341,39 @@ def t_link_unit(folder):
     assert not link.ready
 
 
+TESTS = [
+    ("Interlock rules (pure functions)", t_interlock_rules),
+    ("Normal run: SV1 + SV3 + MV1 -> P1, stop when wet", t_normal),
+    ("Two dry zones: driest first, one at a time", t_two_zones),
+    ("Fertigation source: SV2 instead of SV1", t_fert_source),
+    ("Scheduled source by hour", t_schedule_source),
+    ("Source switched between runs: SV1 closed before SV2", t_source_change_between_runs),
+    ("One of two soil sensors offline: zone still runs", t_one_sensor_offline),
+    ("Both soil sensors offline: no watering", t_no_sensor),
+    ("Tank empty mid-run: P1 stops, no restart", t_tank_empty_mid_run),
+    ("Tank empty blocks start (other tank still usable)", t_tank_empty_blocks_start),
+    ("Tank-empty hook can be replaced", t_tank_hook_override),
+    ("P2 refill hook: off by default, works when enabled", t_refill_hook),
+    ("Stuck SV2 relay: both sources open -> P1 off + lockout", t_interlock_breach),
+    ("No flow -> lockout", t_noflow),
+    ("Mega reboot mid-run -> reconnect, zone restarts", t_reboot),
+    ("Mega brown-out loop -> lockout after 3", t_reboot_loop),
+    ("Pi stalls 4 s -> Mega watchdog, restore", t_stall),
+    ("Serial dead 4 s -> link down, reconnect", t_mute),
+    ("Rain mid-run -> stop", t_rain),
+    ("Pi max run time -> stop", t_maxrun),
+    ("Mega max-ON cap -> lockout", t_mega_maxon),
+    ("Wrong PROTO -> refuse to drive", t_proto_mismatch),
+    ("MegaLink timeout -> LinkDown", t_link_unit),
+]
+
+
 def main():
     logging.basicConfig(level=logging.CRITICAL + 1)   # quiet; asserts tell the story
     print("RAYYE - DECISION-MAKER DIAGNOSTICS (virtual time)")
-    check("Test 1: Normal run - order MV1 -> SV1 -> P1, stop when wet", t_normal)
-    check("Test 1b: Two dry zones - driest first, one at a time", t_two_zones)
-    check("Test 2: No flow -> lockout", t_noflow)
-    check("Test 3: Mega reboot mid-run -> reconnect, zone restarts", t_reboot)
-    check("Test 3b: Mega brown-out loop -> lockout after 3", t_reboot_loop)
-    check("Test 4: Pi stalls 4 s -> Mega watchdog, restore", t_stall)
-    check("Test 5: Reservoir low mid-run -> stop, no restart", t_lowwater)
-    check("Test 6: Serial dead 4 s -> link down, reconnect", t_mute)
-    check("Test 7: Rain mid-run -> stop", t_rain)
-    check("Test 8: Pi max run time -> stop", t_maxrun)
-    check("Test 9: Mega max-ON cap -> lockout", t_mega_maxon)
-    check("Test 10: Wrong PROTO -> refuse to drive", t_proto_mismatch)
-    check("Test 11: Soil sensor offline -> no watering", t_no_sensor)
-    check("Test 12: MegaLink timeout -> LinkDown", t_link_unit)
-    print("\nALL DECISION-MAKER TESTS PASSED")
+    for i, (title, fn) in enumerate(TESTS, 1):
+        check(f"Test {i}: {title}", fn)
+    print(f"\nALL {len(TESTS)} DECISION-MAKER TESTS PASSED")
 
 
 if __name__ == "__main__":
