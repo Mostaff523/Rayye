@@ -12,7 +12,7 @@ _Fill in the TBDs; firmware and `edge/main.py` depend on them._
 ## Relay boards
 | Board | Use | Logic | Notes |
 |---|---|---|---|
-| 6-ch 5 V, optocoupled | SV1–SV4, P1, P2 | active-LOW (verify) | remove JD-VCC jumper, coils on separate 5 V supply |
+| 6-ch 5 V, optocoupled | SV1–SV4, P1, P2 | **active-LOW (confirmed 2026-12-01)** | remove JD-VCC jumper, coils on separate 5 V supply |
 | 1-ch 5 V | Master actuator-supply cut (proposed) | TBD (verify) | drops all actuator power if the Mega watchdog trips |
 
 ## Hydraulic layout (confirmed by Mostafa 2026-11-30)

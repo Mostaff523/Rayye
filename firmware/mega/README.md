@@ -13,7 +13,8 @@ The Mega only switches outputs. The Pi decides everything (docs/DECISIONS.md).
 
 ## Open items (must be confirmed before driving real valves/pumps)
 - **Relay polarity** – `RELAY6_ACTIVE_LOW` and `MASTER_ACTIVE_LOW` in `config.h` default to
-  `true` (active-LOW, as HARDWARE.md expects) but are **not verified**. Test: power the relay
+  `true` (active-LOW, as HARDWARE.md expects). The 6-ch board is **confirmed active-LOW
+  (2026-12-01)**; the 1-ch master board is still **not verified**. Test: power the relay
   board, tie one IN pin to GND. Relay clicks → active-LOW (keep `true`).
   If the board turns out active-HIGH, also add a 10 kΩ pull-down on each IN pin, because the
   Mega's pins float for ~1–2 s while the bootloader runs.

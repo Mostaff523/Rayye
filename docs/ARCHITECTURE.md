@@ -90,9 +90,9 @@ Also `expired` (not ACKed before `expires_at`) and `cancelled` (app cancelled be
 Command types and `args`:
 | type | args | Pi does |
 |---|---|---|
-| `water_zone` | `zone_id` (int, existing), `duration_s` 1–1800, `source` `"water"`\|`"fert"` (default `"water"`) | a normal start/stop run, all interlocks apply |
+| `water_zone` | `zone_id` (int, existing), `duration_s` 1–600, `source` `"water"`\|`"fert"` (default `"water"`) | a normal start/stop run, all interlocks apply |
 | `stop_all` | – | stop everything in the safe order |
-| `set_actuator` | `actuator` (registry id, enabled), `on` (bool), `duration_s` 1–1800 (required when `on`) | manual output test; the Pi refuses anything its interlocks forbid (e.g. P1 alone) |
+| `set_actuator` | `actuator` (registry id, enabled), `on` (bool), `duration_s` 1–600 (required when `on`) | manual output test; the Pi refuses anything its interlocks forbid (e.g. P1 alone) |
 | `reset_lockout` | – | clear a stored edge lockout |
 
 App routes:
@@ -152,7 +152,7 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
   re-ACKed. Started-without-result after a Pi restart -> ACK `failed`, never re-run. ACK 404/409 -> stop re-sending.
 - **ACK meaning:** `done` for `water_zone` = the run **started** (not finished); `rejected` = the Pi refused (lockout, tank empty,
   rain, link down, busy, interlock, unknown zone); `failed` = edge error / restart / control loop busy.
-- **Pi limits tighter than the cloud's:** `duration_s` above the Pi's `max_run_s` (600 s) -> `rejected` (cloud allows up to 1800).
+- **Cloud cap = Pi cap:** the cloud rejects `duration_s` > 600 (422), same as the Pi's `max_run_s` (600 s -> `rejected`).
   `set_actuator` works for SV1-SV4 and P2 only; **P1 and MV1 are refused** (they only run inside a zone run); the Pi checks
   the hard interlocks against the real output state. A commanded run ignores wet soil; every safety stop still applies.
   `stop_all` stops the run and manual outputs in the safe shutdown order.

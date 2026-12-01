@@ -27,7 +27,7 @@
 // Why active-LOW is the safer default for these boards: before setup() runs,
 // Mega pins float (high impedance), and an optocoupled active-LOW input that is
 // left floating stays OFF.
-const bool RELAY6_ACTIVE_LOW  = true;   // 6-ch board: SV1–SV4, P1, P2   VERIFY
+const bool RELAY6_ACTIVE_LOW  = true;   // 6-ch board: SV1–SV4, P1, P2   confirmed active-LOW 2026-12-01
 const bool MASTER_ACTIVE_LOW  = true;   // 1-ch master supply-cut relay   VERIFY (TBD in HARDWARE.md)
 
 // ---------------------------------------------------------------------------

@@ -232,7 +232,7 @@ def test_poll_order_and_limit(client):
 
 @pytest.mark.parametrize('type,args,code', [
     ('water_zone', {'zone_id': 1}, 422),                                  # duration missing
-    ('water_zone', {'zone_id': 1, 'duration_s': 4000}, 422),              # over the 30 min Mega cap
+    ('water_zone', {'zone_id': 1, 'duration_s': 601}, 422),               # over the 600 s Pi cap
     ('water_zone', {'zone_id': 9, 'duration_s': 60}, 422),                # unknown zone
     ('water_zone', {'zone_id': 1, 'duration_s': 60, 'source': 'x'}, 422),
     ('set_actuator', {'actuator': 'P1', 'on': True}, 422),                # on needs a duration

@@ -30,7 +30,7 @@ ACTUATORS = [
 ]
 PENDING = ('queued', 'delivered')
 RESULTS = ('done', 'rejected', 'failed')
-MAX_RUN_S = 1800              # the Mega's max-ON cap is 30 min
+MAX_RUN_S = 600               # matches the Pi's max_run_s (the Mega's own max-ON cap is 30 min)
 EARLIEST_AT = 1735689600.0    # 2025-01-01: anything older is a Pi clock without NTP
 MAX_FUTURE_S = 300
 POLL_LIMIT = 20
