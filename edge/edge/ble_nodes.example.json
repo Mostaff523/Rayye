@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to data/ble_nodes.json on the Pi and fill in calibrated values. Only keys present are changed; numbers below are the placeholders.",
+  "soil": {
+    "SM1A": {"dry_adc": 2900, "wet_adc": 1300},
+    "SM1B": {"dry_adc": 2900, "wet_adc": 1300},
+    "SM2A": {"dry_adc": 2900, "wet_adc": 1300},
+    "SM2B": {"dry_adc": 2900, "wet_adc": 1300}
+  },
+  "tanks": {
+    "water": {"empty_mm": 600, "full_mm": 250},
+    "fert":  {"empty_mm": 600, "full_mm": 250}
+  },
+  "soil_stale_s": 60,
+  "tank_rule": {"empty_below_pct": 15, "recover_above_pct": 25, "stale_s": 60},
+  "refill": {"enabled": false, "start_below_pct": 30, "stop_at_pct": 90, "max_run_s": 300, "cooldown_s": 600}
+}

@@ -31,6 +31,8 @@ Run in simulation (no hardware):
     python -m edge.main --source fert
 Real Mega (LED bench) with simulated sensors + MV1:
     python -m edge.main --port COM5
+ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
+    python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json] [--refill]
 """
 
 import argparse
@@ -967,8 +969,20 @@ def main(argv=None):
     parser.add_argument("--db", help="SQLite file (default: data/sim.db in simulation)")
     parser.add_argument("--reset-lockout", action="store_true", help="clear a stored lockout and start")
     parser.add_argument("--cloud", action="store_true", help="talk to the cloud: heartbeats, command poller, telemetry upload (needs .env)")
+    parser.add_argument("--sensors", choices=("sim", "ble"), default="sim",
+                        help="sim (default): simulated soil + tanks; ble: ESP32 nodes over BLE (needs bleak)")
+    parser.add_argument("--ble", default="soil,tanks",
+                        help="with --sensors ble: which readings come over BLE: soil,tanks (default), soil or tanks")
+    parser.add_argument("--ble-config", help="with --sensors ble: calibration / rule overrides "
+                                             "(default data/ble_nodes.json if present)")
+    parser.add_argument("--ble-adapter", help="with --sensors ble: BLE adapter, e.g. hci0")
+    parser.add_argument("--refill", action="store_true",
+                        help="with --sensors ble: enable the P2 refill rule (30 -> 90 %%, max 300 s)")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
     args = parser.parse_args(argv)
+    if args.refill and args.sensors != "ble":
+        parser.error("--refill needs --sensors ble (the simulated default never runs P2)")
+    ble_setup = _ble_setup(parser, args) if args.sensors == "ble" else None
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
@@ -999,6 +1013,12 @@ def main(argv=None):
 
     controller, sim_mega, world = build_simulation(clock, settings, storage, speed=args.speed,
                                                    mega_transport=transport)
+    scanner = None
+    if ble_setup:
+        from edge.ble_sensors import BleakNodeScanner, install
+        cfg, replace_set = ble_setup
+        cache, _, _ = install(controller, cfg, replace=replace_set)
+        scanner = BleakNodeScanner(cache, adapter=args.ble_adapter or cfg.adapter).start()
     # Each simulated run is a fresh world, so a lockout from an earlier sim run is cleared.
     if args.reset_lockout or controller.lockout:
         controller.reset_lockout()
@@ -1009,8 +1029,15 @@ def main(argv=None):
     hook = ScenarioHook(args.scenario, clock, mega=sim_mega, world=world)
 
     mega_desc = args.port or args.mega_sim or "Python SimulatedMega"
+    sensors_desc = (f"BLE {','.join(ble_setup[1])} (rest simulated x{args.speed:g})" if ble_setup
+                    else f"simulated x{args.speed:g}")
     print(f"Rayye edge controller | SIMULATION_MODE | Mega: {mega_desc} | MV1: simulated | "
-          f"sensors: simulated x{args.speed:g} | source: {args.source} | scenario: {args.scenario} | log: {db}")
+          f"sensors: {sensors_desc} | source: {args.source} | scenario: {args.scenario} | log: {db}")
+    if ble_setup:
+        r, f = ble_setup[0].tank_rule, ble_setup[0].refill
+        print(f"BLE config: {args.ble_config or ('data/ble_nodes.json' if _BLE_CONFIG.exists() else 'defaults')} | "
+              f"tank empty < {r.empty_below_pct:g}% until > {r.recover_above_pct:g}%, stale {r.stale_s:g} s | P2 refill: "
+              + (f"ON {f.start_below_pct:g}->{f.stop_at_pct:g}%, max {f.max_run_s:g} s" if f.enabled else "off"))
 
     def on_signal(*_):
         controller.stop()
@@ -1027,9 +1054,34 @@ def main(argv=None):
             from edge.cloud import start_cloud_threads
             start_cloud_threads(controller)      # command poller (5 s) + telemetry uploader (10 s)
 
-    controller.run(duration=args.duration, hook=hook)
+    try:
+        controller.run(duration=args.duration, hook=hook)
+    finally:
+        if scanner:
+            scanner.stop()
     print(controller.status_line())
     return 0
+
+
+_BLE_CONFIG = BASE_DIR / "data" / "ble_nodes.json"
+
+
+def _ble_setup(parser, args):
+    """--sensors ble: (BleConfig, sensors BLE replaces). Exits with a clear message on bad flags / no bleak."""
+    from dataclasses import replace
+    from edge.ble_config import load_ble_config, parse_ble_list
+    try:
+        replace_set = parse_ble_list(args.ble)
+        cfg = load_ble_config(args.ble_config or (_BLE_CONFIG if _BLE_CONFIG.exists() else None))
+    except ValueError as error:
+        parser.error(str(error))
+    if args.refill:
+        cfg = replace(cfg, refill=replace(cfg.refill, enabled=True))
+    try:
+        import bleak  # noqa: F401
+    except ImportError:
+        parser.error("--sensors ble needs the 'bleak' package: pip install -r requirements.txt")
+    return cfg, replace_set
 
 
 def _start_heartbeat_thread(controller):
