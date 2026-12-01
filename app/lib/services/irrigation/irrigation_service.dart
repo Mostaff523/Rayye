@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
 
 /// What the screens need from the irrigation system.
@@ -7,11 +8,24 @@ import '../../models/plant_zone.dart';
 /// `context.watch<IrrigationService>()`), so the data source can be swapped
 /// in `main.dart` without touching any screen:
 /// - [SimulatedIrrigationService] – in-memory simulation (current default).
-/// - an API implementation – talks to the Rayye backend with the user's
-///   Firebase ID token (to be added).
+/// - [ApiIrrigationService] – talks to the Rayye backend (API v0.4) with the
+///   user's Firebase ID token. Chosen in `main.dart` (see `app_config.dart`).
 ///
 /// Implementations call [notifyListeners] whenever any getter's value changes.
 abstract class IrrigationService extends ChangeNotifier {
+  /// Actuator registry as last reported by the Pi (SV1-SV4, P1, P2, MV1).
+  /// Empty for implementations that have no actuators.
+  List<ActuatorState> get actuators => const [];
+
+  /// Short transient status for a zone's last manual action, e.g.
+  /// `Sending…`, `Queued…`, `Watering…`, `Rejected: tank empty`; `null` when
+  /// there is nothing to show.
+  String? zoneStatusLabel(String zoneId) => null;
+
+  /// Why the data could not be refreshed (offline, signed out, server error),
+  /// or `null` when the last refresh worked.
+  String? get lastError => null;
+
   /// Whether automatic watering is enabled.
   bool get autoMode;
 

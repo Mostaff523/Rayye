@@ -8,7 +8,7 @@ import 'package:rayye/services/auth/bloc/auth_event.dart';
 import 'package:rayye/services/auth/bloc/auth_state.dart';
 import 'package:rayye/services/auth/firebase_auth_provider.dart';
 import 'package:rayye/services/irrigation/irrigation_service.dart';
-import 'package:rayye/services/irrigation/simulated_irrigation_service.dart';
+import 'package:rayye/services/irrigation/irrigation_backend.dart';
 import 'package:rayye/views/forgot_password_view.dart';
 import 'package:rayye/views/login_view.dart';
 import 'package:rayye/views/register_view.dart';
@@ -18,9 +18,10 @@ import 'package:rayye/theme/app_theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(
-    // Swap SimulatedIrrigationService for the API implementation here.
+    // Simulated by default; `--dart-define=RAYYE_BACKEND=api` selects the
+    // cloud API (see irrigation_backend.dart for base URL / tunnel usage).
     ChangeNotifierProvider<IrrigationService>(
-      create: (_) => SimulatedIrrigationService(),
+      create: (_) => IrrigationBackend.create(),
       child: MaterialApp(
         supportedLocales: AppLocalizations.supportedLocales,
         localizationsDelegates: AppLocalizations.localizationsDelegates,

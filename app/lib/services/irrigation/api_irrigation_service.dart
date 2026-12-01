@@ -1,0 +1,621 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:http/http.dart' as http;
+
+import '../../models/actuator.dart';
+import '../../models/plant_zone.dart';
+import 'irrigation_service.dart';
+
+/// Returns the user's Firebase ID token, or `null` when nobody is signed in.
+/// [forceRefresh] is set on the one retry after a 401.
+typedef IdTokenProvider = Future<String?> Function({bool forceRefresh});
+
+/// Default [IdTokenProvider]: the signed-in Firebase user's ID token.
+/// The SDK caches it and renews it shortly before it expires (~1 h).
+Future<String?> firebaseIdToken({bool forceRefresh = false}) async {
+  try {
+    return await FirebaseAuth.instance.currentUser
+        ?.getIdToken(forceRefresh);
+  } catch (_) {
+    return null; // Firebase not initialised yet, or the user just signed out.
+  }
+}
+
+/// A non-2xx answer, a missing token or an unreachable server.
+class ApiException implements Exception {
+  final int? statusCode;
+  final String message;
+  const ApiException(this.message, {this.statusCode});
+
+  @override
+  String toString() => 'ApiException($statusCode): $message';
+}
+
+/// [IrrigationService] backed by the Rayye cloud API v0.4
+/// (`docs/ARCHITECTURE.md`, "Cloud API v0.4").
+///
+/// * Every request carries `Authorization: Bearer <Firebase ID token>`.
+/// * Reads: `/dashboard` (zones, moisture, tank), `/actuators`, `/devices`,
+///   `/notifications`, plus `/zones/{id}/telemetry` and `/reports/summary`
+///   on a slower cycle.
+/// * Writes: only `POST /commands` with `water_zone` or `stop_all`. The cloud
+///   never switches anything; the Pi decides and says so in its ACK.
+/// * ACK meaning: `done` for `water_zone` = the run **started** (not
+///   finished) - the zone shows "Watering…" until the Pi reports the zone
+///   valve off, the run time is up, or a `stop_all` is ACKed. `rejected` /
+///   `failed` / `expired` are shown as a warning, never as watering.
+///
+/// Not supported from the app yet (shown as an info notification, nothing is
+/// sent): add/remove zone, thresholds, auto mode - the Pi owns those rules.
+class ApiIrrigationService extends IrrigationService {
+  ApiIrrigationService({
+    required String baseUrl,
+    String deviceId = 'rayyeport',
+    IdTokenProvider tokenProvider = firebaseIdToken,
+    http.Client? client,
+    this.manualRunSeconds = 60,
+    this.pollInterval = const Duration(seconds: 5),
+    this.commandPollInterval = const Duration(seconds: 2),
+    this.requestTimeout = const Duration(seconds: 10),
+    DateTime Function()? clock,
+  })  : _base = baseUrl.replaceFirst(RegExp(r'/+$'), ''),
+        _deviceId = deviceId,
+        _tokenProvider = tokenProvider,
+        _client = client ?? http.Client(),
+        _ownsClient = client == null,
+        _clock = clock ?? DateTime.now;
+
+  /// Length of a manual `water_zone` run (cloud accepts 1-600 s).
+  final int manualRunSeconds;
+  final Duration pollInterval;
+  final Duration commandPollInterval;
+  final Duration requestTimeout;
+
+  /// The Pi counts as connected if its last heartbeat is this recent.
+  static const Duration piOnlineWithin = Duration(seconds: 90);
+
+  /// How often (in refresh cycles) the slower data is fetched.
+  static const int _slowEvery = 6;
+
+  final String _base;
+  final String _deviceId;
+  final IdTokenProvider _tokenProvider;
+  final http.Client _client;
+  final bool _ownsClient;
+  final DateTime Function() _clock;
+
+  Timer? _timer;
+  bool _disposed = false;
+  bool _refreshing = false;
+  int _cycle = 0;
+
+  // ── Data shown by the screens ────────────────────────────────────────────
+  SystemStatus _status = const SystemStatus(
+    connected: false,
+    waterTankLevel: 0,
+    totalIrrigationsToday: 0,
+    waterUsedTodayLiters: 0,
+  );
+  List<PlantZone> _zones = [];
+  List<ActuatorState> _actuators = [];
+  List<Map<String, dynamic>> _serverNotifications = [];
+  final List<Map<String, dynamic>> _localNotifications = [];
+  bool _autoMode = false;
+  String? _error;
+  final Map<String, List<double>> _history = {};
+  final Map<String, DateTime> _lastIrrigated = {};
+
+  // ── Command bookkeeping ──────────────────────────────────────────────────
+  /// zoneId -> label while its water_zone command is in flight.
+  final Map<String, String> _inFlight = {};
+  bool _stopping = false;
+
+  /// zoneId -> when the commanded run ends (set on a `done` ACK) and when the
+  /// ACK came in (to tell a stale "off" report from the run ending).
+  final Map<String, DateTime> _runUntil = {};
+  final Map<String, DateTime> _ackedAt = {};
+
+  /// zoneId -> (message, shown until) after a rejected/failed command.
+  final Map<String, ({String text, DateTime until})> _problems = {};
+
+  @override
+  bool get autoMode => _autoMode;
+  @override
+  SystemStatus get systemStatus => _status;
+  @override
+  List<PlantZone> get zones => List.unmodifiable(_zones);
+  @override
+  List<ActuatorState> get actuators => List.unmodifiable(_actuators);
+  @override
+  String? get lastError => _error;
+
+  @override
+  List<Map<String, dynamic>> get notifications {
+    final all = [..._localNotifications, ..._serverNotifications]
+      ..sort((a, b) => (b['time'] as DateTime).compareTo(a['time'] as DateTime));
+    return List.unmodifiable(all.take(50));
+  }
+
+  // ── Lifecycle ────────────────────────────────────────────────────────────
+
+  /// Starts polling (first refresh immediately). Safe to call once.
+  void start() {
+    if (_timer != null || _disposed) return;
+    unawaited(refresh());
+    _timer = Timer.periodic(pollInterval, (_) => unawaited(refresh()));
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _timer?.cancel();
+    if (_ownsClient) _client.close();
+    super.dispose();
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  // ── HTTP ─────────────────────────────────────────────────────────────────
+
+  Future<dynamic> _request(String method, String path,
+      {Map<String, dynamic>? body}) async {
+    var forceRefresh = false;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final token = await _tokenProvider(forceRefresh: forceRefresh);
+      if (token == null || token.isEmpty) {
+        throw const ApiException('Not signed in', statusCode: 401);
+      }
+      final req = http.Request(method, Uri.parse('$_base$path'))
+        ..headers['Authorization'] = 'Bearer $token'
+        ..headers['Accept'] = 'application/json';
+      if (body != null) {
+        req.headers['Content-Type'] = 'application/json';
+        req.body = jsonEncode(body);
+      }
+      final http.Response res;
+      try {
+        res = await http.Response.fromStream(
+            await _client.send(req).timeout(requestTimeout));
+      } on TimeoutException {
+        throw const ApiException('Server did not answer in time');
+      } catch (_) {
+        throw const ApiException('Cannot reach the server');
+      }
+      // An expired/rejected ID token: ask Firebase for a fresh one, once.
+      if (res.statusCode == 401 && attempt == 0) {
+        forceRefresh = true;
+        continue;
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw ApiException(_errorText(res), statusCode: res.statusCode);
+      }
+      return res.body.isEmpty ? null : jsonDecode(res.body);
+    }
+    throw const ApiException('Sign-in expired', statusCode: 401);
+  }
+
+  String _errorText(http.Response res) {
+    if (res.statusCode == 401) return 'Sign-in expired - sign in again';
+    if (res.statusCode == 403) {
+      return 'This account is not allowed to use the system';
+    }
+    try {
+      final detail = (jsonDecode(res.body) as Map)['detail'];
+      if (detail is String) return detail;
+      if (detail != null) return detail.toString();
+    } catch (_) {}
+    return 'Server error ${res.statusCode}';
+  }
+
+  Future<dynamic> _get(String path) => _request('GET', path);
+
+  // ── Reading ──────────────────────────────────────────────────────────────
+
+  /// One poll cycle. Public so tests (and pull-to-refresh) can call it.
+  Future<void> refresh() async {
+    if (_refreshing || _disposed) return;
+    _refreshing = true;
+    try {
+      final results = await Future.wait([
+        _get('/dashboard'),
+        _get('/actuators'),
+        _get('/devices'),
+        _get('/notifications'),
+      ]);
+      final dashboard = results[0] as Map<String, dynamic>;
+      _actuators = (results[1] as List)
+          .map((a) => ActuatorState.fromJson(a as Map<String, dynamic>))
+          .toList();
+      _applyRunEnded();
+      _applyDevices(results[2] as List);
+      _serverNotifications = _parseNotifications(results[3] as List);
+      _applyDashboard(dashboard);
+      _error = null;
+      if (_cycle % _slowEvery == 0) await _refreshSlow();
+      _cycle++;
+    } on ApiException catch (e) {
+      _error = e.message;
+      _status = _withConnected(false);
+    } catch (e) {
+      _error = 'Unexpected reply from the server';
+      _status = _withConnected(false);
+    } finally {
+      _refreshing = false;
+    }
+    _notify();
+  }
+
+  /// Slower data; failures here never flag the connection as broken.
+  Future<void> _refreshSlow() async {
+    try {
+      final summary = await _get('/reports/summary?period=day')
+          as Map<String, dynamic>;
+      _status = SystemStatus(
+        connected: _status.connected,
+        waterTankLevel: _status.waterTankLevel,
+        totalIrrigationsToday: (summary['watering_sessions'] as num).toInt(),
+        waterUsedTodayLiters: (summary['estimated_liters'] as num).toDouble(),
+      );
+    } catch (_) {}
+    for (final z in _zones) {
+      try {
+        final rows = await _get('/zones/${z.id}/telemetry?limit=20') as List;
+        final values = [
+          for (final r in rows.reversed)
+            if ((r as Map)['moisture'] is num)
+              (r['moisture'] as num).toDouble()
+        ];
+        if (values.isNotEmpty) _history[z.id] = values;
+      } catch (_) {}
+    }
+    _zones = [for (final z in _zones) _decorate(z)];
+  }
+
+  void _applyDevices(List devices) {
+    final pi = devices.cast<Map>().firstWhere((d) => d['id'] == _deviceId,
+        orElse: () => const {});
+    final seen = pi['last_seen'];
+    final online = seen is num &&
+        _clock().difference(
+                DateTime.fromMillisecondsSinceEpoch((seen * 1000).round())) <=
+            piOnlineWithin;
+    _status = _withConnected(online);
+  }
+
+  SystemStatus _withConnected(bool connected) => SystemStatus(
+        connected: connected,
+        waterTankLevel: _status.waterTankLevel,
+        totalIrrigationsToday: _status.totalIrrigationsToday,
+        waterUsedTodayLiters: _status.waterUsedTodayLiters,
+      );
+
+  void _applyDashboard(Map<String, dynamic> d) {
+    double tank = _status.waterTankLevel;
+    for (final l in (d['water_levels'] as List? ?? const [])) {
+      if (l is Map && l['sensor_id'] == 'tank-water' && l['level_pct'] is num) {
+        tank = (l['level_pct'] as num).toDouble();
+      }
+    }
+    _status = SystemStatus(
+      connected: _status.connected,
+      waterTankLevel: tank,
+      totalIrrigationsToday: _status.totalIrrigationsToday,
+      waterUsedTodayLiters: _status.waterUsedTodayLiters,
+    );
+
+    final previous = {for (final z in _zones) z.id: z};
+    final rows = (d['zones'] as List? ?? const []).cast<Map>();
+    _autoMode = rows.any((z) => z['mode'] == 'auto');
+    _zones = [
+      for (final z in rows)
+        _decorate(PlantZone(
+          id: '${z['id']}',
+          name: (z['name'] as String?) ?? 'Zone ${z['id']}',
+          plantType: '—',
+          soilType: '—',
+          sensorType: 'Soil sensor',
+          icon: '🌱',
+          // null = no fresh reading; keep the last value rather than show 0.
+          moisture: (z['moisture'] as num?)?.toDouble() ??
+              previous['${z['id']}']?.moisture ??
+              0,
+          threshold: _lowThreshold(z),
+        )),
+    ];
+  }
+
+  double _lowThreshold(Map z) {
+    final eff = z['effective_thresholds'];
+    if (eff is List && eff.isNotEmpty && eff[0] is num) {
+      return (eff[0] as num).toDouble();
+    }
+    return (z['low'] as num?)?.toDouble() ?? 30;
+  }
+
+  /// Adds the live bits (watering state, history, last run) to a zone.
+  PlantZone _decorate(PlantZone z) => z.copyWith(
+        pumpActive: _isWatering(z.id),
+        moistureHistory: _history[z.id] ?? z.moistureHistory,
+        lastIrrigated: _lastIrrigated[z.id],
+      );
+
+  /// "Clear all" hides what the server already sent (it has no delete).
+  DateTime? _clearedAt;
+
+  List<Map<String, dynamic>> _parseNotifications(List rows) => [
+        for (final r in rows.cast<Map>())
+          if (_clearedAt == null ||
+              (((r['created_at'] as num?) ?? 0) * 1000).round() >
+                  _clearedAt!.millisecondsSinceEpoch)
+          {
+            'title': _humanise(r['event_type'] as String? ?? 'notice'),
+            'body': (r['message'] as String?) ?? '',
+            'time': DateTime.fromMillisecondsSinceEpoch(
+                (((r['created_at'] as num?) ?? 0) * 1000).round()),
+            'isWarning': r['severity'] != 'info',
+            'isInfo': r['severity'] == 'info',
+          }
+      ];
+
+  String _humanise(String s) {
+    final t = s.replaceAll('_', ' ');
+    return t.isEmpty ? t : t[0].toUpperCase() + t.substring(1);
+  }
+
+  // ── Watering state ───────────────────────────────────────────────────────
+
+  ActuatorState? _valveFor(String zoneId) {
+    final id = int.tryParse(zoneId);
+    for (final a in _actuators) {
+      if (a.kind == 'solenoid' && a.zoneId == id) return a;
+    }
+    return null;
+  }
+
+  /// Watering = the Pi reports the zone valve on, OR the Pi ACKed a
+  /// `water_zone` as `done` (run started) and the run has not ended yet.
+  bool _isWatering(String zoneId) {
+    if (_valveFor(zoneId)?.isOn == true) return true;
+    final until = _runUntil[zoneId];
+    return until != null && _clock().isBefore(until);
+  }
+
+  /// A fresh "valve off" report (newer than the ACK) means the run ended
+  /// early (tank empty, rain, lockout, stop...) - drop the optimistic state.
+  void _applyRunEnded() {
+    for (final zoneId in _runUntil.keys.toList()) {
+      final valve = _valveFor(zoneId);
+      final acked = _ackedAt[zoneId];
+      final at = valve?.reportedAt;
+      if (valve?.isOn == false &&
+          at != null &&
+          acked != null &&
+          at.isAfter(acked)) {
+        _runUntil.remove(zoneId);
+        _ackedAt.remove(zoneId);
+      }
+    }
+  }
+
+  @override
+  String? zoneStatusLabel(String zoneId) {
+    if (_stopping) return 'Stopping…';
+    final sending = _inFlight[zoneId];
+    if (sending != null) return sending;
+    if (_isWatering(zoneId)) return 'Watering…';
+    final p = _problems[zoneId];
+    if (p != null && _clock().isBefore(p.until)) return p.text;
+    return null;
+  }
+
+  // ── Commands ─────────────────────────────────────────────────────────────
+
+  /// Tap on a zone's pump button: watering -> `stop_all`, otherwise
+  /// `water_zone`. (The Pi has no per-zone stop; `stop_all` stops every run.)
+  @override
+  void togglePump(String zoneId) {
+    if (_isWatering(zoneId)) {
+      unawaited(stopAll());
+    } else {
+      unawaited(waterZone(zoneId));
+    }
+  }
+
+  /// Queue `water_zone` and follow it until the Pi ACKs. Completes when the
+  /// command is finished (or abandoned); never throws.
+  Future<void> waterZone(String zoneId, {int? durationS}) async {
+    final id = int.tryParse(zoneId);
+    if (id == null || _inFlight.containsKey(zoneId) || _stopping) return;
+    final run = (durationS ?? manualRunSeconds).clamp(1, 600);
+    _problems.remove(zoneId);
+    _inFlight[zoneId] = 'Sending…';
+    _notify();
+    try {
+      final cmd = await _postCommand('water_zone',
+          {'zone_id': id, 'duration_s': run, 'source': 'water'});
+      _inFlight[zoneId] = 'Queued…';
+      _notify();
+      final done = await _follow(cmd);
+      final name = _zoneName(zoneId);
+      if (done == null) {
+        _problem(zoneId, 'No answer from the Pi',
+            '$name: lost track of the command.');
+      } else {
+        switch (done['status']) {
+          case 'done':
+            // ACK done = the run STARTED, not finished.
+            final acked = _fromEpoch(done['acked_at']) ?? _clock();
+            _ackedAt[zoneId] = acked;
+            _runUntil[zoneId] = acked.add(Duration(seconds: run));
+            _lastIrrigated[zoneId] = acked;
+            _addLocal('Watering $name',
+                'The Pi started a $run s run.', isInfo: true);
+            break;
+          case 'rejected':
+          case 'failed':
+            final why = (done['result_detail'] as String?) ?? '';
+            _problem(zoneId, '${_cap(done['status'])}: $why',
+                '$name: the Pi ${done['status']} the run${why.isEmpty ? '' : ' ($why)'}.');
+            break;
+          case 'expired':
+            _problem(zoneId, 'Pi did not pick it up',
+                '$name: the command expired before the Pi took it.');
+            break;
+          default:
+            _problem(zoneId, 'Command ${done['status']}',
+                '$name: command ${done['status']}.');
+        }
+      }
+    } on ApiException catch (e) {
+      _problem(zoneId, e.message, '${_zoneName(zoneId)}: ${e.message}');
+    } finally {
+      _inFlight.remove(zoneId);
+      _zones = [for (final z in _zones) _decorate(z)];
+      _notify();
+    }
+  }
+
+  /// Queue `stop_all` and follow it until the Pi ACKs. Never throws.
+  Future<void> stopAll() async {
+    if (_stopping) return;
+    _stopping = true;
+    _notify();
+    try {
+      final cmd = await _postCommand('stop_all', const {});
+      final done = await _follow(cmd);
+      switch (done?['status']) {
+        case 'done':
+          _runUntil.clear();
+          _ackedAt.clear();
+          _addLocal('Stopped', 'The Pi stopped all watering.', isInfo: true);
+          break;
+        case null:
+          _addLocal('Stop not confirmed',
+              'No answer from the Pi - check the system.',
+              isWarning: true);
+          break;
+        default:
+          final why = (done!['result_detail'] as String?) ?? '';
+          _addLocal('Stop ${done['status']}',
+              'The Pi ${done['status']} the stop${why.isEmpty ? '' : ' ($why)'}.',
+              isWarning: true);
+      }
+    } on ApiException catch (e) {
+      _addLocal('Stop failed', e.message, isWarning: true);
+    } finally {
+      _stopping = false;
+      _zones = [for (final z in _zones) _decorate(z)];
+      _notify();
+    }
+  }
+
+  Future<Map<String, dynamic>> _postCommand(
+      String type, Map<String, dynamic> args) async {
+    final res = await _request('POST', '/commands', body: {
+      'device_id': _deviceId,
+      'type': type,
+      'args': args,
+      'ttl_s': 120,
+    });
+    return res as Map<String, dynamic>;
+  }
+
+  /// Polls `GET /commands/{id}` until it leaves queued/delivered. Returns the
+  /// final command, or `null` if the answers stopped coming.
+  Future<Map<String, dynamic>?> _follow(Map<String, dynamic> cmd) async {
+    final id = cmd['id'];
+    var current = cmd;
+    final expires = _fromEpoch(cmd['expires_at']) ??
+        _clock().add(const Duration(seconds: 120));
+    final giveUp = expires.add(const Duration(seconds: 15));
+    var failures = 0;
+    while (!_disposed) {
+      final status = current['status'];
+      if (status != 'queued' && status != 'delivered') return current;
+      if (!_clock().isBefore(giveUp)) return null;
+      await Future<void>.delayed(commandPollInterval);
+      try {
+        current = (await _get('/commands/$id')) as Map<String, dynamic>;
+        failures = 0;
+      } on ApiException {
+        if (++failures >= 5) return null;
+      }
+    }
+    return null;
+  }
+
+  DateTime? _fromEpoch(dynamic t) => t is num
+      ? DateTime.fromMillisecondsSinceEpoch((t * 1000).round())
+      : null;
+
+  String _zoneName(String zoneId) {
+    for (final z in _zones) {
+      if (z.id == zoneId) return z.name;
+    }
+    return 'Zone $zoneId';
+  }
+
+  String _cap(Object? s) {
+    final t = '$s';
+    return t.isEmpty ? t : t[0].toUpperCase() + t.substring(1);
+  }
+
+  void _problem(String zoneId, String label, String body) {
+    _problems[zoneId] = (
+      text: label,
+      until: _clock().add(const Duration(seconds: 20)),
+    );
+    _addLocal('Watering did not start', body, isWarning: true);
+  }
+
+  void _addLocal(String title, String body,
+      {bool isWarning = false, bool isInfo = false}) {
+    _localNotifications.insert(0, {
+      'title': title,
+      'body': body,
+      'time': _clock(),
+      'isWarning': isWarning,
+      'isInfo': isInfo,
+    });
+    if (_localNotifications.length > 30) _localNotifications.removeLast();
+  }
+
+  // ── Not supported from the app (yet) ─────────────────────────────────────
+
+  void _notSupported(String what) {
+    _addLocal('Not available yet',
+        '$what cannot be changed from the app yet - the Pi owns it.',
+        isInfo: true);
+    _notify();
+  }
+
+  @override
+  void setThreshold(String zoneId, double value) =>
+      _notSupported('Thresholds');
+
+  @override
+  void setAutoMode(bool value) => _notSupported('Automatic mode');
+
+  @override
+  void addZone(PlantZone zone) => _notSupported('Zones');
+
+  @override
+  void removeZone(String zoneId) => _notSupported('Zones');
+
+  @override
+  void setZones(List<PlantZone> zones) => _notSupported('Zones');
+
+  @override
+  void clearNotifications() {
+    _localNotifications.clear();
+    _clearedAt = _clock();
+    _serverNotifications = _serverNotifications
+        .where((n) => (n['time'] as DateTime).isAfter(_clearedAt!))
+        .toList();
+    _notify();
+  }
+}

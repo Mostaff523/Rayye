@@ -1,0 +1,32 @@
+# Line endings: Python and Flutter/Dart sources are LF in the repo AND in the working tree,
+# so Windows (autocrlf) checkouts stop showing whole-file CRLF diffs. The Pi runs the edge
+# code from this repo, so Python must stay LF.
+*.py          text eol=lf
+*.dart        text eol=lf
+pubspec.yaml  text eol=lf
+pubspec.lock  text eol=lf
+analysis_options.yaml text eol=lf
+requirements*.txt text eol=lf
+
+# Flutter project files that are generated or read by tools expecting LF
+*.gradle      text eol=lf
+*.kts         text eol=lf
+*.properties  text eol=lf
+*.xcconfig    text eol=lf
+*.plist       text eol=lf
+*.swift       text eol=lf
+
+# Windows-only scripts keep CRLF
+*.bat         text eol=crlf
+*.cmd         text eol=crlf
+*.ps1         text eol=crlf
+
+# Binary assets: never touch
+*.png         binary
+*.jpg         binary
+*.jpeg        binary
+*.ico         binary
+*.ttf         binary
+*.otf         binary
+*.db          binary
+*.jar         binary

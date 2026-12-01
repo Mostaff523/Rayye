@@ -255,7 +255,9 @@ class _ZoneCard extends StatelessWidget {
                         onToggle: () => svc.togglePump(zone.id),
                         size: 50)),
                 const SizedBox(height: 5),
-                Text(zone.pumpActive ? 'Pump ON' : 'Pump OFF',
+                Text(
+                    context.watch<IrrigationService>().zoneStatusLabel(zone.id) ??
+                        (zone.pumpActive ? 'Pump ON' : 'Pump OFF'),
                     style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w500,

@@ -134,9 +134,11 @@ class ZoneDetailScreen extends StatelessWidget {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                    zone.pumpActive
-                                        ? '💧 Watering now...'
-                                        : '⏸ Pump is off',
+                                    svc.zoneStatusLabel(zone.id) != null
+                                        ? '💧 ${svc.zoneStatusLabel(zone.id)}'
+                                        : zone.pumpActive
+                                            ? '💧 Watering now...'
+                                            : '⏸ Pump is off',
                                     style: TextStyle(
                                         fontSize: 16,
                                         fontWeight: FontWeight.w600,
