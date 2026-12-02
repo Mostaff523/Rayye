@@ -1,0 +1,40 @@
+# Rayye edge controller (the Pi decision-maker) - see edge/deploy/README.md.
+# Install: sudo cp ~/rayye/deploy/rayye-edge.service /etc/systemd/system/
+# Settings (port, cloud, extra flags) live in ~/rayye/edge.service.env, NOT here.
+# Secrets are never in this file: the alpha token is read from ~/rayye/.alpha_token.
+
+[Unit]
+Description=Rayye edge controller (Pi decision-maker, drives the Mega)
+Documentation=file:///home/mostaff523/rayye/deploy/README.md
+After=network-online.target bluetooth.target time-sync.target
+Wants=network-online.target
+# 5 crashes within 10 min -> give up (unit "failed"). The Mega's link watchdog has
+# already switched every output OFF ~3 s after the Pi went quiet.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Runs with mostaff523's normal groups: must be in dialout (serial) and bluetooth (BLE scan).
+User=mostaff523
+WorkingDirectory=/home/mostaff523/rayye
+EnvironmentFile=/home/mostaff523/rayye/edge.service.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/mostaff523/rayye/.venv/bin/python -m edge.service
+
+# Ctrl+C equivalent: edge.main catches SIGTERM and runs the safe shutdown
+# (P1/P2 OFF -> 1 s -> valves OFF -> MV1 closed). Allow time for a real MV1 to travel.
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=10
+# Exit code 2 = config error (edge.service / edge.main): restarting will not fix it.
+RestartPreventExitStatus=2
+
+# Light hardening that does not get in the way of serial, BLE (D-Bus) or ~/rayye.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

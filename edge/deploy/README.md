@@ -1,0 +1,99 @@
+# Run the edge controller as a systemd service on the Pi
+
+| File (repo `edge/deploy/` = Pi `~/rayye/deploy/`) | What it is |
+|---|---|
+| `rayye-edge.service` | the edge controller (`python -m edge.service` → `edge.main --port …`), restarts on crash |
+| `rayye-alpha-tunnel.service` | SSH tunnel to the alpha API on 127.0.0.1:8001 (replaces the tmux tunnel) – only for `RAYYE_CLOUD=alpha` |
+| `edge.service.env.example` | settings: Mega port, cloud off/alpha, extra flags (`--sensors ble` …) – copy to `~/rayye/edge.service.env` |
+
+`edge/edge/service.py` turns the env file into the `edge.main` command line, reads the alpha
+token from `~/rayye/.alpha_token` itself (never in a unit file or a command), forces
+`SIMULATION_MODE=true` (real MV1 driver not written yet – MV1 stays simulated) and refuses
+`RAYYE_CLOUD=production` until production runs API v0.4 and knows `rayyeport`.
+
+> **Before `enable` (start on boot):** `edge.main` currently clears a stored lockout every time
+> it starts. Under systemd that means a crash-restart or a brown-out reboot would wipe a
+> "no flow / dry pump" lockout. Use `start`/`stop` by hand until that is fixed.
+> MV1 is still simulated: run with no water in the pipes (bench / soak test).
+
+## Install (all on the Pi unless stated)
+
+1. **Copy the code** (on the laptop, from the repo root). Copies the package, tests and this
+   folder into `~/rayye`; never touches `.env`, `.alpha_token` or `data/`.
+   ```
+   scp -r edge/edge edge/tests edge/deploy edge/requirements.txt mostaff523@<pi-ip>:~/rayye/
+   ```
+2. **Install the Python packages** into the venv: `requirements.txt` now has `bleak` (BLE);
+   `pyserial` is needed for the real Mega and is not in it yet.
+   ```
+   cd ~/rayye && source .venv/bin/activate
+   pip install -r requirements.txt pyserial
+   ```
+3. **Check the user's groups** – the service runs as `mostaff523` with its normal groups:
+   `dialout` opens `/dev/ttyACM0`, `bluetooth` lets BlueZ scan.
+   ```
+   groups
+   sudo usermod -aG dialout,bluetooth mostaff523     # only if one is missing, then log out/in
+   ```
+4. **Find a stable Mega port.** `/dev/ttyACM0` can become `ttyACM1` after a replug;
+   the by-id path never changes.
+   ```
+   ls -l /dev/serial/by-id/
+   ```
+5. **Create the settings file** and set `RAYYE_PORT` to the by-id path (or keep `/dev/ttyACM0`).
+   Start with `RAYYE_CLOUD=off` and empty `RAYYE_ARGS`.
+   ```
+   cp ~/rayye/deploy/edge.service.env.example ~/rayye/edge.service.env
+   nano ~/rayye/edge.service.env
+   ```
+6. **Dry run by hand** with exactly the service settings – shows the command it builds,
+   then runs it in your terminal. Stop with Ctrl+C (safe shutdown runs).
+   ```
+   cd ~/rayye && set -a && . ./edge.service.env && set +a && .venv/bin/python -m edge.service
+   ```
+7. **Install the units** (copies them to systemd's folder and reloads systemd).
+   ```
+   sudo cp ~/rayye/deploy/rayye-edge.service ~/rayye/deploy/rayye-alpha-tunnel.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   ```
+8. **Start it and watch the log.** The first line is `rayye-edge: python -m edge.main …`,
+   then `Mega link up (FW=0.3.0 PROTO=2)` and a status line every 60 s.
+   ```
+   sudo systemctl start rayye-edge
+   journalctl -u rayye-edge -f
+   ```
+9. **Check the stop path:** `stop` sends SIGTERM → the journal shows P1/P2 OFF, 1 s later
+   valves OFF, MV1 closed, `Controller stopped`.
+   ```
+   sudo systemctl stop rayye-edge
+   ```
+10. **Check the crash path:** kill it hard. The Mega link watchdog must switch the relays
+    OFF within ~3 s (pump first, valves +1 s); systemd restarts the service after 10 s.
+    ```
+    sudo systemctl start rayye-edge
+    sudo systemctl kill -s SIGKILL rayye-edge
+    journalctl -u rayye-edge -n 30
+    ```
+11. **Alpha cloud (optional):** stop the tmux tunnel first (port 8001 must be free), then
+    start the tunnel service, set `RAYYE_CLOUD=alpha` in `edge.service.env`, restart the edge.
+    ```
+    sudo systemctl enable --now rayye-alpha-tunnel
+    curl -s http://127.0.0.1:8001/health
+    sudo systemctl restart rayye-edge
+    ```
+12. **Start on boot** – only after the lockout fix above:
+    `sudo systemctl enable rayye-edge`.
+
+## Everyday commands
+| Do | Command |
+|---|---|
+| status | `systemctl status rayye-edge` |
+| live log / last hour | `journalctl -u rayye-edge -f` / `journalctl -u rayye-edge --since -1h` |
+| change settings | edit `~/rayye/edge.service.env`, then `sudo systemctl restart rayye-edge` |
+| BLE sensors | `RAYYE_ARGS=--sensors ble` (add `--refill` for the P2 rule) |
+| after copying new code | `sudo systemctl restart rayye-edge` |
+| after editing a unit file | `sudo cp … /etc/systemd/system/ && sudo systemctl daemon-reload` |
+| gave up after 5 crashes | fix the cause, `sudo systemctl reset-failed rayye-edge && sudo systemctl start rayye-edge` |
+
+Exit code 2 (bad `edge.service.env`, bad flag, no bleak for `--sensors ble`) is not retried –
+`journalctl -u rayye-edge -n 20` shows the reason.

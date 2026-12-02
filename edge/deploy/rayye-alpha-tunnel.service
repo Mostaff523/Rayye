@@ -1,0 +1,28 @@
+# SSH tunnel Pi -> VM alpha API (127.0.0.1:8001), replaces the tmux tunnel in docs/RUNBOOK.md.
+# Only needed when edge.service.env has RAYYE_CLOUD=alpha. See edge/deploy/README.md.
+# The key ~/.ssh/rayye_vm_tunnel is restricted on the VM to forwarding 127.0.0.1:8001 only.
+
+[Unit]
+Description=Rayye SSH tunnel to the alpha API (localhost:8001)
+After=network-online.target
+Wants=network-online.target
+# Keep retrying forever (network may be down for hours).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mostaff523
+ExecStart=/usr/bin/ssh -N -T \
+    -o BatchMode=yes \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+    -i /home/mostaff523/.ssh/rayye_vm_tunnel \
+    -L 8001:127.0.0.1:8001 \
+    Mostaff@172.213.8.181
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
