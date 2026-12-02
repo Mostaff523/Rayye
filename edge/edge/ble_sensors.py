@@ -137,8 +137,9 @@ def install(controller, cfg, cache=None, replace=("soil", "tanks")):
     """Plug BLE sensors + the tank rules into a Controller (no change to edge/main.py).
 
     * read_sensors -> simulated dict with BLE soil/tanks swapped in (per `replace`)
-    * tank_empty   -> TankGuard (hysteresis + stale = empty), for BLE or simulated tanks
-    * refill_wanted-> RefillLogic (returns False unless cfg.refill.enabled)
+    * tank_empty   -> TankGuard (15/25 % hysteresis + stale = empty), for BLE or simulated tanks
+    * controller.refill -> RefillLogic(cfg.refill): the controller's own refill_wanted() uses it
+      (auto refill, on by default; a stale water-tank level stops it)
     Returns (cache, guard, refill).
     """
     cache = cache or NodeCache(cfg, clock=controller.clock.now)
@@ -152,17 +153,9 @@ def install(controller, cfg, cache=None, replace=("soil", "tanks")):
         guard.update(sensors.get("tank_pct", {}))
         return sensors
 
-    def refill_wanted():
-        before = refill.last_change
-        on = refill.wanted(guard.level.get(cfg.refill.tank), controller.clock.now())
-        if refill.last_change is not before:
-            controller.event("warning" if "max refill" in refill.last_change else "info",
-                             refill.last_change)
-        return on
-
     controller.read_sensors = read_sensors
     controller.tank_empty = guard.reason
-    controller.refill_wanted = refill_wanted
+    controller.refill = refill
     return cache, guard, refill
 
 

@@ -19,10 +19,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from edge.interlocks import check_switch_on, violations
-from edge.main import ScenarioHook, Settings, build_simulation
+from edge.main import ScenarioHook, Settings, build_simulation, startup_lockout
 from edge.mega_link import PUMPS, LinkDown, MegaLink
 from edge.mega_sim import FakeClock, SimulatedMega
 from edge.storage import Storage
+from edge.tank_rules import RefillRule
+
+NO_REFILL = RefillRule(enabled=False)
 
 
 def make(folder, name="t", **kwargs):
@@ -214,7 +217,8 @@ def t_no_sensor(folder):
 
 # --------------------------------------------------------------------------- tanks / hooks
 def t_tank_empty_mid_run(folder):
-    clock, c, mega, world, storage = make(folder)
+    # Auto refill off: nothing refills the tank, so the zone must not restart.
+    clock, c, mega, world, storage = make(folder, settings=Settings(print_s=1e9, refill=NO_REFILL))
     run(c, clock, 120, "tankempty", mega, world)
     ev = events(storage)
     assert any("stopping - water tank empty" in e for e in ev), ev
@@ -222,12 +226,28 @@ def t_tank_empty_mid_run(folder):
     assert not mega.any_on and c.lockout is None
 
 
+def t_tank_empty_mid_run_refill(folder):
+    # Default: the run stops at the empty tank, THEN P2 refills to 90 % (no overlap; the dry
+    # zones wait for it instead of cutting it short at 16 %), then watering resumes.
+    clock, c, mega, world, storage = make(folder)
+    run(c, clock, 150, "tankempty", mega, world)
+    ev = events(storage)
+    i_fin = next(i for i, e in enumerate(ev) if "run finished (water tank empty" in e)
+    i_on = next(i for i, e in enumerate(ev) if "P2 refill ON" in e)
+    i_full = next(i for i, e in enumerate(ev) if "P2 refill OFF: water tank full" in e)
+    i_next = next(i for i, e in enumerate(ev) if i > i_fin and "opening SV1" in e)
+    assert i_fin < i_on < i_full < i_next, ev
+    assert ons(mega).count("P1 1") == 2, "watering resumes once the tank is refilled"
+    assert overlaps(mega) == [], overlaps(mega)
+
+
 def t_tank_empty_blocks_start(folder):
-    clock, c, mega, world, storage = make(folder, tanks={"water": 10.0, "fert": 60.0})
+    clock, c, mega, world, storage = make(folder, tanks={"water": 10.0, "fert": 60.0},
+                                          settings=Settings(print_s=1e9, refill=NO_REFILL))
     run(c, clock, 30, world=world)
     assert ons(mega) == [], "water tank empty -> P1 never starts"
     # The fert tank is fine, so a fert run would be allowed.
-    settings = Settings(print_s=1e9, source="fert")
+    settings = Settings(print_s=1e9, source="fert", refill=NO_REFILL)
     clock, c, mega, world, storage = make(folder, name="t2", settings=settings,
                                           tanks={"water": 10.0, "fert": 60.0})
     run(c, clock, 30, world=world)
@@ -243,17 +263,152 @@ def t_tank_hook_override(folder):
 
 
 def t_refill_hook(folder):
-    # P2 never runs by default; when the hook asks for it, P2 refills the water tank.
+    # Auto refill leaves a 50 % tank alone; the hook can still be replaced.
     clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0},
                                           moisture={"SM1A": 40, "SM1B": 40, "SM2A": 40, "SM2B": 40})
     run(c, clock, 20, world=world)
-    assert "P2 1" not in names(mega)
+    assert "P2 1" not in names(mega), "50 % is above the 25 % start level"
     clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0},
                                           moisture={"SM1A": 40, "SM1B": 40, "SM2A": 40, "SM2B": 40})
     c.refill_wanted = lambda: world.tanks["water"] < 60.0
     run(c, clock, 60, world=world)
     assert "P2 1" in names(mega) and "P2 0" in names(mega)
     assert world.tanks["water"] >= 59.0, world.tanks
+
+
+WET = {"SM1A": 60, "SM1B": 60, "SM2A": 60, "SM2B": 60}
+
+
+def overlaps(mega):
+    """Moments where P1 and P2 were both ON (Mega transitions)."""
+    on, out = set(), []
+    for t, name, state in mega.transitions:
+        if name in ("P1", "P2"):
+            (on.add if state else on.discard)(name)
+            if {"P1", "P2"} <= on:
+                out.append(round(t, 2))
+    return out
+
+
+def t_auto_refill(folder):
+    # Default rule: starts at <= 25 %, stops at 90 %; 25.1 % does not start it.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 25.1, "fert": 60.0}, moisture=WET)
+    run(c, clock, 10, world=world)
+    assert "P2 1" not in names(mega), "25.1 % > 25 %"
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 25.0, "fert": 60.0}, moisture=WET)
+    run(c, clock, 120, world=world)
+    ev = events(storage)
+    assert any("P2 refill ON (water tank 25% <= 25%)" in e for e in ev), ev
+    assert any("P2 refill OFF: water tank full" in e for e in ev), ev
+    assert names(mega).count("P2 1") == 1 and world.tanks["water"] >= 89.0, world.tanks
+    # --no-refill / Settings.refill.enabled=False: never.
+    clock, c, mega, world, storage = make(folder, name="t3", tanks={"water": 5.0, "fert": 60.0}, moisture=WET,
+                                          settings=Settings(print_s=1e9, refill=NO_REFILL))
+    run(c, clock, 30, world=world)
+    assert "P2 1" not in names(mega)
+
+
+def t_refill_cap(folder):
+    # Dry well: P2 runs 300 s, stops (warning event), rests 600 s.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=WET)
+    world.refill_lpm = 0.0
+    run(c, clock, 700, world=world)
+    p2 = [(t, x) for t, x in sets(mega) if x.startswith("P2")]
+    assert [x for _, x in p2] == ["P2 1", "P2 0"], p2
+    assert 299 <= p2[1][0] - p2[0][0] <= 302, p2
+    assert any("max refill time 300 s" in e for e in events(storage))
+
+
+def t_refill_no_overlap(folder):
+    # Water 20 % (usable for P1, refill wanted) + dry zone: the automatic run waits for the
+    # refill, never P1 and P2 at once. allow_during_zone_run=True lets them overlap.
+    moist = {"SM1A": 20, "SM1B": 20, "SM2A": 60, "SM2B": 60}
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=moist)
+    run(c, clock, 150, world=world)
+    s = sets(mega)
+    p2_on = next(t for t, x in s if x == "P2 1")
+    p2_off = next(t for t, x in s if x == "P2 0")
+    p1_on = next(t for t, x in s if x == "P1 1")
+    assert p2_on < p2_off < p1_on, s
+    assert any("P2 refill OFF: water tank full" in e for e in events(storage)), "run waited for a full tank"
+    assert overlaps(mega) == [], overlaps(mega)
+    settings = Settings(print_s=1e9, refill=RefillRule(allow_during_zone_run=True))
+    clock, c, mega, world, storage = make(folder, name="t2", settings=settings,
+                                          tanks={"water": 20.0, "fert": 60.0}, moisture=moist)
+    world.tank_litres["water"] = 2000.0
+    run(c, clock, 60, world=world)
+    assert overlaps(mega), "configured to allow the overlap"
+
+
+def t_refill_stopped_by_command(folder):
+    # A cloud water_zone command does not wait: it stops the refill (P2 OFF before P1 ON).
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=WET)
+    start, sent = clock.now(), []
+
+    def hook(ctl):
+        if not sent and clock.now() - start >= 5:
+            assert ctl.refill.running and mega.outputs["P2"], "refilling when the command arrives"
+            sent.append(ctl.execute_command({"id": "c1", "type": "water_zone",
+                                             "args": {"zone_id": 1, "duration_s": 20, "source": "water"}}))
+    run(c, clock, 40, world=world, hook=hook)
+    assert sent and sent[0][0] == "done", sent
+    assert any("P2 refill OFF: zone 1 run" in e for e in events(storage)), events(storage)
+    assert "P1 1" in names(mega) and overlaps(mega) == [], (names(mega), overlaps(mega))
+
+
+def t_lockout_persists(folder):
+    # A lockout survives a restart with a real Mega port or SIMULATION_MODE=false until
+    # reset_lockout; only a simulated run (SIMULATION_MODE=true, no port) clears it at start.
+    db_name = "edge"
+    clock, c, mega, world, storage = make(folder, name=db_name)
+    c.set_lockout("no flow (0.0 L/min) 8 s after pump start - dry-running pump?")
+    reason = c.lockout
+
+    def restart():
+        return make(folder, name=db_name, moisture={"SM1A": 10, "SM1B": 10, "SM2A": 10, "SM2B": 10})
+
+    clock, c, mega, world, storage = restart()
+    assert c.lockout == reason, "stored lockout loaded after restart"
+    assert startup_lockout(c, False, simulation_mode=True, real_port="/dev/ttyACM0") == "kept"
+    assert startup_lockout(c, False, simulation_mode=False, real_port=None) == "kept"
+    assert startup_lockout(c, False, simulation_mode=False, real_port="/dev/ttyACM0") == "kept"
+    run(c, clock, 20, world=world)
+    assert "P1 1" not in names(mega), "locked out: no watering even with dry soil"
+    clock, c, mega, world, storage = restart()
+    assert c.lockout == reason, "still kept after a second restart"
+    assert c.execute_command({"id": "x", "type": "reset_lockout", "args": {}})[0] == "done"
+    clock, c, mega, world, storage = restart()
+    assert c.lockout is None and storage.get_setting("controller_lockout") is None, "reset_lockout is durable"
+    # --reset-lockout, and the pure-simulation start, clear it.
+    c.set_lockout(reason)
+    assert startup_lockout(c, True, simulation_mode=False, real_port="/dev/ttyACM0") == "reset"
+    c.set_lockout(reason)
+    assert startup_lockout(c, False, simulation_mode=True, real_port=None) == "reset"
+    assert storage.get_setting("controller_lockout") is None
+    assert startup_lockout(c, False, simulation_mode=True, real_port=None) == "none"
+
+
+def t_lockout_persists_main(folder):
+    # Through edge.main.main() with --port (serial swapped for the Python Mega): kept.
+    import contextlib
+    import io
+    import edge.main as m
+    from edge.mega_link import RealClock
+    db = Path(folder) / "edge.db"
+    Storage(db).set_setting("controller_lockout", "no flow - dry-running pump?")
+    real_serial = m.SerialTransport
+    m.SerialTransport = lambda port: SimulatedMega(RealClock)
+    try:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            assert m.main(["--port", "COM99", "--db", str(db), "--duration", "0.5"]) == 0
+        assert "LOCKED OUT (kept from an earlier run)" in err.getvalue(), err.getvalue()
+        assert Storage(db).get_setting("controller_lockout") == "no flow - dry-running pump?"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            m.main(["--db", str(db), "--duration", "0.5"])          # simulated run: cleared
+        assert Storage(db).get_setting("controller_lockout") is None
+    finally:
+        m.SerialTransport = real_serial
 
 
 # --------------------------------------------------------------------------- faults
@@ -445,10 +600,17 @@ TESTS = [
     ("Source switched between runs: SV1 closed before SV2", t_source_change_between_runs),
     ("One of two soil sensors offline: zone still runs", t_one_sensor_offline),
     ("Both soil sensors offline: no watering", t_no_sensor),
-    ("Tank empty mid-run: P1 stops, no restart", t_tank_empty_mid_run),
+    ("Tank empty mid-run, refill off: P1 stops, no restart", t_tank_empty_mid_run),
+    ("Tank empty mid-run: stop, then P2 refills, zone resumes", t_tank_empty_mid_run_refill),
     ("Tank empty blocks start (other tank still usable)", t_tank_empty_blocks_start),
     ("Tank-empty hook can be replaced", t_tank_hook_override),
-    ("P2 refill hook: off by default, works when enabled", t_refill_hook),
+    ("P2 refill hook: 50 % tank left alone, hook replaceable", t_refill_hook),
+    ("P2 auto refill: <= 25 % -> 90 %, --no-refill", t_auto_refill),
+    ("P2 auto refill: 300 s cap on a dry well, then rest", t_refill_cap),
+    ("P2 auto refill never overlaps a zone run (configurable)", t_refill_no_overlap),
+    ("Cloud water_zone stops a running refill first", t_refill_stopped_by_command),
+    ("Lockout persists across restarts (real port / SIMULATION_MODE=false)", t_lockout_persists),
+    ("Lockout kept through main() with --port, cleared in a sim run", t_lockout_persists_main),
     ("Stuck SV2 relay: both sources open -> P1 off + lockout", t_interlock_breach),
     ("No flow -> lockout", t_noflow),
     ("Mega reboot mid-run -> reconnect, zone restarts", t_reboot),

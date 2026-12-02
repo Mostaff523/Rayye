@@ -33,6 +33,7 @@
 #endif
 
 #define FW_VERSION "0.1.0"
+// Needs the esp32 Arduino core >= 4.0 (new BLE library: <BLE.h>, BLE.begin()); built with 4.0.0.
 
 // ---------------------------------------------------------------- BLE advert
 // Manufacturer-specific data, company id 0xFFFF (Bluetooth SIG "no company / testing").
@@ -47,8 +48,8 @@
 #define ADV_COMPANY_ID   0xFFFF
 #define ADV_FORMAT       1
 #define CHANNEL_INVALID  0xFFFF
-#define ADV_INTERVAL_MIN 0x00A0   // x 0.625 ms = 100 ms
-#define ADV_INTERVAL_MAX 0x0140   // x 0.625 ms = 200 ms
+#define ADV_INTERVAL_MIN_MS 100
+#define ADV_INTERVAL_MAX_MS 200
 
 // How often a new reading set is taken and advertised.
 #define SAMPLE_PERIOD_MS 2000

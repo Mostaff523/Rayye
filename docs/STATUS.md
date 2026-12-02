@@ -1,6 +1,6 @@
 # Rayye – Status
 
-_Last updated: 2026-12-01 (laptop bench session: firmware 0.3.0 on the real Mega + relays; backend alpha.4 deployed + edge cloud run against it)_
+_Last updated: 2026-12-02 (ESP32 node sketch compiles on core 4.0.0; edge BLE reader + tank/refill rules; lockouts persist on real hardware; systemd unit written – none of it run on the Pi / nodes yet)_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
@@ -28,11 +28,37 @@ _Last updated: 2026-12-01 (laptop bench session: firmware 0.3.0 on the real Mega
   (never SV1+SV2; P1 only with exactly one source, MV1 open, ≥1 zone valve), checked before every
   SET and on every Mega STATUS (breach → P1 off + lockout). Zone moisture = mean of its 2 sensors.
   Stops on tank empty, rain, missing sensors, link down; **lockout** (manual reset) on interlock
-  breach, no flow, Mega MAXON, MV1 failure, 3 Mega reboots/link losses in 10 min. Hooks left for
-  the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 never runs yet).
-  `python -m tests.check_main` 26/26 pass (virtual time; every run also checks that no valve closed
+  breach, no flow, Mega MAXON, MV1 failure, 3 Mega reboots/link losses in 10 min. Hooks for
+  the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 auto refill since 2026-12-02, see below).
+  `python -m tests.check_main` 33/33 pass (virtual time; every run also checks that no valve closed
   with a pump on or < 1 s after a pump stop); live runs pass against the Python sim and the firmware
-  0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: systemd unit, real sensors (ESP32), real MV1.
+  0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: run on the Pi, real sensors (ESP32), real MV1.
+- **Lockouts persist (2026-12-02):** edge.main clears a stored lockout at start only for a simulated run
+  (SIMULATION_MODE=true and no `--port`); with a real Mega or SIMULATION_MODE=false it survives crash-restarts /
+  reboots until the cloud `reset_lockout` or `--reset-lockout` (journal: `LOCKED OUT (kept from an earlier run)`).
+  Tests in check_main. -> `rayye-edge.service` may be enabled for boot once the Pi bench steps pass.
+- **P2 auto refill ON by default (2026-12-02, placeholder numbers, `edge/edge/tank_rules.py`):** water tank <= 25 % ->
+  P2 until 90 %, hard cap 300 s per refill (the well has no level sensor) then 600 s rest; stops on a missing level.
+  No overlap with a zone run (`allow_during_zone_run`, default false): a refill never starts during a run, automatic
+  runs wait for the refill (else a run starting at 16 % would cut it short and drain the tank again), a cloud
+  `water_zone` stops it. Change with `--no-refill`, `Settings.refill`, or the `refill` block of `data/ble_nodes.json`.
+  **15/25 % hysteresis note:** with BLE tanks P1 may not use a tank below 15 % until it is above 25 % again; the refill
+  starts at 25 %, so it lifts an empty tank back into the usable range. (Simulated tanks keep the plain < 15 % rule.)
+- **Edge BLE reader (2026-12-01/02):** opt-in `python -m edge.main --sensors ble [--ble soil,tanks|soil|tanks]
+  [--ble-config F] [--ble-adapter hci0]`; default stays `--sensors sim` (today's commands unchanged). Raw node values ->
+  % with the calibration in `edge/edge/ble_config.py`, overridable by `data/ble_nodes.json` (see
+  `edge/edge/ble_nodes.example.json`). A reading counts only while its last VALID value is < 60 s old; a repeated advert
+  sequence number is not a new reading (the radio keeps advertising if a node's loop hangs). Tank rule (placeholder):
+  empty < 15 %, stays empty until > 25 %, no valid reading 60 s (or none since start) = empty -> blocks / stops P1.
+  bleak==3.1.0 in requirements.txt. `python -m tests.check_ble` 18/18 (incl. a g++ host build of the firmware's
+  payload builder). Not yet run against real nodes or with bleak on the Pi.
+- **Edge systemd unit (2026-12-02, `edge/deploy/`):** `rayye-edge.service` runs `python -m edge.service` (launcher:
+  settings from `~/rayye/edge.service.env` – RAYYE_PORT (/dev/ttyACM0, by-id path or `sim`), RAYYE_CLOUD off|alpha
+  (token read from `.alpha_token`, production refused), RAYYE_ARGS e.g. `--sensors ble`; forces SIMULATION_MODE=true;
+  status line every 60 s). SIGTERM -> safe shutdown; Restart=on-failure (10 s, max 5 in 10 min); exit 2 = config error,
+  not retried. `rayye-alpha-tunnel.service` replaces the tmux tunnel. Install guide `edge/deploy/README.md`.
+  `python -m tests.check_service` 5/5; SIGTERM path checked on Linux (WSL), `systemd-analyze verify` clean.
+  NOT yet installed on the Pi. MV1 still simulated -> bench / soak runs only.
 - **Edge cloud client (API v0.4, `edge/edge/cloud.py`, 2026-12-01):** with `--cloud`, two threads next to the
   heartbeat: **command poller** (`GET /devices/{id}/commands` every 5 s) and **telemetry uploader**
   (`POST .../telemetry/batch` every 10 s, <= 500 records). Run against alpha 0.4.0-alpha.4 on 2026-12-01
@@ -66,7 +92,14 @@ _Last updated: 2026-12-01 (laptop bench session: firmware 0.3.0 on the real Mega
   **Real-board bench 2026-12-01** (laptop as Pi, Mega on COM3, 6-ch relays, no loads): uploaded 0.3.0;
   `tools/bench_test.py` **34/34 pass**. Timed checks: `ALLOFF` → pump off +14 ms, valves + master off +1045 ms,
   `SET P1 1` during stop = `NAK BUSY`; link watchdog trips ~3.0 s after the last command, pump off +10 ms
-  after `EVT WATCHDOG ALLOFF`, valves + master +1042 ms, `TRIPS=1`. ESP32 not started.
+  after `EVT WATCHDOG ALLOFF`, valves + master +1042 ms, `TRIPS=1`.
+- **ESP32 nodes (2026-12-01/02):** sketch `firmware/esp32/rayye_node` (fw 0.1.0), one sketch for all boards: build flags
+  `RAYYE_ROLE=ROLE_SOIL|ROLE_TANKS`, `RAYYE_NODE=1..3` (esp32-1 Zone 1, esp32-2 Zone 2, esp32-3 tanks; ESP-4 spare = flash
+  as the node it replaces). Broadcast-only BLE advert every 2 s (company id 0xFFFF): format, role, node, uint32 seq,
+  2 raw channels (soil ADC / tank distance mm, 0xFFFF = invalid). Calibration stays on the Pi. **Compiles with arduino-cli
+  on esp32 core 4.0.0** (data dir `D:\arduino15`; ported to the core 4.0 BLE API, needs core >= 4.0): SOIL 1,094,397 B /
+  TANKS 1,089,257 B flash (83 %), no sketch warnings. Not flashed yet. Build: `arduino-cli compile --fqbn esp32:esp32:esp32
+  --build-property "compiler.cpp.extra_flags=-DRAYYE_ROLE=ROLE_SOIL -DRAYYE_NODE=1" firmware/esp32/rayye_node`.
 - **App:** Flutter 1.2.0, fully simulated (Random + 4 s timer). Firebase auth works.
   2026-12-01 (API prep): Supabase, cloud_firestore, firebase_analytics, sqflite, path, path_provider removed; Dart SDK
   constraint `>=3.4.0 <4.0.0` (builds on Flutter 3.41.5: `flutter analyze` 0 errors/warnings,
@@ -82,19 +115,22 @@ _Last updated: 2026-12-01 (laptop bench session: firmware 0.3.0 on the real Mega
 5. Edge client for the v0.4 API: command poller (remember executed IDs, ACK each), telemetry batch
    uploader (record id `<edge-db uuid>-<row id>`, mark synced only after 200).
 6. Flutter: send the Firebase ID token; actuators / commands screens against the real API.
-3. ~~Write `edge/main.py` decision-maker~~ done 2026-11-30 (simulation). Next for edge: systemd unit,
-   run it on the Pi against the real Mega (`python -m edge.main --port /dev/ttyACM0`).
+3. ~~Write `edge/main.py` decision-maker~~ done 2026-11-30 (simulation). ~~systemd unit~~ written 2026-12-02
+   (`edge/deploy/`). Next for edge: install it on the Pi and run against the real Mega (README steps 1–10,
+   `RAYYE_PORT=/dev/serial/by-id/...`), then enable on boot.
    Laptop stand-in done 2026-12-01: `python -m edge.main --port COM3 --duration 120` (simulated sensors x30,
    no cloud) – Z1 run (SV1+SV3+P1) and Z2 run (SV1+SV4+P1) on the real relays, pump-first stops, clean shutdown.
 4. ~~Bench test of the Mega~~ done 2026-12-01 on the real relay board (see Firmware). Next: 1-ch master relay
    polarity, then a longer soak run (e.g. 30 min) to count dropped serial replies (see cautions).
+7. ESP32 nodes: ~~sketch + edge BLE reader~~ done 2026-12-02 (compiles, offline tests). Next: flash esp32-1/2/3, wire per
+   HARDWARE.md, `pip install -r requirements.txt pyserial` on the Pi, run `--sensors ble`, then calibrate.
 
 ## Waiting on Mostafa
 - Active-LOW/HIGH result for the **1-ch** master relay (`MASTER_ACTIVE_LOW`, assumed true). 6-ch confirmed active-LOW.
-- Confirm **P2** = submersible pump in the simulated well, refilling the water tank (assumption),
-  and when it should run (`refill_wanted()` hook in `edge/main.py`; P2 never runs until then).
-- **Tank-empty rule** for the ultrasonic tank sensors: activation logic, thresholds, one sensor per
-  tank? Hook `tank_empty()` in `edge/main.py` – placeholder: < 15 % (or no reading) = stop / block P1.
+- Confirm **P2** = submersible pump in the simulated well, refilling the water tank (assumption), and the
+  placeholder refill numbers: stop at 90 %, 300 s cap (+ 600 s rest), no overlap with a zone run (start at <= 25 % and
+  the tank thresholds 15 % / 25 % / 60 s are decided – DECISIONS.md 2026-12-02).
+- Manual refill command `refill_tank` (app -> cloud -> Pi): decided, being built in a separate session.
 - **Fertigation trigger** (when to use SV2 instead of SV1). For now manual (`--source fert`) or by
   hour (`--source schedule --fert-hours 6,18`); hook `select_source()`.
 - **Further interlocks** beyond the 4 hard ones in HARDWARE.md (e.g. P2 vs water-tank level).
@@ -103,7 +139,10 @@ _Last updated: 2026-12-01 (laptop bench session: firmware 0.3.0 on the real Mega
 - Mega pin for SV1–SV4, pump 1–2, MV1, flow meter.
 - MV1: paired in the Tuya app. `edge/mv1_tuya.py` is a SIMULATED placeholder (final interface);
   real tinytuya driver needs the local key from the wizard (devices.json, Pi only).
-- Soil sensor model (2 per zone, 2 ESP32 nodes – confirmed) and dry/wet calibration.
+- Soil sensor model (2 per zone, 2 ESP32 nodes – confirmed) and calibration: dry/wet raw ADC per sensor
+  (SM1A–SM2B) and empty/full distance (mm) per tank – put them in `data/ble_nodes.json` on the Pi
+  (placeholders: dry 2900 / wet 1300, empty 600 / full 250 mm).
+- Ultrasonic tank sensor model (JSN-SR04T-style assumed: 5 V, ~200 mm blind zone, 3.3 V trigger OK?).
 
 ## Known issues / cautions
 - Pi had a brown-out reboot on 2026-11-29 – check the power supply.
@@ -115,4 +154,6 @@ _Last updated: 2026-12-01 (laptop bench session: firmware 0.3.0 on the real Mega
 - Edge status line prints `LINK DOWN` after a normal shutdown (port already closed) – cosmetic.
 - Pi shell history may still contain the alpha token – clear it.
 - `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
-- Pi `.env` points at production; alpha runs use command-line overrides only.
+- Pi `.env` points at production; alpha runs use command-line overrides only (the systemd launcher refuses
+  `RAYYE_CLOUD=production` and reads the alpha token from `.alpha_token`).
+- `pyserial` (needed for the real Mega) is not in `edge/requirements.txt`; the deploy guide installs it explicitly.

@@ -7,7 +7,7 @@ _Fill in the TBDs; firmware and `edge/main.py` depend on them._
 |---|---|
 | Raspberry Pi 4 | hostname `rayyeport`, user `mostaff523`, code in `~/rayye` |
 | Arduino Mega | relay driver, USB serial to the Pi |
-| ESP32 nodes | 2 (one per zone, 2 soil sensors each), BLE to the Pi |
+| ESP32 nodes | 3 + 1 spare: esp32-1 (Zone 1 soil), esp32-2 (Zone 2 soil), esp32-3 (water + fert tank level); BLE advert, the Pi only listens. Sketch `firmware/esp32/rayye_node`, built with esp32 Arduino core 4.0.0 (>= 4.0 required). Wiring: see "ESP32 node wiring" below |
 
 ## Relay boards
 | Board | Use | Logic | Notes |
@@ -33,7 +33,14 @@ for now (`python -m edge.main --source water|fert|schedule`).
 | 2 | P1 runs only with **exactly one** source valve open (SV1 or SV2) |
 | 3 | P1 runs only with **MV1 open** |
 | 4 | P1 runs only with **at least one zone valve** open (SV3 or SV4) |
-| – | Further interlocks: TBD (e.g. P2 vs tank level, P1 vs tank empty – see the tank-empty hook) |
+| – | Further interlocks: TBD |
+
+Tank rules (edge, not hard interlocks; placeholder numbers in `edge/edge/tank_rules.py`):
+- **Tank empty → no P1** from that tank: below 15 %, and once empty until above 25 % (15/25 % hysteresis);
+  60 s without a valid reading (or none since start) also counts as empty. (BLE tanks; simulated tanks: < 15 %.)
+- **P2 auto refill** (on by default): water tank at or below 25 % → P2 until 90 %, hard cap 300 s per refill
+  (the well has no level sensor), then 600 s rest; never overlaps a zone run (configurable). Starting at 25 %
+  lifts an "empty" tank back above the 25 % P1 recovery level.
 
 The Pi checks every `SET x 1` against these before sending it, and checks the state the Mega
 reports every tick. A breach (stuck relay, wiring fault) → P1 OFF + lockout. A relay the Pi
@@ -60,9 +67,36 @@ watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop ever
 ## Inputs
 | Sensor | Model | Connected to | Notes |
 |---|---|---|---|
-| Soil moisture | TBD | ESP32 – one node per zone, **2 sensors per zone** (SM1A/SM1B → Zone 1, SM2A/SM2B → Zone 2) | zone value = mean of the sensors reporting; calibration: dry=TBD wet=TBD |
+| Soil moisture | capacitive (v1.2-style), 3.3 V | esp32-1 GPIO32/33 = SM1A/SM1B, esp32-2 GPIO32/33 = SM2A/SM2B (ADC1) | raw ADC to the Pi; zone value = mean of the sensors reporting; calibration dry=2900 wet=1300 (placeholder, `data/ble_nodes.json`) |
 | Flow meter | YF-S201C | Mega D2 (interrupt) | starts at **450 pulses/L**; calibrate with a bucket test (`Settings.pulses_per_litre`) |
-| Tank levels (water + fertigation) | ultrasonic, model TBD | TBD | activation logic TBD – edge `tank_empty()` hook, placeholder: < 15 % = empty |
+| Tank levels (water + fertigation) | JSN-SR04T-style ultrasonic, 5 V, 1 per tank (model to confirm) | esp32-3: water TRIG 25 / ECHO 34, fert TRIG 26 / ECHO 35; ECHO via 10k/20k divider | distance mm to the Pi; empty=600 full=250 mm (placeholder, `data/ble_nodes.json`); rules: see "Tank rules" above |
+
+## ESP32 node wiring
+One sketch for all boards (`firmware/esp32/rayye_node`); role and node number are build flags.
+The spare (ESP-4) is wired like the board it replaces and flashed with that board's role + node number.
+
+**esp32-1 (Zone 1) and esp32-2 (Zone 2) – SOIL** (`-DRAYYE_ROLE=ROLE_SOIL -DRAYYE_NODE=1|2`)
+| Sensor pin | ESP32 | Notes |
+|---|---|---|
+| SM1A / SM2A VCC | 3V3 | 3.3 V supply keeps the output below the ~3.1 V ADC range |
+| SM1A / SM2A AOUT | GPIO 32 (ADC1_CH4) | ADC1 only – ADC2 is unusable while the radio is on |
+| SM1B / SM2B VCC | 3V3 | |
+| SM1B / SM2B AOUT | GPIO 33 (ADC1_CH5) | |
+| both GND | GND | |
+| Board power | USB 5 V | |
+
+**esp32-3 (tanks) – TANKS** (`-DRAYYE_ROLE=ROLE_TANKS -DRAYYE_NODE=3`)
+| Sensor pin | ESP32 | Notes |
+|---|---|---|
+| Water JSN VCC / GND | 5V (VIN) / GND | |
+| Water TRIG | GPIO 25 | 3.3 V trigger; most JSN-SR04T accept it, else add a level shifter |
+| Water ECHO | GPIO 34 via divider | ECHO → 10 kΩ → GPIO 34 → 20 kΩ → GND (5 V → 3.33 V); input-only pin |
+| Fert JSN VCC / GND | 5V (VIN) / GND | |
+| Fert TRIG | GPIO 26 | |
+| Fert ECHO | GPIO 35 via divider | same 10 k / 20 k divider; input-only pin |
+| Board power | USB 5 V | must also supply the two JSN modules |
+
+Mount each probe at the top of its tank, pointing down, at least 200 mm (blind zone) above the full level.
 
 ## Power
 - Pi supply: TBD (brown-out reboot seen 2026-11-29 – use an official 5.1 V 3 A supply).

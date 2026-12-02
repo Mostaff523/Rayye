@@ -1,5 +1,6 @@
 """Configuration for the ESP32 BLE sensor nodes, calibration and the tank rules.
 
+Tank-empty and refill rules: edge/tank_rules.py (TankRule, RefillRule).
 All numbers here are PLACEHOLDERS until calibrated on the real hardware
 (docs/STATUS.md "Waiting on Mostafa"). Override any of them with a JSON file
 (`python -m edge.ble_main --ble-config path.json`); see ble_nodes.example.json.
@@ -9,6 +10,8 @@ Only the keys present in the file are changed.
 import json
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+
+from edge.tank_rules import RefillRule, TankRule  # noqa: F401 - re-exported
 
 
 @dataclass(frozen=True)
@@ -41,26 +44,6 @@ class TankCal:
 class Node:
     role: str                # "soil" | "tanks"
     channels: tuple          # (channel A name, channel B name): sensor ids or tank names
-
-
-@dataclass(frozen=True)
-class TankRule:
-    """Tank-empty rule (PLACEHOLDER): blocks / stops P1 for that tank."""
-    empty_below_pct: float = 15.0   # becomes empty below this
-    recover_above_pct: float = 25.0  # stays empty until above this (hysteresis)
-    stale_s: float = 60.0            # no valid reading for this long = empty
-
-
-@dataclass(frozen=True)
-class RefillRule:
-    """P2 refill (well -> water tank). OFF unless enabled. The well has no level sensor,
-    so every refill has a hard time cap; after hitting it P2 rests for cooldown_s."""
-    enabled: bool = False
-    start_below_pct: float = 30.0
-    stop_at_pct: float = 90.0
-    max_run_s: float = 300.0
-    cooldown_s: float = 600.0
-    tank: str = "water"
 
 
 @dataclass(frozen=True)
@@ -132,5 +115,5 @@ def validate(cfg):
     if not r.empty_below_pct <= r.recover_above_pct:
         raise ValueError("tank_rule: empty_below_pct must be <= recover_above_pct")
     f = cfg.refill
-    if not f.start_below_pct < f.stop_at_pct or f.max_run_s <= 0:
-        raise ValueError("refill: need start_below_pct < stop_at_pct and max_run_s > 0")
+    if not f.start_at_pct < f.stop_at_pct or f.max_run_s <= 0 or f.cooldown_s < 0:
+        raise ValueError("refill: need start_at_pct < stop_at_pct, max_run_s > 0, cooldown_s >= 0")

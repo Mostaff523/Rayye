@@ -7,6 +7,9 @@ pubspec.yaml  text eol=lf
 pubspec.lock  text eol=lf
 analysis_options.yaml text eol=lf
 requirements*.txt text eol=lf
+# systemd units / EnvironmentFile examples are copied to the Pi as-is: a CR breaks them
+*.service     text eol=lf
+*.env.example text eol=lf
 
 # Flutter project files that are generated or read by tools expecting LF
 *.gradle      text eol=lf

@@ -8,25 +8,27 @@
 // The node never drives an output, so a node fault can only make the Pi stop/not start.
 
 #include <Arduino.h>
-#include <BLEDevice.h>
-#include <BLEAdvertising.h>
+#include <BLE.h>
 
 #include "config.h"
+
+#if !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 4
+#error "Needs the esp32 Arduino core >= 4.0 (new BLE library). Install esp32:esp32 4.x."
+#endif
 
 #define STR2(x) #x
 #define STR(x) STR2(x)
 static const char NODE_NAME[] = "esp32-" STR(RAYYE_NODE);
 
-static BLEAdvertising* adv = nullptr;
+static BLEAdvertising adv;
 static uint32_t seq = 0;
 static uint32_t nextSample = 0;
 
 // ------------------------------------------------------------------ advert payload
 // Layout documented in config.h; decoded by edge/edge/ble_protocol.py.
+// The company id (ADV_COMPANY_ID) is added by setManufacturerData() in front of these bytes.
 static size_t buildPayload(uint8_t* out, uint32_t sequence, uint16_t a, uint16_t b) {
   size_t i = 0;
-  out[i++] = ADV_COMPANY_ID & 0xFF;
-  out[i++] = ADV_COMPANY_ID >> 8;
   out[i++] = ADV_FORMAT;
   out[i++] = RAYYE_ROLE;
   out[i++] = RAYYE_NODE;
@@ -35,27 +37,23 @@ static size_t buildPayload(uint8_t* out, uint32_t sequence, uint16_t a, uint16_t
   out[i++] = a >> 8;
   out[i++] = b & 0xFF;
   out[i++] = b >> 8;
-  return i;   // 13 bytes: company id + 11-byte payload
+  return i;   // 11 bytes
 }
 
 static void publish(uint16_t a, uint16_t b) {
   uint8_t raw[16];
   size_t len = buildPayload(raw, seq, a, b);
 
+  // 3 (flags) + 4 + 11 (manufacturer data) + 9 (name "esp32-N") = 27 of 31 bytes.
   BLEAdvertisementData data;
-  data.setFlags(0x06);   // LE general discoverable, BR/EDR not supported
+  data.setFlags(BLEAdvFlag::GeneralDisc | BLEAdvFlag::BrEdrNotSupported);
+  data.setManufacturerData(ADV_COMPANY_ID, raw, len);
   data.setName(NODE_NAME);
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-  String mfg;
-  for (size_t k = 0; k < len; k++) mfg += (char)raw[k];
-  data.setManufacturerData(mfg);
-#else
-  data.setManufacturerData(std::string((const char*)raw, len));
-#endif
 
-  adv->stop();
-  adv->setAdvertisementData(data);
-  adv->start();
+  adv.stop();
+  adv.setAdvertisementData(data);
+  BTStatus st = adv.start();
+  if (!st) Serial.printf("advertising start failed: %s\n", st.toString());
 }
 
 // ------------------------------------------------------------------ soil
@@ -139,12 +137,17 @@ void setup() {
                 RAYYE_ROLE == ROLE_SOIL ? "SOIL" : "TANKS");
   sensorsBegin();
 
-  BLEDevice::init(NODE_NAME);
-  adv = BLEDevice::getAdvertising();
-  adv->setMinInterval(ADV_INTERVAL_MIN);
-  adv->setMaxInterval(ADV_INTERVAL_MAX);
-  adv->setAdvertisementType(ADV_TYPE_NONCONN_IND);   // broadcast only, no connections
-  adv->setScanResponse(false);
+  BTStatus st = BLE.begin(NODE_NAME);
+  if (!st) {
+    // A node without radio is useless; the Pi treats it as silent (stale = empty / no soil).
+    Serial.printf("BLE init failed (%s) - restarting in 5 s\n", st.toString());
+    delay(5000);
+    ESP.restart();
+  }
+  adv = BLE.getAdvertising();
+  adv.setInterval(ADV_INTERVAL_MIN_MS, ADV_INTERVAL_MAX_MS);
+  adv.setType(BLEAdvType::NonConnectable);           // broadcast only, no connections
+  adv.setScanResponse(false);
   publish(CHANNEL_INVALID, CHANNEL_INVALID);         // seq 0 = "booted, no reading yet"
 }
 

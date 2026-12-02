@@ -11,10 +11,14 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
 `SIMULATION_MODE=true` (real MV1 driver not written yet – MV1 stays simulated) and refuses
 `RAYYE_CLOUD=production` until production runs API v0.4 and knows `rayyeport`.
 
-> **Before `enable` (start on boot):** `edge.main` currently clears a stored lockout every time
-> it starts. Under systemd that means a crash-restart or a brown-out reboot would wipe a
-> "no flow / dry pump" lockout. Use `start`/`stop` by hand until that is fixed.
+> **Lockouts survive restarts:** with a real Mega port a stored lockout (no flow, interlock
+> breach, Mega reboot loop…) is kept across a crash-restart or a reboot – the journal shows
+> `LOCKED OUT (kept from an earlier run)` and nothing waters until the cloud `reset_lockout`
+> command or, by hand, `sudo systemctl stop rayye-edge` then one run with `--reset-lockout`
+> (step 6 command + `RAYYE_ARGS=--reset-lockout` for that run only), then `start` again.
 > MV1 is still simulated: run with no water in the pipes (bench / soak test).
+> **P2 auto refill is ON** (water tank ≤ 25 % → 90 %, max 300 s per refill, never during a
+> zone run); add `--no-refill` to `RAYYE_ARGS` to keep P2 off on the bench.
 
 ## Install (all on the Pi unless stated)
 
@@ -81,7 +85,7 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
     curl -s http://127.0.0.1:8001/health
     sudo systemctl restart rayye-edge
     ```
-12. **Start on boot** – only after the lockout fix above:
+12. **Start on boot** – once steps 8–10 behave (a stored lockout is kept across reboots):
     `sudo systemctl enable rayye-edge`.
 
 ## Everyday commands
@@ -90,7 +94,9 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
 | status | `systemctl status rayye-edge` |
 | live log / last hour | `journalctl -u rayye-edge -f` / `journalctl -u rayye-edge --since -1h` |
 | change settings | edit `~/rayye/edge.service.env`, then `sudo systemctl restart rayye-edge` |
-| BLE sensors | `RAYYE_ARGS=--sensors ble` (add `--refill` for the P2 rule) |
+| BLE sensors | `RAYYE_ARGS=--sensors ble` |
+| P2 auto refill off | add `--no-refill` to `RAYYE_ARGS` |
+| clear a lockout | cloud `reset_lockout` command, or stop + one hand run with `RAYYE_ARGS=--reset-lockout` |
 | after copying new code | `sudo systemctl restart rayye-edge` |
 | after editing a unit file | `sudo cp … /etc/systemd/system/ && sudo systemctl daemon-reload` |
 | gave up after 5 crashes | fix the cause, `sudo systemctl reset-failed rayye-edge && sudo systemctl start rayye-edge` |

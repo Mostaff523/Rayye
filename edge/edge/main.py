@@ -23,7 +23,7 @@ reports is checked every tick (breach -> P1 OFF + lockout).
 Open decisions are kept as clearly marked HOOKS in Controller:
     tank_empty()     "tank empty, stop pump" rule (ultrasonic logic TBD)
     select_source()  water vs fertigation (manual or scheduled for now; trigger TBD)
-    refill_wanted()  P2 refill of the water tank (TBD - never runs yet)
+    refill_wanted()  P2 refill of the water tank: automatic (tank_rules.RefillRule, on by default)
 
 Run in simulation (no hardware):
     python -m edge.main --duration 120 --speed 30
@@ -32,7 +32,10 @@ Run in simulation (no hardware):
 Real Mega (LED bench) with simulated sensors + MV1:
     python -m edge.main --port COM5
 ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
-    python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json] [--refill]
+    python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json]
+P2 auto refill (water tank <= 25 % -> 90 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
+A stored lockout is cleared at start only for a simulated run (SIMULATION_MODE=true and no --port);
+with a real Mega it persists across restarts until --reset-lockout / the cloud reset_lockout command.
 """
 
 import argparse
@@ -44,7 +47,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from edge.config import Config
@@ -54,6 +57,7 @@ from edge.mega_link import (OUTPUTS, PUMPS, LinkDown, MegaLink, ProcessTransport
                             ProtocolMismatch, RealClock, SerialTransport)
 from edge.mv1_tuya import MV1Valve
 from edge.storage import Storage
+from edge.tank_rules import RefillLogic, RefillRule
 
 log = logging.getLogger("rayye.main")
 
@@ -85,6 +89,7 @@ class Settings:
     max_run_s: float = 10 * 60     # Pi limit per run, well below the Mega's 30 min cap
     soak_s: float = 15 * 60        # wait after a run before the same zone again
     tank_empty_pct: float = 15.0   # PLACEHOLDER for the tank-empty hook (ultrasonic logic TBD)
+    refill: RefillRule = field(default_factory=RefillRule)   # P2 auto refill (edge/tank_rules.py)
     source: str = "water"          # manual source choice: "water" (SV1) or "fert" (SV2)
     source_mode: str = "manual"    # "manual" or "schedule" (fertigation trigger TBD)
     fert_hours: tuple = ()         # schedule mode: local hours (0-23) that use fertigation
@@ -214,6 +219,7 @@ class Controller:
         self.last_run_end = {}         # zone -> time
         self.sensors = {}
         self.flow_lpm = 0.0
+        self.refill = RefillLogic(self.s.refill)   # P2 auto refill state (refill_wanted)
 
         self.mismatch = None
         self.lockout = storage.get_setting("controller_lockout", None)
@@ -676,12 +682,30 @@ class Controller:
         return self.s.source
 
     def refill_wanted(self):
-        """HOOK - should P2 (submersible, well -> water tank) run now?
+        """HOOK - should P2 (submersible, well -> water tank) run now? (P2 role: assumption)
 
-        P2's role is an assumption and its control logic (tank level thresholds) is TBD,
-        so it never runs yet. Return True to have reconcile switch P2 ON.
+        Automatic refill, ON by default (Settings.refill / tank_rules.RefillRule, PLACEHOLDERS):
+        starts at or below 25 % water tank, stops at 90 %, hard cap 300 s per refill (the well
+        has no level sensor) then 600 s rest; a missing level stops it. No overlap with a zone
+        run unless refill.allow_during_zone_run: a refill does not start during a run, an
+        AUTOMATIC run waits until the refill ends (so a run starting at 16 % cannot cut the
+        refill short and drain the tank again), and a cloud water_zone command stops the refill.
+        Return True to have reconcile switch P2 ON.
+        Hysteresis note: with BLE tanks P1 may not use a tank below 15 % until it is above 25 %
+        again; starting the refill at <= 25 % lifts it back out of that 15-25 % band.
         """
-        return False
+        rule = self.refill.rule
+        blocked = None
+        if self.lockout:
+            blocked = "lockout"
+        elif self.phase != "idle" and not rule.allow_during_zone_run:
+            blocked = f"zone {self.zone} run"
+        before = self.refill.last_change
+        on = self.refill.wanted(self.sensors.get("tank_pct", {}).get(rule.tank), self.clock.now(),
+                                blocked=blocked)
+        if self.refill.last_change is not before:
+            self.event("warning" if self.refill.cap_hit else "info", self.refill.last_change)
+        return on
 
     def _inhibit(self, source=None):
         if self.lockout:
@@ -714,6 +738,8 @@ class Controller:
                 self.mv1.request("closed")
             if inhibit or self.mv1.busy or self.manual:
                 return
+            if self.refill.running and not self.refill.rule.allow_during_zone_run:
+                return       # automatic runs wait for the refill (<= max_run_s); a command does not
             candidates = []
             for z in self.zones.values():
                 m = self._moisture(z)
@@ -976,12 +1002,10 @@ def main(argv=None):
     parser.add_argument("--ble-config", help="with --sensors ble: calibration / rule overrides "
                                              "(default data/ble_nodes.json if present)")
     parser.add_argument("--ble-adapter", help="with --sensors ble: BLE adapter, e.g. hci0")
-    parser.add_argument("--refill", action="store_true",
-                        help="with --sensors ble: enable the P2 refill rule (30 -> 90 %%, max 300 s)")
+    parser.add_argument("--no-refill", action="store_true",
+                        help="turn off the automatic P2 refill (<= 25 %% -> 90 %%, max 300 s, not during a zone run)")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
     args = parser.parse_args(argv)
-    if args.refill and args.sensors != "ble":
-        parser.error("--refill needs --sensors ble (the simulated default never runs P2)")
     ble_setup = _ble_setup(parser, args) if args.sensors == "ble" else None
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -1011,6 +1035,8 @@ def main(argv=None):
     elif args.mega_sim:
         transport = ProcessTransport(args.mega_sim)
 
+    if args.no_refill:
+        settings.refill = replace(settings.refill, enabled=False)
     controller, sim_mega, world = build_simulation(clock, settings, storage, speed=args.speed,
                                                    mega_transport=transport)
     scanner = None
@@ -1019,9 +1045,8 @@ def main(argv=None):
         cfg, replace_set = ble_setup
         cache, _, _ = install(controller, cfg, replace=replace_set)
         scanner = BleakNodeScanner(cache, adapter=args.ble_adapter or cfg.adapter).start()
-    # Each simulated run is a fresh world, so a lockout from an earlier sim run is cleared.
-    if args.reset_lockout or controller.lockout:
-        controller.reset_lockout()
+    startup_lockout(controller, reset_requested=args.reset_lockout,
+                    simulation_mode=Config.SIMULATION_MODE, real_port=args.port)
 
     if transport is not None and args.scenario not in ("normal", "stall", "tankempty", "rain"):
         parser.error(f"scenario '{args.scenario}' needs the built-in Python Mega simulator")
@@ -1034,10 +1059,13 @@ def main(argv=None):
     print(f"Rayye edge controller | SIMULATION_MODE | Mega: {mega_desc} | MV1: simulated | "
           f"sensors: {sensors_desc} | source: {args.source} | scenario: {args.scenario} | log: {db}")
     if ble_setup:
-        r, f = ble_setup[0].tank_rule, ble_setup[0].refill
+        r = ble_setup[0].tank_rule
         print(f"BLE config: {args.ble_config or ('data/ble_nodes.json' if _BLE_CONFIG.exists() else 'defaults')} | "
-              f"tank empty < {r.empty_below_pct:g}% until > {r.recover_above_pct:g}%, stale {r.stale_s:g} s | P2 refill: "
-              + (f"ON {f.start_below_pct:g}->{f.stop_at_pct:g}%, max {f.max_run_s:g} s" if f.enabled else "off"))
+              f"tank empty < {r.empty_below_pct:g}% until > {r.recover_above_pct:g}%, stale {r.stale_s:g} s")
+    f = controller.refill.rule
+    print("P2 auto refill: " + (f"ON at <= {f.start_at_pct:g}% -> {f.stop_at_pct:g}%, max {f.max_run_s:g} s per refill"
+                                 + ("" if f.allow_during_zone_run else ", not during a zone run")
+                                 if f.enabled else "OFF (--no-refill)"))
 
     def on_signal(*_):
         controller.stop()
@@ -1066,17 +1094,35 @@ def main(argv=None):
 _BLE_CONFIG = BASE_DIR / "data" / "ble_nodes.json"
 
 
+def startup_lockout(controller, reset_requested, simulation_mode, real_port):
+    """What happens at start to a lockout stored by an earlier run. Returns "reset" | "kept" | "none".
+
+    * --reset-lockout -> cleared (same as the cloud reset_lockout command).
+    * Simulated run (SIMULATION_MODE=true and no real Mega port) -> cleared: every simulated
+      run starts from a fresh simulated plant.
+    * Real Mega port or SIMULATION_MODE=false -> KEPT: a crash-restart or brown-out reboot must
+      not wipe a "no flow / dry pump" lockout; only reset_lockout clears it.
+    """
+    if not controller.lockout:
+        return "none"
+    if reset_requested or (simulation_mode and not real_port):
+        controller.reset_lockout()
+        return "reset"
+    print(f"LOCKED OUT (kept from an earlier run): {controller.lockout} - no watering until "
+          "--reset-lockout or the cloud reset_lockout command", file=sys.stderr, flush=True)
+    return "kept"
+
+
 def _ble_setup(parser, args):
     """--sensors ble: (BleConfig, sensors BLE replaces). Exits with a clear message on bad flags / no bleak."""
-    from dataclasses import replace
     from edge.ble_config import load_ble_config, parse_ble_list
     try:
         replace_set = parse_ble_list(args.ble)
         cfg = load_ble_config(args.ble_config or (_BLE_CONFIG if _BLE_CONFIG.exists() else None))
     except ValueError as error:
         parser.error(str(error))
-    if args.refill:
-        cfg = replace(cfg, refill=replace(cfg.refill, enabled=True))
+    if args.no_refill:
+        cfg = replace(cfg, refill=replace(cfg.refill, enabled=False))
     try:
         import bleak  # noqa: F401
     except ImportError:

@@ -12,5 +12,6 @@
   },
   "soil_stale_s": 60,
   "tank_rule": {"empty_below_pct": 15, "recover_above_pct": 25, "stale_s": 60},
-  "refill": {"enabled": false, "start_below_pct": 30, "stop_at_pct": 90, "max_run_s": 300, "cooldown_s": 600}
+  "refill": {"enabled": true, "start_at_pct": 25, "stop_at_pct": 90, "max_run_s": 300, "cooldown_s": 600,
+             "allow_during_zone_run": false}
 }
