@@ -1,0 +1,104 @@
+# Rayye CI: runs every test suite on every push and pull request.
+# No secrets are used anywhere in this workflow: every test is offline
+# (fake API clients, virtual time, temp SQLite files).
+
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:      # also allows a manual run from the Actions tab
+
+# Read-only token; the jobs never write to the repo.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older, still-running run.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  backend:
+    name: Backend (pytest, Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 = the backend Docker image (python:3.12-slim); 3.14.3 = the laptop.
+        python: ["3.12", "3.14.3"]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run pytest
+        run: python -m pytest -v -p no:cacheprovider
+
+  edge:
+    name: Edge (check_main, check_cloud, check_ble, check_service)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: edge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.3"
+          cache: pip
+          cache-dependency-path: edge/requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Show g++ (check_ble compiles the ESP32 buildPayload with it)
+        run: g++ --version
+      # Each check script raises on the first failed assert -> non-zero exit -> red step.
+      - name: check_main (decision-maker, virtual time)
+        run: python -m tests.check_main
+      - name: check_cloud (command poller + telemetry uploader)
+        if: success() || failure()
+        run: python -m tests.check_cloud
+      - name: check_ble (ESP32 BLE + tank rules)
+        if: success() || failure()
+        run: python -m tests.check_ble
+      - name: check_service (systemd launcher)
+        if: success() || failure()
+        run: python -m tests.check_service
+
+  app:
+    name: App (flutter analyze + flutter test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.41.5"     # same as the laptop (revision 2c9eb20739)
+          cache: true                   # caches the Flutter SDK and the pub package cache
+      - name: flutter --version
+        run: flutter --version
+      - name: flutter pub get
+        run: flutter pub get
+      # Errors and warnings fail the job; info-level lints (withOpacity etc.) are shown but don't.
+      - name: flutter analyze
+        run: flutter analyze --no-fatal-infos
+      - name: flutter test
+        if: success() || failure()
+        run: flutter test
