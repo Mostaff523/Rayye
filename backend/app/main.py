@@ -1,4 +1,4 @@
-"""Rayye v0.4.0-alpha.4: database-backed SIMULATION. Never drives GPIO or serial outputs.
+"""Rayye v0.4.0-alpha.5: database-backed SIMULATION. Never drives GPIO or serial outputs.
 The cloud is monitoring-only: watering decisions belong to the Pi edge controller."""
 import asyncio
 import csv
@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 from app.firebase_auth import CertsUnavailable, FirebaseVerifier, TokenError
 
-API_VERSION = '0.4.0-alpha.4'
+API_VERSION = '0.4.0-alpha.5'
 
 # Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')

@@ -356,6 +356,163 @@ def t_refill_stopped_by_command(folder):
     assert "P1 1" in names(mega) and overlaps(mega) == [], (names(mega), overlaps(mega))
 
 
+def refill_cmd(ctl, duration_s, cid="r1"):
+    return ctl.execute_command({"id": cid, "type": "refill_tank", "args": {"duration_s": duration_s}})
+
+
+def steps(clock, plan):
+    """Hook: plan = [(seconds, action)]; each action(ctl) runs once, that many seconds into the
+    run, while the link is up (run() shuts the link down at its end). Results go to hook.out."""
+    start, pending = clock.now(), list(plan)
+
+    def hook(ctl):
+        while pending and clock.now() - start >= pending[0][0]:
+            hook.out.append(pending.pop(0)[1](ctl))
+    hook.out = []
+    return hook
+
+
+def t_manual_refill_duration(folder):
+    # refill_tank 30 s on a 50 % tank (dry well: level stays): ACK done = started, P2 off
+    # after 30 s, and the automatic rule does not restart it (50 % > 25 %).
+    clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
+    world.refill_lpm = 0.0
+    hook = steps(clock, [(2, lambda ctl: refill_cmd(ctl, 30))])
+    run(c, clock, 60, world=world, hook=hook)
+    result, detail = hook.out[0]
+    assert result == "done" and "refill started" in detail, hook.out
+    p2 = [(t, x) for t, x in sets(mega) if x.startswith("P2")]
+    assert [x for _, x in p2] == ["P2 1", "P2 0"], p2
+    assert 29 <= p2[1][0] - p2[0][0] <= 31.5, p2
+    ev = events(storage)
+    assert any("P2 refill ON (manual, water tank 50%, up to 30 s)" in e for e in ev), ev
+    assert any("P2 refill OFF: manual refill time up (30 s)" in e for e in ev), ev
+    assert c.manual_refill is None and not c.refill.running
+
+
+def t_manual_refill_stops_full(folder):
+    # The automatic stop rule applies: a 300 s manual refill from 85 % stops at 90 %.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 85.0, "fert": 60.0}, moisture=WET)
+    hook = steps(clock, [(1, lambda ctl: refill_cmd(ctl, 300))])
+    run(c, clock, 200, world=world, hook=hook)
+    assert hook.out[0][0] == "done", hook.out
+    ev = events(storage)
+    assert any("P2 refill OFF: water tank full" in e for e in ev), ev
+    assert not any("max refill time" in e for e in ev), ev
+    assert names(mega).count("P2 1") == 1 and not mega.outputs["P2"]
+    # Same cap as the automatic refill: a dry well stops at 300 s, then rests 600 s.
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0}, moisture={k: 100.0 for k in WET})   # stays wet for 320 s
+    world.refill_lpm = 0.0
+    hook = steps(clock, [(1, lambda ctl: refill_cmd(ctl, 300)),
+                         (310, lambda ctl: refill_cmd(ctl, 60, "r2"))])
+    run(c, clock, 320, world=world, hook=hook)
+    assert any("max refill time 300 s" in e for e in events(storage)), events(storage)
+    result, detail = hook.out[1]
+    assert result == "rejected" and "resting" in detail, detail
+
+
+def set_level(ctl, pct):
+    ctl.sensors["tank_pct"]["water"] = pct
+
+
+def t_manual_refill_rejects(folder):
+    clock, c, mega, world, storage = make(folder, tanks={"water": 95.0, "fert": 60.0}, moisture=WET)
+    hook = steps(clock, [
+        (3, lambda ctl: refill_cmd(ctl, 301)),
+        (3, lambda ctl: refill_cmd(ctl, 0)),
+        (3, lambda ctl: ctl.execute_command({"id": "x", "type": "refill_tank", "args": {}})),
+        (3, lambda ctl: refill_cmd(ctl, 60)),
+        (4, lambda ctl: (set_level(ctl, None), refill_cmd(ctl, 60))[1]),
+    ])
+    run(c, clock, 5, world=world, hook=hook)
+    over, zero, missing, full, no_level = hook.out
+    assert over[0] == zero[0] == missing[0] == "rejected", hook.out
+    assert "exceeds the refill cap 300 s" in over[1], over
+    assert full[0] == "rejected" and "already full" in full[1], full
+    assert no_level[0] == "rejected" and "no water tank level" in no_level[1], no_level
+    # --no-refill: the Pi refuses manual refills too.
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0}, moisture=WET,
+                                          settings=Settings(print_s=1e9, refill=NO_REFILL))
+    hook = steps(clock, [(3, lambda ctl: refill_cmd(ctl, 60))])
+    run(c, clock, 5, world=world, hook=hook)
+    assert hook.out[0][0] == "rejected" and "turned off" in hook.out[0][1], hook.out
+    # Lockout.
+    clock, c, mega, world, storage = make(folder, name="t3", tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
+    hook = steps(clock, [(3, lambda ctl: (ctl.set_lockout("test"), refill_cmd(ctl, 60))[1])])
+    run(c, clock, 5, world=world, hook=hook)
+    assert hook.out[0][0] == "rejected" and "lockout" in hook.out[0][1], hook.out
+    # A zone run in progress: rejected, P2 never on.
+    dry = {"SM1A": 20, "SM1B": 20, "SM2A": 60, "SM2B": 60}
+    clock, c, mega, world, storage = make(folder, name="t4", tanks={"water": 60.0, "fert": 60.0}, moisture=dry)
+    hook = steps(clock, [(8, lambda ctl: (ctl.phase, refill_cmd(ctl, 60)))])
+    run(c, clock, 20, world=world, hook=hook)
+    phase, (result, detail) = hook.out[0]
+    assert phase == "running" and result == "rejected" and "no refill during a run" in detail, hook.out
+    assert "P2 1" not in names(mega)
+
+
+def t_manual_refill_no_overlap(folder):
+    # A dry zone waits for a manual refill (like the automatic one); a cloud water_zone or
+    # stop_all stops it; P1 and P2 are never on together.
+    dry = {"SM1A": 20, "SM1B": 20, "SM2A": 60, "SM2B": 60}
+    clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
+    world.refill_lpm = 0.0
+    hook = steps(clock, [(1, lambda ctl: (world.moisture.update(dry), refill_cmd(ctl, 20))[1])])
+    run(c, clock, 60, world=world, hook=hook)
+    s = sets(mega)
+    p2_off = next(t for t, x in s if x == "P2 0")
+    p1_on = next(t for t, x in s if x == "P1 1")
+    assert hook.out[0][0] == "done" and p2_off < p1_on, s
+    assert overlaps(mega) == [], overlaps(mega)
+    # Cloud water_zone during a manual refill: P2 off first.
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
+    world.refill_lpm = 0.0
+    water = {"id": "w", "type": "water_zone", "args": {"zone_id": 1, "duration_s": 10, "source": "water"}}
+    hook = steps(clock, [(1, lambda ctl: refill_cmd(ctl, 120)),
+                         (5, lambda ctl: (ctl.refill.running and mega.outputs["P2"], ctl.execute_command(water)))])
+    run(c, clock, 35, world=world, hook=hook)
+    refilling, (result, _) = hook.out[1]
+    assert refilling and result == "done", hook.out
+    assert any("P2 refill OFF: zone 1 run" in e for e in events(storage)), events(storage)
+    assert "P1 1" in names(mega) and overlaps(mega) == [], overlaps(mega)
+    # stop_all stops a manual refill.
+    clock, c, mega, world, storage = make(folder, name="t3", tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
+    world.refill_lpm = 0.0
+    hook = steps(clock, [(1, lambda ctl: refill_cmd(ctl, 120)),
+                         (5, lambda ctl: ctl.execute_command({"id": "s", "type": "stop_all", "args": {}}))])
+    run(c, clock, 10, world=world, hook=hook)
+    result, detail = hook.out[1]
+    assert result == "done" and "manual P2 refill" in detail, detail
+    p2 = [(t, x) for t, x in sets(mega) if x.startswith("P2")]
+    assert [x for _, x in p2][:2] == ["P2 1", "P2 0"] and p2[1][0] - p2[0][0] < 5, p2
+    assert c.manual_refill is None
+    assert any("P2 refill OFF: cloud stop_all" in e for e in events(storage)), events(storage)
+
+
+def t_stop_all_holds_auto_refill(folder):
+    # Auto refill running (20 %, dry well) -> stop_all stops it and holds it off for 600 s;
+    # a manual refill_tank is still accepted during the hold; afterwards auto refill resumes.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0},
+                                          moisture={k: 100.0 for k in WET})
+    world.refill_lpm = 0.0
+    t0 = clock.now()
+    hook = steps(clock, [
+        (5, lambda ctl: (ctl.refill.running, ctl.execute_command({"id": "s", "type": "stop_all", "args": {}}))),
+        (300, lambda ctl: (ctl.refill.running, refill_cmd(ctl, 20))),
+    ])
+    run(c, clock, 700, world=world, hook=hook)
+    (was_running, (result, detail)), (running_later, manual) = hook.out
+    assert was_running and result == "done" and "automatic P2 refill" in detail, hook.out
+    assert not running_later, "auto refill held after stop_all"
+    assert manual[0] == "done", manual
+    p2 = [(round(t - t0), x) for t, x in sets(mega) if x.startswith("P2")]
+    ons_at = [t for t, x in p2 if x == "P2 1"]
+    assert len(ons_at) == 3, p2                      # auto, manual (300 s), auto again
+    assert ons_at[0] < 5 and 300 <= ons_at[1] < 305, p2
+    assert ons_at[2] >= 604, f"auto refill resumed only after the 600 s hold: {p2}"
+    assert any("P2 refill OFF: cloud stop_all" in e for e in events(storage)), events(storage)
+
+
 def t_lockout_persists(folder):
     # A lockout survives a restart with a real Mega port or SIMULATION_MODE=false until
     # reset_lockout; only a simulated run (SIMULATION_MODE=true, no port) clears it at start.
@@ -609,6 +766,11 @@ TESTS = [
     ("P2 auto refill: 300 s cap on a dry well, then rest", t_refill_cap),
     ("P2 auto refill never overlaps a zone run (configurable)", t_refill_no_overlap),
     ("Cloud water_zone stops a running refill first", t_refill_stopped_by_command),
+    ("refill_tank: ACK done = started, P2 off after duration_s", t_manual_refill_duration),
+    ("refill_tank: same stop rules as auto (90 %, 300 s cap + rest)", t_manual_refill_stops_full),
+    ("refill_tank: rejected (cap, full, no level, --no-refill, lockout, zone run)", t_manual_refill_rejects),
+    ("refill_tank: no overlap with a zone run; water_zone / stop_all stop it", t_manual_refill_no_overlap),
+    ("stop_all stops an automatic refill and holds it off 600 s", t_stop_all_holds_auto_refill),
     ("Lockout persists across restarts (real port / SIMULATION_MODE=false)", t_lockout_persists),
     ("Lockout kept through main() with --port, cleared in a sim run", t_lockout_persists_main),
     ("Stuck SV2 relay: both sources open -> P1 off + lockout", t_interlock_breach),

@@ -62,4 +62,17 @@ void main() {
     svc.setZones([_zone('b'), _zone('c')]);
     expect(svc.zones.map((z) => z.id), ['b', 'c']);
   });
+
+  test('simulated refill shows "Refilling…" and ignores a second tap',
+      () async {
+    expect(svc.refillStatus.label, isNull);
+    await svc.refillTank(durationS: 999);
+    expect(svc.refillStatus.label, 'Refilling…');
+    expect(svc.refillStatus.busy, isTrue);
+    expect(svc.notifications.first['title'], 'Refilling tank');
+    expect(svc.notifications.first['body'], contains('300 s')); // capped
+    final n = svc.notifications.length;
+    await svc.refillTank();
+    expect(svc.notifications.length, n);
+  });
 }

@@ -10,6 +10,7 @@ import '../widgets/water_tank.dart';
 import '../theme/app_theme.dart';
 import 'zone_detail_screen.dart';
 import 'add_zone_screen.dart';
+import 'tank_screen.dart';
 
 class DashboardScreen extends StatelessWidget {
   const DashboardScreen({Key? key}) : super(key: key);
@@ -109,7 +110,13 @@ class DashboardScreen extends StatelessWidget {
                   child: _StatCard('🪣', 'Water Used',
                       '${status.waterUsedTodayLiters}L', AppTheme.leaf)),
               const SizedBox(width: 10),
-              WaterTank(level: status.waterTankLevel, height: 70, width: 28),
+              GestureDetector(
+                key: const Key('open-tank'),
+                onTap: () => Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const TankScreen())),
+                child: WaterTank(
+                    level: status.waterTankLevel, height: 70, width: 28),
+              ),
             ]),
 
             const SizedBox(height: 16),

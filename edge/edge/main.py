@@ -34,6 +34,7 @@ Real Mega (LED bench) with simulated sensors + MV1:
 ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
     python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json]
 P2 auto refill (water tank <= 25 % -> 90 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
+The cloud refill_tank command (duration_s <= 300) starts the same refill by hand; the same stop rules apply.
 A stored lockout is cleared at start only for a simulated run (SIMULATION_MODE=true and no --port);
 with a real Mega it persists across restarts until --reset-lockout / the cloud reset_lockout command.
 """
@@ -220,6 +221,9 @@ class Controller:
         self.sensors = {}
         self.flow_lpm = 0.0
         self.refill = RefillLogic(self.s.refill)   # P2 auto refill state (refill_wanted)
+        self.manual_refill = None      # refill_tank command: {"duration": s, "until": t | None}
+        self._refill_stop = None       # one-shot reason to stop the running refill (stop_all)
+        self._refill_hold_until = float("-inf")   # stop_all: no AUTOMATIC refill before this
 
         self.mismatch = None
         self.lockout = storage.get_setting("controller_lockout", None)
@@ -519,6 +523,8 @@ class Controller:
             return self._cmd_water_zone(args)
         if ctype == "set_actuator":
             return self._cmd_set_actuator(args)
+        if ctype == "refill_tank":
+            return self._cmd_refill_tank(args)
         return "rejected", f"unknown command type {ctype!r}"
 
     def _cmd_stop_all(self):
@@ -531,6 +537,13 @@ class Controller:
             for name in self.manual:
                 self.wanted[name] = False
             self.manual.clear()
+        if self.refill.running:
+            stopped.append(("manual" if self.manual_refill else "automatic") + " P2 refill")
+            self._refill_stop = "cloud stop_all"
+        # Hold the automatic refill off for one cooldown, so P2 does not start again right
+        # after a stop (a refill_tank command still may: the user asked for it).
+        hold = self.refill.rule.cooldown_s
+        self._refill_hold_until = self.clock.now() + hold
         if not stopped:
             return "done", "nothing was running" + (f" (phase: {self.phase})" if self.phase != "idle" else "")
         return "done", "stopping " + " and ".join(stopped) + " (safe shutdown order)"
@@ -567,6 +580,61 @@ class Controller:
         if self.link.ready and self.link.stopping:
             return "Mega is running a safe shutdown; try again in a moment"
         return None
+
+    def _cmd_refill_tank(self, args):
+        """Manual P2 refill (app "Refill tank"). Uses the SAME RefillLogic as the automatic
+        refill: once started, refill_wanted() stops it at stop_at_pct (90 %), on a missing
+        level, a zone run (no overlap unless allow_during_zone_run), a lockout, or the
+        max_run_s cap (300 s, then the cooldown rest) - plus the commanded duration_s.
+        ACK done = P2 refill STARTED (not finished)."""
+        rule, now = self.refill.rule, self.clock.now()
+        duration = args.get("duration_s")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration <= 0:
+            return "rejected", "duration_s missing"
+        if duration > rule.max_run_s:
+            return "rejected", f"duration {duration:.0f} s exceeds the refill cap {rule.max_run_s:.0f} s"
+        if not rule.enabled:
+            return "rejected", "P2 refill is turned off on the Pi (--no-refill / refill.enabled=false)"
+        if self.lockout:
+            return "rejected", f"lockout: {self.lockout}"
+        if self.mismatch:
+            return "rejected", "Mega PROTO mismatch"
+        if not self.link.ready:
+            return "rejected", "Mega link down"
+        if self.link.stopping:
+            return "rejected", "Mega is running a safe shutdown; try again in a moment"
+        if REFILL_PUMP in self.link.latched:
+            return "rejected", f"{REFILL_PUMP} is latched off by the Mega (max-ON cap)"
+        if self.phase != "idle" and not rule.allow_during_zone_run:
+            return "rejected", f"zone {self.zone} run in progress ({self.phase}); no refill during a run"
+        if REFILL_PUMP in self.manual:
+            return "rejected", f"{REFILL_PUMP} is on as a manual output (set_actuator); stop_all first"
+        if self.refill.running:
+            return "done", f"{rule.tank} tank refill already running"
+        if now < self.refill.rest_until:
+            return "rejected", (f"P2 resting after the {rule.max_run_s:g} s refill cap (well dry?) - "
+                                f"{self.refill.rest_until - now:.0f} s left")
+        pct = self.sensors.get("tank_pct", {}).get(rule.tank)
+        if pct is None:
+            return "rejected", f"no {rule.tank} tank level reading"
+        if pct >= rule.stop_at_pct:
+            return "rejected", f"{rule.tank} tank already full ({pct:.0f}% >= {rule.stop_at_pct:g}%)"
+        reason = check_switch_on(self.link.state, self.mv1.state == "open", REFILL_PUMP)
+        if reason:
+            return "rejected", f"interlock: {reason}"
+        # Start it the way RefillLogic.wanted() starts an automatic refill; from here on the
+        # automatic stop rules apply unchanged (refill_wanted).
+        self.refill.running_since = now
+        self.refill.cap_hit = False
+        self.refill.last_change = (f"P2 refill ON (manual, {rule.tank} tank {pct:.0f}%, "
+                                   f"up to {duration:.0f} s)")
+        self.event("info", self.refill.last_change)
+        # A duration at the cap is left to the cap itself (so its cooldown applies too).
+        self.manual_refill = {"duration": float(duration),
+                              "until": now + duration if duration < rule.max_run_s else None}
+        self._refill_stop = None
+        self._schedule_status()
+        return "done", f"refill started: P2 for up to {duration:.0f} s (stops at {rule.stop_at_pct:g}%)"
 
     MANUAL_OUTPUTS = ("SV1", "SV2", "SV3", "SV4", "P2")
 
@@ -690,6 +758,8 @@ class Controller:
         run unless refill.allow_during_zone_run: a refill does not start during a run, an
         AUTOMATIC run waits until the refill ends (so a run starting at 16 % cannot cut the
         refill short and drain the tank again), and a cloud water_zone command stops the refill.
+        A cloud stop_all stops any refill and holds the AUTOMATIC one off for cooldown_s (600 s);
+        a manual refill_tank is still accepted during that hold.
         Return True to have reconcile switch P2 ON.
         Hysteresis note: with BLE tanks P1 may not use a tank below 15 % until it is above 25 %
         again; starting the refill at <= 25 % lifts it back out of that 15-25 % band.
@@ -700,11 +770,21 @@ class Controller:
             blocked = "lockout"
         elif self.phase != "idle" and not rule.allow_during_zone_run:
             blocked = f"zone {self.zone} run"
+        elif self._refill_stop:
+            blocked = self._refill_stop
+        elif (self.manual_refill and self.manual_refill["until"] is not None
+              and self.clock.now() >= self.manual_refill["until"]):
+            blocked = f"manual refill time up ({self.manual_refill['duration']:.0f} s)"
+        elif not self.manual_refill and self.clock.now() < self._refill_hold_until:
+            blocked = f"held after cloud stop_all ({self._refill_hold_until - self.clock.now():.0f} s left)"
         before = self.refill.last_change
         on = self.refill.wanted(self.sensors.get("tank_pct", {}).get(rule.tank), self.clock.now(),
                                 blocked=blocked)
         if self.refill.last_change is not before:
             self.event("warning" if self.refill.cap_hit else "info", self.refill.last_change)
+        if not self.refill.running:
+            self.manual_refill = None
+            self._refill_stop = None
         return on
 
     def _inhibit(self, source=None):

@@ -41,8 +41,48 @@ class SimulatedIrrigationService extends IrrigationService {
     _ticker = Timer.periodic(const Duration(seconds: 4), (_) => _tick());
   }
 
+  /// When the simulated refill (P2) stops; `null` = not refilling.
+  DateTime? _refillUntil;
+
+  @override
+  TankRefillStatus get refillStatus => _refillUntil == null
+      ? TankRefillStatus.idle
+      : const TankRefillStatus(label: 'Refilling…', busy: true);
+
+  /// Simulated refill: the tank rises each tick until it reaches 90 % or the
+  /// time is up.
+  @override
+  Future<void> refillTank({int durationS = 60}) async {
+    if (_refillUntil != null) return;
+    final run = durationS.clamp(1, IrrigationService.maxRefillSeconds);
+    _refillUntil = DateTime.now().add(Duration(seconds: run));
+    _addNotification('Refilling tank', 'P2 started for up to $run s.',
+        isInfo: true);
+    notifyListeners();
+  }
+
+  /// One refill step; returns whether anything changed.
+  bool _tickRefill() {
+    final until = _refillUntil;
+    if (until == null) return false;
+    final s = _systemStatus;
+    final level = (s.waterTankLevel + 3).clamp(0, 90).toDouble();
+    _systemStatus = SystemStatus(
+      connected: s.connected,
+      waterTankLevel: level,
+      totalIrrigationsToday: s.totalIrrigationsToday,
+      waterUsedTodayLiters: s.waterUsedTodayLiters,
+    );
+    if (level >= 90 || !DateTime.now().isBefore(until)) {
+      _refillUntil = null;
+      _addNotification('Refill finished',
+          'Tank at ${level.toStringAsFixed(0)}%.', isInfo: true);
+    }
+    return true;
+  }
+
   void _tick() {
-    bool changed = false;
+    bool changed = _tickRefill();
     for (int i = 0; i < _zones.length; i++) {
       final z = _zones[i];
       double newMoisture = z.moisture;

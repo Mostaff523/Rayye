@@ -31,6 +31,7 @@ ACTUATORS = [
 PENDING = ('queued', 'delivered')
 RESULTS = ('done', 'rejected', 'failed')
 MAX_RUN_S = 600               # matches the Pi's max_run_s (the Mega's own max-ON cap is 30 min)
+MAX_REFILL_S = 300            # matches the Pi's P2 refill hard cap (the well has no level sensor)
 EARLIEST_AT = 1735689600.0    # 2025-01-01: anything older is a Pi clock without NTP
 MAX_FUTURE_S = 300
 POLL_LIMIT = 20
@@ -124,16 +125,21 @@ class SetActuatorArgs(core.Strict):
         return self
 
 
+class RefillTankArgs(core.Strict):
+    duration_s: int = Field(ge=1, le=MAX_REFILL_S)
+
+
 class NoArgs(core.Strict):
     pass
 
 
-COMMAND_ARGS = {'water_zone': WaterZoneArgs, 'stop_all': NoArgs, 'set_actuator': SetActuatorArgs, 'reset_lockout': NoArgs}
+COMMAND_ARGS = {'water_zone': WaterZoneArgs, 'stop_all': NoArgs, 'set_actuator': SetActuatorArgs, 'reset_lockout': NoArgs,
+                'refill_tank': RefillTankArgs}
 
 
 class CommandIn(core.Strict):
     device_id: str = Field(min_length=1, max_length=64)
-    type: Literal['water_zone', 'stop_all', 'set_actuator', 'reset_lockout']
+    type: Literal['water_zone', 'stop_all', 'set_actuator', 'reset_lockout', 'refill_tank']
     args: dict = Field(default_factory=dict)
     ttl_s: int = Field(default=120, ge=10, le=600)
 
@@ -155,12 +161,13 @@ def command_create(body: CommandIn, who: str = Depends(core.app_auth)):
         require_pi(db, body.device_id)
         if body.type == 'water_zone' and not db.execute('SELECT 1 FROM zones WHERE id=?', (body.args['zone_id'],)).fetchone():
             raise HTTPException(422, f"Unknown zone {body.args['zone_id']}")
-        if body.type == 'set_actuator':
-            a = db.execute('SELECT enabled FROM actuators WHERE id=?', (body.args['actuator'],)).fetchone()
+        needs = {'set_actuator': body.args.get('actuator'), 'refill_tank': 'P2'}.get(body.type)
+        if needs:
+            a = db.execute('SELECT enabled FROM actuators WHERE id=?', (needs,)).fetchone()
             if a is None:
-                raise HTTPException(422, f"Unknown actuator {body.args['actuator']}")
+                raise HTTPException(422, f"Unknown actuator {needs}")
             if not a['enabled']:
-                raise HTTPException(409, f"Actuator {body.args['actuator']} is disabled")
+                raise HTTPException(409, f"Actuator {needs} is disabled")
         cur = db.execute(
             'INSERT INTO commands(device_id,type,args,status,requested_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?)',
             (body.device_id, body.type, json.dumps(body.args), 'queued', who, now, now + body.ttl_s))

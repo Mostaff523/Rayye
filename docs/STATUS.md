@@ -1,20 +1,21 @@
 # Rayye – Status
 
-_Last updated: 2026-12-02 (ESP32 node sketch compiles on core 4.0.0; edge BLE reader + tank/refill rules; lockouts persist on real hardware; systemd unit written – none of it run on the Pi / nodes yet)_
+_Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch compiles on core 4.0.0; edge BLE reader + tank/refill rules; lockouts persist on real hardware; systemd unit written – none of it run on the Pi / nodes yet)_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
-- **Backend:** repo is at v0.4.0-alpha.4 – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
+- **Backend:** repo is at v0.4.0-alpha.5 – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
   "Cloud API v0.4"): actuator registry SV1–SV4/P1/P2/MV1 (state = what the Pi reports), command queue
-  (`water_zone`, `stop_all`, `set_actuator`, `reset_lockout`; Pi polls GET, ACKs by POST; TTL 120 s),
+  (`water_zone`, `stop_all`, `set_actuator`, `reset_lockout`, `refill_tank`; Pi polls GET, ACKs by POST; TTL 120 s),
   idempotent telemetry batches (dedupe on Pi record id), Firebase ID-token auth for app routes
-  (UID allowlist, fail closed). Cloud `tick()` stays monitoring-only. 70/70 tests pass.
-  **Deployed 2026-12-01:** VM alpha container `rayye-alpha` (127.0.0.1:8001) now runs `rayye-api:0.4.0-alpha.4`
+  (UID allowlist, fail closed). Cloud `tick()` stays monitoring-only. 79/79 tests pass.
+  **Deployed 2026-12-02:** `rayye-alpha` now runs `rayye-api:0.4.0-alpha.5` (same volume, token and `RAYYE_*` env); `/health` OK;
+  P2 is `enabled` in the alpha actuator registry. Rollback: image `rayye-api:0.4.0-alpha.4` is still on the VM; build source in
+  `~/rayye-build-alpha5`. `refill_tank` not yet run end to end.
+  Earlier, 2026-12-01: VM alpha container `rayye-alpha` (127.0.0.1:8001) ran `rayye-api:0.4.0-alpha.4`
   (same volume `rayye-alpha-data` + token; `RAYYE_FIREBASE_PROJECT_ID=rayye-4de2f`; UID allowlist from `~/rayye-alpha.uids`);
   `/health` OK. Rollback: image `rayye-api:0.4.0-alpha.2` is still on the VM; build source left in `~/rayye-build-alpha4` on the VM.
-  **The deployed image was built with the cloud `duration_s` cap lowered 1800 -> 600 s (= Pi `max_run_s`)**: `MAX_RUN_S` in
-  `backend/app/control.py` (+ test, ARCHITECTURE ranges) - that change was made in the deploy worktree
-  (`claude/deploy-backend-alpha-4-682688`), so the repo copy must pick it up or it drifts from the deployed image.
+  The cloud `duration_s` cap is 600 s (= Pi `max_run_s`), in the repo since 23045b4.
   Production (`rayye-api`) still runs 0.3.2 – checksum matches the repo.
 - **Edge (Pi `rayyeport`):** heartbeat works end to end Pi → SSH tunnel → alpha:
   health check + `POST /devices/{id}/heartbeat`, `last_seen` recorded.
@@ -44,6 +45,19 @@ _Last updated: 2026-12-02 (ESP32 node sketch compiles on core 4.0.0; edge BLE re
   `water_zone` stops it. Change with `--no-refill`, `Settings.refill`, or the `refill` block of `data/ble_nodes.json`.
   **15/25 % hysteresis note:** with BLE tanks P1 may not use a tank below 15 % until it is above 25 % again; the refill
   starts at 25 %, so it lifts an empty tank back into the usable range. (Simulated tanks keep the plain < 15 % rule.)
+- **refill_tank command (2026-12-02, backend + app + edge):** backend 0.4.0-alpha.5 (deployed to
+  alpha 2026-12-02) adds `refill_tank` {duration_s 1-300; 422 above 300; 409 while P2 disabled}, same queue/ACK/TTL 120 s as
+  water_zone. 79/79 tests. App: tap the dashboard tank -> tank screen (30 s-5 min picker, "Refill tank"); ACK done =
+  "Refilling…" (P2 started, not finished) until P2 reported off / time up / stop_all; rejected/failed/expired = warning.
+  Simulated service refills too. flutter test 46/46.
+  Edge (`Controller._cmd_refill_tank`): starts B's `RefillLogic` by hand, so the automatic stop rules apply unchanged
+  (90 % full, missing level, zone run, lockout, 300 s cap + 600 s rest) plus the commanded duration_s; ACK done = P2 started.
+  Rejected: > 300 s, tank already >= 90 %, no level, `--no-refill`, lockout, link down / Mega stopping / P2 latched,
+  zone run in progress, P2 on via set_actuator, resting after the cap. Already refilling -> done ("already running").
+  Automatic runs wait for it; a cloud water_zone or stop_all stops it. `stop_all` also stops an AUTOMATIC refill and
+  holds the automatic refill off for cooldown_s (600 s); a refill_tank command is still accepted during that hold
+  (decided 2026-12-02). check_main 38/38, check_cloud 25/25,
+  check_ble 18/18, check_service 5/5 (all re-run in main 2026-12-02). Next: app -> alpha -> laptop edge refill, end to end.
 - **Edge BLE reader (2026-12-01/02):** opt-in `python -m edge.main --sensors ble [--ble soil,tanks|soil|tanks]
   [--ble-config F] [--ble-adapter hci0]`; default stays `--sensors sim` (today's commands unchanged). Raw node values ->
   % with the calibration in `edge/edge/ble_config.py`, overridable by `data/ble_nodes.json` (see
@@ -130,7 +144,8 @@ _Last updated: 2026-12-02 (ESP32 node sketch compiles on core 4.0.0; edge BLE re
 - Confirm **P2** = submersible pump in the simulated well, refilling the water tank (assumption), and the
   placeholder refill numbers: stop at 90 %, 300 s cap (+ 600 s rest), no overlap with a zone run (start at <= 25 % and
   the tank thresholds 15 % / 25 % / 60 s are decided – DECISIONS.md 2026-12-02).
-- Manual refill command `refill_tank` (app -> cloud -> Pi): decided, being built in a separate session.
+- Manual refill command `refill_tank` (app -> cloud -> Pi): backend + app + edge done, alpha.5 deployed;
+  run it end to end.
 - **Fertigation trigger** (when to use SV2 instead of SV1). For now manual (`--source fert`) or by
   hour (`--source schedule --fert-hours 6,18`); hook `select_source()`.
 - **Further interlocks** beyond the 4 hard ones in HARDWARE.md (e.g. P2 vs water-tank level).

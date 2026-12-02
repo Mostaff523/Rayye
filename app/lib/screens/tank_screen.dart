@@ -1,0 +1,95 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../services/irrigation/irrigation_service.dart';
+import '../theme/app_theme.dart';
+import '../widgets/water_tank.dart';
+
+/// Water tank: level and a manual refill (P2, the well pump).
+///
+/// "Refill tank" sends `refill_tank` with the chosen duration (capped at
+/// [IrrigationService.maxRefillSeconds]). The Pi decides: "Refilling…" means
+/// P2 started, not that the tank is full; it may stop early (tank full) or
+/// refuse (e.g. during a zone run) - that is shown as a warning.
+class TankScreen extends StatefulWidget {
+  const TankScreen({Key? key}) : super(key: key);
+
+  @override
+  State<TankScreen> createState() => _TankScreenState();
+}
+
+class _TankScreenState extends State<TankScreen> {
+  int _seconds = 60;
+
+  String _fmt(int s) => s < 60 ? '$s s' : '${s ~/ 60} min';
+
+  @override
+  Widget build(BuildContext context) {
+    final svc = context.watch<IrrigationService>();
+    final level = svc.systemStatus.waterTankLevel;
+    final refill = svc.refillStatus;
+
+    return Scaffold(
+      backgroundColor: AppTheme.sand,
+      appBar: AppBar(
+        title: const Text('Water tank'),
+        backgroundColor: AppTheme.moss,
+        foregroundColor: Colors.white,
+      ),
+      body: ListView(padding: const EdgeInsets.all(20), children: [
+        Center(child: WaterTank(level: level, height: 160, width: 70)),
+        const SizedBox(height: 24),
+        if (refill.label != null)
+          Container(
+            key: const Key('refill-status'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            margin: const EdgeInsets.only(bottom: 16),
+            decoration: BoxDecoration(
+              color: (refill.warning ? AppTheme.amber : AppTheme.water)
+                  .withAlpha(38),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(children: [
+              Icon(
+                  refill.warning
+                      ? Icons.warning_amber_rounded
+                      : Icons.water_drop_outlined,
+                  color: refill.warning ? AppTheme.amber : AppTheme.water),
+              const SizedBox(width: 8),
+              Expanded(child: Text(refill.label!)),
+            ]),
+          ),
+        const Text('Refill duration',
+            style: TextStyle(fontWeight: FontWeight.w600, color: AppTheme.soil)),
+        const SizedBox(height: 8),
+        Wrap(spacing: 8, children: [
+          for (final s in IrrigationService.refillChoices)
+            ChoiceChip(
+              key: Key('refill-$s'),
+              label: Text(_fmt(s)),
+              selected: _seconds == s,
+              onSelected: refill.busy
+                  ? null
+                  : (_) => setState(() => _seconds = s),
+            ),
+        ]),
+        const SizedBox(height: 20),
+        ElevatedButton.icon(
+          key: const Key('refill-button'),
+          onPressed: refill.busy
+              ? null
+              : () => svc.refillTank(durationS: _seconds),
+          icon: const Icon(Icons.water),
+          label: const Text('Refill tank'),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          'Runs the well pump (P2) for up to ${_fmt(_seconds)} '
+          '(max ${_fmt(IrrigationService.maxRefillSeconds)}). The Pi may stop '
+          'it early when the tank is full, or refuse it during a zone run.',
+          style: const TextStyle(fontSize: 12, color: AppTheme.bark),
+        ),
+      ]),
+    );
+  }
+}

@@ -241,9 +241,45 @@ def test_poll_order_and_limit(client):
     ('open_floodgates', {}, 422),
     ('set_actuator', {'actuator': 'SV3', 'on': False}, 201),
     ('reset_lockout', {}, 201),
+    ('refill_tank', {'duration_s': 300}, 201),                            # P2 cap is inclusive
+    ('refill_tank', {'duration_s': 1}, 201),
+    ('refill_tank', {'duration_s': 301}, 422),                            # over the 300 s P2 refill cap
+    ('refill_tank', {'duration_s': 0}, 422),
+    ('refill_tank', {}, 422),                                             # duration missing
+    ('refill_tank', {'duration_s': 60, 'tank': 'fert'}, 422),             # no other args
 ])
 def test_command_validation(client, type, args, code):
     assert queue(client, type, args).status_code == code
+
+
+def test_refill_tank_lifecycle(client):
+    cmd = queue(client, 'refill_tank', {'duration_s': 120}).json()
+    assert cmd['type'] == 'refill_tank' and cmd['args'] == {'duration_s': 120} and cmd['status'] == 'queued'
+    assert cmd['expires_at'] - cmd['created_at'] == pytest.approx(120)
+    got = poll(client)
+    assert [(c['id'], c['type'], c['args']) for c in got] == [(cmd['id'], 'refill_tank', {'duration_s': 120})]
+    assert ack(client, cmd['id'], 'done', 'P2 refill started').json()['status'] == 'done'
+    assert poll(client) == []
+    assert ack(client, cmd['id'], 'done').json()['duplicate'] is True
+
+
+def test_refill_tank_rejected_and_expired(client, monkeypatch):
+    a = queue(client, 'refill_tank', {'duration_s': 60}).json()['id']
+    poll(client)
+    assert ack(client, a, 'rejected', 'zone run active').json()['result_detail'] == 'zone run active'
+    b = queue(client, 'refill_tank', {'duration_s': 60}, ttl_s=10).json()
+    later = b['created_at'] + 11
+    monkeypatch.setattr(m.time, 'time', lambda: later)
+    assert poll(client) == []
+    m.tick(later)
+    assert client.get(f"/commands/{b['id']}", headers=user()).json()['status'] == 'expired'
+
+
+def test_refill_tank_refused_while_p2_disabled(client):
+    client.put('/actuators/P2', headers=user(), json={'enabled': False})
+    assert queue(client, 'refill_tank', {'duration_s': 60}).status_code == 409
+    client.put('/actuators/P2', headers=user(), json={'enabled': True})
+    assert queue(client, 'refill_tank', {'duration_s': 60}).status_code == 201
 
 
 def test_command_needs_registered_pi(client):

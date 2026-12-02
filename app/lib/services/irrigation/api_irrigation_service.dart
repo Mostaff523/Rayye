@@ -40,12 +40,16 @@ class ApiException implements Exception {
 /// * Reads: `/dashboard` (zones, moisture, tank), `/actuators`, `/devices`,
 ///   `/notifications`, plus `/zones/{id}/telemetry` and `/reports/summary`
 ///   on a slower cycle.
-/// * Writes: only `POST /commands` with `water_zone` or `stop_all`. The cloud
-///   never switches anything; the Pi decides and says so in its ACK.
+/// * Writes: only `POST /commands` with `water_zone`, `stop_all` or
+///   `refill_tank`. The cloud never switches anything; the Pi decides and
+///   says so in its ACK.
 /// * ACK meaning: `done` for `water_zone` = the run **started** (not
 ///   finished) - the zone shows "Watering…" until the Pi reports the zone
 ///   valve off, the run time is up, or a `stop_all` is ACKed. `rejected` /
 ///   `failed` / `expired` are shown as a warning, never as watering.
+/// * `refill_tank` (P2, 1-300 s) works the same way: ACK `done` = P2
+///   **started** ("Refilling…" until P2 is reported off after the ACK, the
+///   time is up, or a `stop_all` is ACKed).
 ///
 /// Not supported from the app yet (shown as an info notification, nothing is
 /// sent): add/remove zone, thresholds, auto mode - the Pi owns those rules.
@@ -119,6 +123,13 @@ class ApiIrrigationService extends IrrigationService {
 
   /// zoneId -> (message, shown until) after a rejected/failed command.
   final Map<String, ({String text, DateTime until})> _problems = {};
+
+  /// Manual refill (`refill_tank`): label while in flight, when the refill
+  /// ends (set on a `done` ACK) / when it was ACKed, and the last problem.
+  String? _refillSending;
+  DateTime? _refillUntil;
+  DateTime? _refillAckedAt;
+  ({String text, DateTime until})? _refillProblem;
 
   @override
   bool get autoMode => _autoMode;
@@ -231,6 +242,7 @@ class ApiIrrigationService extends IrrigationService {
           .map((a) => ActuatorState.fromJson(a as Map<String, dynamic>))
           .toList();
       _applyRunEnded();
+      _applyRefillEnded();
       _applyDevices(results[2] as List);
       _serverNotifications = _parseNotifications(results[3] as List);
       _applyDashboard(dashboard);
@@ -412,6 +424,103 @@ class ApiIrrigationService extends IrrigationService {
     return null;
   }
 
+  // ── Refill (P2) ──────────────────────────────────────────────────────────
+
+  ActuatorState? get _p2 {
+    for (final a in _actuators) {
+      if (a.id == 'P2') return a;
+    }
+    return null;
+  }
+
+  /// Refilling = the Pi reports P2 on, OR it ACKed a `refill_tank` as `done`
+  /// (P2 started) and the refill time is not up yet.
+  bool get _isRefilling {
+    if (_p2?.isOn == true) return true;
+    final until = _refillUntil;
+    return until != null && _clock().isBefore(until);
+  }
+
+  /// A "P2 off" report newer than the ACK = the refill ended (tank full,
+  /// level lost, stop...).
+  void _applyRefillEnded() {
+    final acked = _refillAckedAt;
+    final at = _p2?.reportedAt;
+    if (acked != null &&
+        _p2?.isOn == false &&
+        at != null &&
+        at.isAfter(acked)) {
+      _refillUntil = null;
+      _refillAckedAt = null;
+    }
+  }
+
+  @override
+  TankRefillStatus get refillStatus {
+    if (_refillSending != null) {
+      return TankRefillStatus(label: _refillSending, busy: true);
+    }
+    if (_isRefilling) {
+      return const TankRefillStatus(label: 'Refilling…', busy: true);
+    }
+    final p = _refillProblem;
+    if (p != null && _clock().isBefore(p.until)) {
+      return TankRefillStatus(label: p.text, warning: true);
+    }
+    return TankRefillStatus.idle;
+  }
+
+  /// Queue `refill_tank` and follow it until the Pi ACKs. Never throws.
+  @override
+  Future<void> refillTank({int durationS = 60}) async {
+    if (_refillSending != null || _isRefilling || _stopping) return;
+    final run = durationS.clamp(1, IrrigationService.maxRefillSeconds);
+    _refillProblem = null;
+    _refillSending = 'Sending…';
+    _notify();
+    try {
+      final cmd = await _postCommand('refill_tank', {'duration_s': run});
+      _refillSending = 'Queued…';
+      _notify();
+      final done = await _follow(cmd);
+      switch (done?['status']) {
+        case 'done':
+          // ACK done = P2 STARTED, not finished.
+          final acked = _fromEpoch(done!['acked_at']) ?? _clock();
+          _refillAckedAt = acked;
+          _refillUntil = acked.add(Duration(seconds: run));
+          _addLocal('Refilling tank', 'The Pi started P2 for up to $run s.',
+              isInfo: true);
+          break;
+        case null:
+          _refillWarning('No answer from the Pi', 'Lost track of the command.');
+          break;
+        case 'expired':
+          _refillWarning('Pi did not pick it up',
+              'The command expired before the Pi took it.');
+          break;
+        default:
+          final why = (done!['result_detail'] as String?) ?? '';
+          _refillWarning(
+              '${_cap(done['status'])}${why.isEmpty ? '' : ': $why'}',
+              'The Pi ${done['status']} the refill${why.isEmpty ? '' : ' ($why)'}.');
+      }
+    } on ApiException catch (e) {
+      _refillWarning(e.message, e.message);
+    } finally {
+      _refillSending = null;
+      _notify();
+    }
+  }
+
+  void _refillWarning(String label, String body) {
+    _refillProblem = (
+      text: label,
+      until: _clock().add(const Duration(seconds: 20)),
+    );
+    _addLocal('Refill did not start', body, isWarning: true);
+  }
+
   // ── Commands ─────────────────────────────────────────────────────────────
 
   /// Tap on a zone's pump button: watering -> `stop_all`, otherwise
@@ -491,6 +600,8 @@ class ApiIrrigationService extends IrrigationService {
         case 'done':
           _runUntil.clear();
           _ackedAt.clear();
+          _refillUntil = null;
+          _refillAckedAt = null;
           _addLocal('Stopped', 'The Pi stopped all watering.', isInfo: true);
           break;
         case null:

@@ -274,6 +274,26 @@ def t_stop_all(folder):
     assert c.last_run_end.get("1") is None
 
 
+def t_refill_tank(folder):
+    # refill_tank through the poller: ACK done = P2 started; a second request while it runs is
+    # done (already running); over the cap rejected; P2 off after duration_s; one ACK each.
+    plan = {1: cmd(1, "refill_tank", duration_s=20), 3: cmd(2, "refill_tank", duration_s=20),
+            4: cmd(3, "refill_tank", duration_s=301), 40: cmd(4, "set_actuator", actuator="P2", on=True, duration_s=30),
+            42: cmd(5, "refill_tank", duration_s=20)}
+    clock, c, mega, world, storage, cloud = drive(folder, plan, 50, tanks={"water": 50.0, "fert": 60.0},
+                                                  speed=1.0, **DRY_NONE)
+    a = acks(cloud)
+    assert a[1][1] == "done" and "refill started" in a[1][2], a
+    assert a[2][1] == "done" and "already running" in a[2][2], a
+    assert a[3][1] == "rejected" and "refill cap" in a[3][2], a
+    assert a[5][1] == "rejected" and "set_actuator" in a[5][2], a
+    assert all(len([x for x in cloud.acks if x[0] == i]) == 1 for i in a), cloud.acks
+    t = [(t, x) for t, x in sets(mega) if x.startswith("P2")]
+    assert [x for _, x in t][:2] == ["P2 1", "P2 0"], t
+    assert 19.0 <= t[1][0] - t[0][0] <= 21.5, t
+    assert any("manual refill time up (20 s)" in e for e in events(storage))
+
+
 def t_set_actuator(folder):
     plan = {1: cmd(1, "set_actuator", actuator="SV3", on=True, duration_s=10),
             2: cmd(2, "set_actuator", actuator="SV4", on=True, duration_s=10),
@@ -485,6 +505,7 @@ TESTS = [
     ("water_zone: tank empty / rain / lockout still decide", t_water_zone_interlocks_still_decide),
     ("Commanded run ignores wet soil but not the no-flow stop", t_manual_run_ignores_wet_but_not_noflow),
     ("stop_all: safe order, no soak, idempotent", t_stop_all),
+    ("refill_tank: P2 for duration_s, ACK done = started, cap / busy refused", t_refill_tank),
     ("set_actuator: timed manual outputs, P1/MV1/unknown refused", t_set_actuator),
     ("set_actuator: hard interlock (SV1+SV2) refused", t_set_actuator_interlock),
     ("reset_lockout + commands during lockout", t_reset_lockout),

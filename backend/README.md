@@ -1,4 +1,4 @@
-# Rayye Irrigation Backend v0.4.0-alpha.4 (Simulation, Azure-ready scaffold)
+# Rayye Irrigation Backend v0.4.0-alpha.5 (Simulation, Azure-ready scaffold)
 
 > **Alpha.** Builds on v0.3.1 and adds device registration for the Raspberry Pi edge controller and BLE ESP32 nodes. See `docs/IMPLEMENTATION_STATUS.md`. Sections below that mention v0.3.1 describe the inherited baseline.
 

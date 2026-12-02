@@ -15,6 +15,8 @@ class _FakeApi {
   // Mutable server state.
   String sv3State = 'off';
   double? sv3At;
+  String? p2State;
+  double? p2At;
   List<String> commandStatuses = ['queued', 'delivered', 'done']; // per GET
   String ackDetail = 'run started';
   int postStatus = 201;
@@ -85,6 +87,15 @@ class _FakeApi {
           'enabled': true,
           'state': null,
           'state_at': null,
+        },
+        {
+          'id': 'P2',
+          'kind': 'pump',
+          'role': 'well pump',
+          'zone_id': null,
+          'enabled': true,
+          'state': p2State,
+          'state_at': p2At,
         },
       ]);
     }
@@ -180,7 +191,7 @@ void main() {
     expect(svc.systemStatus.totalIrrigationsToday, 3); // slow cycle on #0
     expect(svc.systemStatus.waterUsedTodayLiters, 12.5);
     expect(svc.zones[0].moistureHistory, [38.0, 40.0]); // oldest first
-    expect(svc.actuators.map((a) => a.id), ['SV3', 'P1']);
+    expect(svc.actuators.map((a) => a.id), ['SV3', 'P1', 'P2']);
     expect(svc.actuators[0].isOn, isFalse);
     expect(svc.actuators[1].isOn, isNull); // never reported
     expect(svc.notifications.single['title'], 'Low water level');
@@ -361,6 +372,113 @@ void main() {
     svc.clearNotifications();
     await svc.refresh();
     expect(svc.notifications, isEmpty);
+  });
+
+  group('refill_tank', () {
+    test('body is right; ACK done shows "Refilling…" (P2 started)', () async {
+      await svc.refresh();
+      final labels = <String?>[];
+      svc.addListener(() => labels.add(svc.refillStatus.label));
+      expect(svc.refillStatus.label, isNull);
+
+      await svc.refillTank(durationS: 120);
+
+      final post = api.posts().single;
+      expect(jsonDecode(post.body), {
+        'device_id': 'rayyeport',
+        'type': 'refill_tank',
+        'args': {'duration_s': 120},
+        'ttl_s': 120,
+      });
+      expect(labels, containsAllInOrder(['Sending…', 'Queued…']));
+      expect(svc.refillStatus.label, 'Refilling…');
+      expect(svc.refillStatus.busy, isTrue);
+      expect(svc.refillStatus.warning, isFalse);
+      expect(svc.notifications.first['title'], 'Refilling tank');
+      expect(svc.notifications.first['isInfo'], isTrue);
+      // Refilling is not watering.
+      expect(svc.zones.every((z) => !z.pumpActive), isTrue);
+    });
+
+    test('duration is capped at 300 s', () async {
+      await svc.refresh();
+      await svc.refillTank(durationS: 900);
+      expect((jsonDecode(api.posts().single.body) as Map)['args'],
+          {'duration_s': 300});
+    });
+
+    test('ends when the Pi reports P2 off after the ACK, not before',
+        () async {
+      await svc.refresh();
+      await svc.refillTank(durationS: 300);
+      api.p2State = 'off';
+      api.p2At = api.nowEpoch - 5; // stale report from before the ACK
+      await svc.refresh();
+      expect(svc.refillStatus.label, 'Refilling…');
+
+      api.now = api.now.add(const Duration(seconds: 30));
+      api.p2At = api.nowEpoch; // tank full / stopped
+      await svc.refresh();
+      expect(svc.refillStatus.label, isNull);
+      expect(svc.refillStatus.busy, isFalse);
+    });
+
+    test('optimistic state times out after duration_s', () async {
+      await svc.refresh();
+      await svc.refillTank(durationS: 30);
+      api.now = api.now.add(const Duration(seconds: 31));
+      await svc.refresh();
+      expect(svc.refillStatus.busy, isFalse);
+    });
+
+    test('P2 reported on counts as refilling', () async {
+      api.p2State = 'on';
+      api.p2At = api.nowEpoch;
+      await svc.refresh();
+      expect(svc.refillStatus.label, 'Refilling…');
+    });
+
+    test('rejected ACK is a warning, never "Refilling…"', () async {
+      api.commandStatuses = ['delivered', 'rejected'];
+      api.ackDetail = 'zone run active';
+      await svc.refresh();
+      await svc.refillTank();
+      expect(svc.refillStatus.label, 'Rejected: zone run active');
+      expect(svc.refillStatus.warning, isTrue);
+      expect(svc.refillStatus.busy, isFalse);
+      expect(svc.notifications.first['isWarning'], isTrue);
+      expect(svc.notifications.first['body'], contains('zone run active'));
+    });
+
+    test('expired command is a warning', () async {
+      api.commandStatuses = ['queued', 'expired'];
+      await svc.refresh();
+      await svc.refillTank();
+      expect(svc.refillStatus.label, 'Pi did not pick it up');
+      expect(svc.refillStatus.warning, isTrue);
+    });
+
+    test('cloud error on POST is a warning', () async {
+      api.postStatus = 409;
+      await svc.refresh();
+      await svc.refillTank();
+      expect(svc.refillStatus.warning, isTrue);
+      expect(svc.refillStatus.label, isNotNull);
+    });
+
+    test('two quick taps queue only one command', () async {
+      await svc.refresh();
+      await Future.wait([svc.refillTank(), svc.refillTank()]);
+      expect(api.posts(), hasLength(1));
+    });
+
+    test('stop_all done clears the optimistic refill', () async {
+      await svc.refresh();
+      await svc.refillTank(durationS: 300);
+      api.commandStatuses = ['done'];
+      await svc.stopAll();
+      expect(svc.refillStatus.busy, isFalse);
+    });
   });
 
   group('backend selection', () {
