@@ -44,8 +44,10 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
+      # Only tests/: tools/ holds manual scripts (e.g. refill_test.py) that need a live
+      # tunnel and a Firebase token, and must never be collected in CI.
       - name: Run pytest
-        run: python -m pytest -v -p no:cacheprovider
+        run: python -m pytest tests -v -p no:cacheprovider
 
   edge:
     name: Edge (check_main, check_cloud, check_ble, check_service)
