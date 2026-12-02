@@ -2,7 +2,7 @@
 
 A plain-language tour of the whole system, for explaining it out loud. Every claim
 below was checked against the code on 2026-12-02 (firmware 0.3.0 / PROTO=2, edge
-`main.py`, backend 0.4.0-alpha.4, ESP32 node fw 0.1.0). Each section ends with
+`main.py` with `--bench` and `refill_tank`, backend 0.4.0-alpha.5, ESP32 node fw 0.1.0). Each section ends with
 **"Open:"** – the file and function to show if an examiner asks "where is that?".
 
 Numbers marked *placeholder* are working values that still need confirming on the real
@@ -89,8 +89,11 @@ the default is the simulated service.
   An empty allowlist refuses everyone (fail closed) – anyone can sign up in the app, and
   these routes move water. Bad token → 401, valid but not listed → 403.
 - `CommandIn` validates the body: type is one of `water_zone`, `stop_all`,
-  `set_actuator`, `reset_lockout`; `duration_s` 1–600 (`MAX_RUN_S = 600`, same as the
-  Pi's limit); `ttl_s` 10–600, default 120.
+  `set_actuator`, `reset_lockout`, `refill_tank`; `duration_s` 1–600 for runs
+  (`MAX_RUN_S = 600`, same as the Pi's limit) and 1–300 for `refill_tank`
+  (`MAX_REFILL_S = 300`, same as the Pi's refill cap); `ttl_s` 10–600, default 120.
+  For `set_actuator` and `refill_tank` the actuator (P2 for a refill) must exist and be
+  enabled in the registry (else 422 / 409).
 - `command_create()` checks the device is a registered `raspberry-pi` and the zone
   exists, then inserts the row as `queued` with `expires_at = now + ttl_s`.
 
@@ -215,8 +218,13 @@ Everything happens in `Controller.tick()` (every 0.2 s):
 **No-flow detection** (`_track_flow`, `_no_flow`): flow is computed from the Mega's
 `FLOW` pulse counter (450 pulses/L, *placeholder*) over a 5 s window. If P1 has been on
 for more than `flow_grace_s` 8 s and flow < 0.5 L/min → lockout ("dry-running pump?").
-Note: `main()` turns `flow_check` **off** when driving a real Mega (`--port`) or the C++
-simulator, because the simulated water does not move the real flow meter yet.
+The check is **on by default, including with a real Mega** (`--port`). `main()` turns
+`flow_check` off only for `--bench` (a **dry** bench test with LEDs or empty pipes), or
+for `--mega-sim` without `--port` (the C++ simulator has no flow model). When it is off,
+the controller logs a warning event ("NO-FLOW (DRY-PUMP) CHECK IS OFF … never use this
+with water in the system"), and the start-up banner prints whether the check is ON or OFF.
+Under systemd, `--bench` goes in `RAYYE_ARGS` and must be removed before water goes in
+(`edge/deploy/edge.service.env.example`).
 
 **Mega link handling**: `MegaLink.connect()`/`handshake()` waits for `EVT BOOT`, sends
 `VERSION` and **refuses any Mega whose PROTO ≠ 2** (`ProtocolMismatch` → no outputs are
@@ -290,7 +298,7 @@ again.
 (`controller_lockout`), logs a critical event with `alert: actuator_failure` (so the
 cloud raises a notification), stops any run, and sends `ALLOFF`, so the Mega shuts down in
 the safe order. While locked out: reconcile sends no ON, `_inhibit()` blocks every run,
-manual outputs are dropped, the P2 refill is blocked, and `water_zone`/`set_actuator`
+manual outputs are dropped, the P2 refill is blocked, and `water_zone`/`set_actuator`/`refill_tank`
 commands are rejected.
 
 **How it is cleared:** only by the cloud `reset_lockout` command (`execute_command`) or by
@@ -333,6 +341,31 @@ and no `--port`), because every simulated run starts from a fresh simulated plan
   starting at ~16 % would otherwise cut the refill short and drain the tank again.
 - `_decide` also forces P2 OFF during a lockout or a `stopping` phase.
 
+### Manual refill – the `refill_tank` command
+The app's tank screen ("Refill tank", `TankScreen` → `refillTank()`) sends `refill_tank`
+with `duration_s` 1–300 s. On the Pi, `_cmd_refill_tank()` **rejects** it when: the
+duration is missing or above the 300 s cap; auto refill is turned off (`--no-refill`);
+there is a lockout, a PROTO mismatch, the Mega link is down or the Mega is mid-shutdown;
+P2 is latched by the Mega's max-ON cap; a zone run is in progress; P2 is on as a manual
+`set_actuator` output; P2 is in its post-cap rest ("well dry?"); there is no water-tank
+reading; the tank is already ≥ 90 %; or the interlocks forbid P2. If a refill is already
+running, it ACKs `done` ("already running").
+
+Otherwise it starts the **same `RefillLogic` state** the automatic refill uses, so every
+automatic stop rule still applies: 90 % full, missing level, zone run, lockout, and the
+300 s cap followed by the 600 s rest. The commanded duration is an extra stop
+("manual refill time up"). A duration of exactly 300 s is left to the cap itself, so the
+cooldown rest also applies. As with `water_zone`, ACK `done` means **P2 started**, not
+that the tank is full.
+
+### `stop_all` hold-off
+`_cmd_stop_all()` stops the zone run, any manual outputs **and any running refill**
+(automatic or manual). It then **holds the automatic refill off** for one `cooldown_s`
+(600 s), so P2 doesn't start again by itself right after the user pressed stop
+(`refill_wanted` blocks it: "held after cloud stop_all (… s left)"). The hold is set on
+every `stop_all`, even when nothing was running. A manual `refill_tank` is **still
+accepted** during the hold – the user asked for it explicitly.
+
 **Why start at 25 %:** it is the same level the tank-empty rule needs to be exceeded
 before P1 may use the tank again. So a refill always lifts an "empty" tank back into the
 usable range instead of stopping inside the 15–25 % band.
@@ -341,7 +374,10 @@ Turn it off with `--no-refill`, or change it in the `refill` block of `data/ble_
 
 **Open:** [edge/edge/tank_rules.py](../edge/edge/tank_rules.py) – `TankRule`, `TankGuard.update`,
 `TankGuard.reason`, `RefillRule`, `RefillLogic.wanted`; [edge/edge/main.py](../edge/edge/main.py) –
-`tank_empty`, `refill_wanted`, `_decide`.
+`tank_empty`, `refill_wanted`, `_decide`, `_cmd_refill_tank`, `_cmd_stop_all`;
+[backend/app/control.py](../backend/app/control.py) – `RefillTankArgs`, `MAX_REFILL_S`;
+[app/lib/screens/tank_screen.dart](../app/lib/screens/tank_screen.dart) – `TankScreen`;
+[api_irrigation_service.dart](../app/lib/services/irrigation/api_irrigation_service.dart) – `refillTank`.
 
 ---
 
@@ -465,8 +501,11 @@ stops).
   for the Pi).
 - Not yet: edge on the Pi under systemd, ESP32 nodes flashed, real MV1, flow meter
   calibration.
-- `edge/edge/safety.py` (`SafetyController`) is an older simulation-only controller. It
-  is not used by `edge.main` – only by `tests/check_safety.py`.
+- The old simulation-only `edge/edge/safety.py` (`SafetyController`) and its test
+  `tests/check_safety.py` have been removed. All safety logic is now in `edge/edge/main.py`,
+  `interlocks.py` and `tank_rules.py`, plus the Mega firmware.
+- The no-flow (dry-pump) check is ON with a real Mega. Only a dry bench test uses
+  `--bench` to turn it off.
 
 ---
 
@@ -541,6 +580,16 @@ stops).
     simple. Raw values mean you can recalibrate on the Pi without reflashing. The sequence
     number lets the Pi tell a new reading from a repeated advert of a hung node. Stale
     data (> 60 s) counts as missing, which is the safe side.
+
+**Bonus – "can the user refill the tank by hand, and what does Stop do to the refill?"**
+`refill_tank` (1–300 s) starts P2 through the same refill logic, so it still stops at 90 %,
+at the 300 s cap, on a missing level or a zone run, and is refused during a run or a
+lockout. `stop_all` stops any refill and holds the *automatic* refill off for 600 s. A
+manual `refill_tank` is still allowed during that hold.
+
+**Bonus – "what if you forget the dry-pump check is off?"** It is on by default, even
+with a real Mega. Only `--bench` turns it off, and then the controller logs a warning event
+and the start-up banner says "OFF".
 
 **Bonus – "how do you know the Pi and Mega agree on the protocol?"** The Mega reports
 `PROTO=2` in `EVT BOOT` and `VERSION`. The Pi refuses to drive outputs on any other
