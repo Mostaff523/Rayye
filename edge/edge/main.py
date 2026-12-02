@@ -29,8 +29,9 @@ Run in simulation (no hardware):
     python -m edge.main --duration 120 --speed 30
     python -m edge.main --scenario noflow
     python -m edge.main --source fert
-Real Mega (LED bench) with simulated sensors + MV1:
-    python -m edge.main --port COM5
+Real Mega with simulated sensors + MV1:
+    python -m edge.main --port COM5            # no-flow (dry-pump) check ON
+    python -m edge.main --port COM5 --bench    # DRY bench test only (LEDs / no water): check OFF
 ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
     python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json]
 P2 auto refill (water tank <= 25 % -> 90 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
@@ -1070,7 +1071,9 @@ def main(argv=None):
                         help="which tank feeds P1: water (SV1), fert (SV2), or schedule (--fert-hours)")
     parser.add_argument("--fert-hours", default="",
                         help="schedule mode: comma list of local hours using fertigation, e.g. 6,18")
-    parser.add_argument("--port", help="drive a REAL Mega on this serial port (bench test)")
+    parser.add_argument("--port", help="drive a REAL Mega on this serial port (no-flow check ON)")
+    parser.add_argument("--bench", action="store_true",
+                        help="DRY bench test only (LEDs / empty pipes): turn OFF the no-flow (dry-pump) check")
     parser.add_argument("--mega-sim", help="path to the compiled C++ firmware simulator (host_test/mega_sim)")
     parser.add_argument("--db", help="SQLite file (default: data/sim.db in simulation)")
     parser.add_argument("--reset-lockout", action="store_true", help="clear a stored lockout and start")
@@ -1103,9 +1106,13 @@ def main(argv=None):
         settings.fert_hours = tuple(int(h) for h in args.fert_hours.split(",") if h.strip())
     else:
         settings.source = args.source
-    if args.port or args.mega_sim:
-        # The C++ simulator / real board have no idea about our simulated water: FLOW stays 0.
-        settings.flow_check = False
+    no_flow_off = None                        # why the no-flow (dry-pump) check is off, if it is
+    if args.bench:
+        no_flow_off = "--bench"
+    elif args.mega_sim and not args.port:
+        # The C++ simulator has no idea about our simulated water: FLOW stays 0.
+        no_flow_off = "--mega-sim has no flow model"
+    settings.flow_check = no_flow_off is None
     db = Path(args.db) if args.db else BASE_DIR / "data" / "sim.db"
     storage = Storage(db)
 
@@ -1127,6 +1134,9 @@ def main(argv=None):
         scanner = BleakNodeScanner(cache, adapter=args.ble_adapter or cfg.adapter).start()
     startup_lockout(controller, reset_requested=args.reset_lockout,
                     simulation_mode=Config.SIMULATION_MODE, real_port=args.port)
+    if no_flow_off:
+        controller.event("warning", f"NO-FLOW (DRY-PUMP) CHECK IS OFF ({no_flow_off}): P1 will NOT be "
+                                    "stopped if no water flows - never use this with water in the system")
 
     if transport is not None and args.scenario not in ("normal", "stall", "tankempty", "rain"):
         parser.error(f"scenario '{args.scenario}' needs the built-in Python Mega simulator")
@@ -1146,6 +1156,9 @@ def main(argv=None):
     print("P2 auto refill: " + (f"ON at <= {f.start_at_pct:g}% -> {f.stop_at_pct:g}%, max {f.max_run_s:g} s per refill"
                                  + ("" if f.allow_during_zone_run else ", not during a zone run")
                                  if f.enabled else "OFF (--no-refill)"))
+    print("No-flow (dry-pump) check: "
+          + (f"OFF ({no_flow_off})" if no_flow_off else
+             f"ON (< {settings.min_flow_lpm:g} L/min, {settings.flow_grace_s:g} s after pump start -> lockout)"))
 
     def on_signal(*_):
         controller.stop()

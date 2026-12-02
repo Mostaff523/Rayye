@@ -17,6 +17,9 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
 > command or, by hand, `sudo systemctl stop rayye-edge` then one run with `--reset-lockout`
 > (step 6 command + `RAYYE_ARGS=--reset-lockout` for that run only), then `start` again.
 > MV1 is still simulated: run with no water in the pipes (bench / soak test).
+> **No-flow (dry-pump) check is ON** with a real Mega port: on a dry bench the first pump run
+> locks out ("no flow"). For a dry bench / soak test add `--bench` to `RAYYE_ARGS`, and
+> **remove it before any water goes in**.
 > **P2 auto refill is ON** (water tank ≤ 25 % → 90 %, max 300 s per refill, never during a
 > zone run); add `--no-refill` to `RAYYE_ARGS` to keep P2 off on the bench.
 
@@ -45,7 +48,7 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
    ls -l /dev/serial/by-id/
    ```
 5. **Create the settings file** and set `RAYYE_PORT` to the by-id path (or keep `/dev/ttyACM0`).
-   Start with `RAYYE_CLOUD=off` and empty `RAYYE_ARGS`.
+   Start with `RAYYE_CLOUD=off` and, while the pipes are dry, `RAYYE_ARGS=--bench`.
    ```
    cp ~/rayye/deploy/edge.service.env.example ~/rayye/edge.service.env
    nano ~/rayye/edge.service.env
@@ -96,6 +99,7 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
 | change settings | edit `~/rayye/edge.service.env`, then `sudo systemctl restart rayye-edge` |
 | BLE sensors | `RAYYE_ARGS=--sensors ble` |
 | P2 auto refill off | add `--no-refill` to `RAYYE_ARGS` |
+| dry bench test (no-flow check off) | add `--bench` to `RAYYE_ARGS`; remove it before water goes in |
 | clear a lockout | cloud `reset_lockout` command, or stop + one hand run with `RAYYE_ARGS=--reset-lockout` |
 | after copying new code | `sudo systemctl restart rayye-edge` |
 | after editing a unit file | `sudo cp … /etc/systemd/system/ && sudo systemctl daemon-reload` |

@@ -55,6 +55,14 @@ def t_cloud(base):
     fails({"RAYYE_CLOUD": "yes"}, base, "must be off or alpha")
 
 
+def t_bench_flag(base):
+    # The no-flow check is only turned off if the env file asks for it.
+    argv, _, _ = build({"RAYYE_PORT": "/dev/ttyACM0"}, base)
+    assert "--bench" not in argv, argv
+    argv, _, _ = build({"RAYYE_PORT": "/dev/ttyACM0", "RAYYE_ARGS": "--bench"}, base)
+    assert argv[:2] == ["--port", "/dev/ttyACM0"] and argv[-1] == "--bench", argv
+
+
 def t_bad_settings(base):
     fails({"RAYYE_PORT": "  "}, base, "RAYYE_PORT is empty")
     for flag in ("--port COM3", "--db=x.db", "--cloud", "--duration 5", "--scenario noflow", "--mega-sim x"):
@@ -128,6 +136,7 @@ def t_unit_files(base):
 TESTS = [
     ("Defaults, sim port, extra flags", t_defaults),
     ("Cloud: alpha token from file, production refused", t_cloud),
+    ("--bench only via RAYYE_ARGS (off by default)", t_bench_flag),
     ("Bad settings -> config error (exit 2, no restart)", t_bad_settings),
     ("main(): env before edge.main, SIMULATION_MODE forced, quiet status", t_main_wiring),
     ("Unit files + example env", t_unit_files),

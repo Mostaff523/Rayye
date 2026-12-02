@@ -568,6 +568,81 @@ def t_lockout_persists_main(folder):
         m.SerialTransport = real_serial
 
 
+def run_main_dry(folder, argv):
+    """edge.main.main(argv) in virtual time with a DRY Mega (FLOW stays 0) behind --port / --mega-sim.
+    Returns (controller, mega, stdout, warnings logged by rayye.main)."""
+    import contextlib
+    import io
+    import edge.main as m
+
+    clock = FakeClock()
+    dry_mega = SimulatedMega(clock)
+    seen, warnings = {}, []
+
+    def build(*args, **kwargs):
+        controller, sim_mega, world = build_simulation(*args, mv1_travel_s=0, mv1_async=False, **kwargs)
+        seen["controller"] = controller
+        return controller, sim_mega, world
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            if record.levelno >= logging.WARNING:
+                warnings.append(record.getMessage())
+
+    patches = {"RealClock": clock, "SerialTransport": lambda port: dry_mega,
+               "ProcessTransport": lambda path: dry_mega, "build_simulation": build}
+    real = {name: getattr(m, name) for name in patches}
+    handler, logger = Capture(), logging.getLogger("rayye.main")
+    disabled = logging.root.manager.disable
+    out = io.StringIO()
+    try:
+        for name, value in patches.items():
+            setattr(m, name, value)
+        logger.addHandler(handler)
+        logger.setLevel(logging.WARNING)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            # --speed 1: the dry soil stays dry for the whole run
+            assert m.main(argv + ["--db", str(Path(folder) / "dry.db"), "--speed", "1",
+                                  "--duration", "40"]) == 0
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(logging.NOTSET)
+        logging.disable(disabled)
+        for name, value in real.items():
+            setattr(m, name, value)
+    return seen["controller"], dry_mega, out.getvalue(), warnings
+
+
+def t_port_noflow_on(folder):
+    # Real Mega port, no extra flag: the check is ON, so a dry pump locks out and stays locked.
+    c, mega, out, warnings = run_main_dry(folder, ["--port", "COM99"])
+    assert c.s.flow_check is True
+    assert "No-flow (dry-pump) check: ON" in out, out
+    assert not any("CHECK IS OFF" in w for w in warnings), warnings
+    assert "P1 1" in names(mega), "the pump was started"
+    assert c.lockout and "no flow" in c.lockout, c.lockout
+    assert not mega.any_on
+    assert "no flow" in Storage(Path(folder) / "dry.db").get_setting("controller_lockout")
+
+
+def t_port_bench(folder):
+    # --port --bench: check OFF with a clear warning (log + stored event); dry run is not locked out.
+    c, mega, out, warnings = run_main_dry(folder, ["--port", "COM99", "--bench"])
+    assert c.s.flow_check is False
+    assert "No-flow (dry-pump) check: OFF (--bench)" in out, out
+    assert any("NO-FLOW (DRY-PUMP) CHECK IS OFF (--bench)" in w for w in warnings), warnings
+    assert any("CHECK IS OFF" in e for e in events(Storage(Path(folder) / "dry.db")))
+    assert "P1 1" in names(mega), "the pump was started"
+    assert c.lockout is None, c.lockout
+
+
+def t_mega_sim_noflow_off(folder):
+    # The C++ simulator has no flow model: the check stays off there, and says so.
+    c, mega, out, warnings = run_main_dry(folder, ["--mega-sim", "unused"])
+    assert c.s.flow_check is False and c.lockout is None, c.lockout
+    assert any("CHECK IS OFF (--mega-sim" in w for w in warnings), warnings
+
+
 # --------------------------------------------------------------------------- faults
 def t_interlock_breach(folder):
     clock, c, mega, world, storage = make(folder)
@@ -775,6 +850,9 @@ TESTS = [
     ("Lockout kept through main() with --port, cleared in a sim run", t_lockout_persists_main),
     ("Stuck SV2 relay: both sources open -> P1 off + lockout", t_interlock_breach),
     ("No flow -> lockout", t_noflow),
+    ("main() --port: no-flow check ON, dry pump -> lockout", t_port_noflow_on),
+    ("main() --port --bench: check OFF + warning, no lockout", t_port_bench),
+    ("main() --mega-sim: check OFF + warning (no flow model)", t_mega_sim_noflow_off),
     ("Mega reboot mid-run -> reconnect, zone restarts", t_reboot),
     ("Mega brown-out loop -> lockout after 3", t_reboot_loop),
     ("Pi stalls 4 s -> Mega watchdog, restore", t_stall),
