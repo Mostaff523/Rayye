@@ -11,7 +11,13 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   (UID allowlist, fail closed). Cloud `tick()` stays monitoring-only. 79/79 tests pass.
   **Deployed 2026-12-02:** `rayye-alpha` now runs `rayye-api:0.4.0-alpha.5` (same volume, token and `RAYYE_*` env); `/health` OK;
   P2 is `enabled` in the alpha actuator registry. Rollback: image `rayye-api:0.4.0-alpha.4` is still on the VM; build source in
-  `~/rayye-build-alpha5`. `refill_tank` not yet run end to end.
+  `~/rayye-build-alpha5`. **`refill_tank` test on alpha, 2026-12-02** (laptop edge, simulation; queued by script, not the app).
+  - Verified: command accepted by alpha; ACK `done` ("refill started: P2 for up to 60 s (stops at 90%)"); P2 on, then off after
+    22.8 s (water 67 % -> 90 %); stop reason "water tank full (90% >= 90%)"; refused during a zone run ("zone 2 run in progress
+    (running); no refill during a run") and with the tank full ("water tank already full (90% >= 90%)"), both ACK `rejected`.
+  - Not verified on alpha: the app button on a phone; `stop_all` during a refill; the automatic 25 % trigger. Also not run:
+    the 300 s cap, a real Pi / real pump.
+  - Tools: `backend/tools/refill_test.py`, `check_refill.py`, `check_p2.py`.
   Earlier, 2026-12-01: VM alpha container `rayye-alpha` (127.0.0.1:8001) ran `rayye-api:0.4.0-alpha.4`
   (same volume `rayye-alpha-data` + token; `RAYYE_FIREBASE_PROJECT_ID=rayye-4de2f`; UID allowlist from `~/rayye-alpha.uids`);
   `/health` OK. Rollback: image `rayye-api:0.4.0-alpha.2` is still on the VM; build source left in `~/rayye-build-alpha4` on the VM.
@@ -57,7 +63,7 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   Automatic runs wait for it; a cloud water_zone or stop_all stops it. `stop_all` also stops an AUTOMATIC refill and
   holds the automatic refill off for cooldown_s (600 s); a refill_tank command is still accepted during that hold
   (decided 2026-12-02). check_main 38/38, check_cloud 25/25,
-  check_ble 18/18, check_service 5/5 (all re-run in main 2026-12-02). Next: app -> alpha -> laptop edge refill, end to end.
+  check_ble 18/18, check_service 5/5 (all re-run in main 2026-12-02). alpha -> laptop edge refill verified (script); next: from the app.
 - **Edge BLE reader (2026-12-01/02):** opt-in `python -m edge.main --sensors ble [--ble soil,tanks|soil|tanks]
   [--ble-config F] [--ble-adapter hci0]`; default stays `--sensors sim` (today's commands unchanged). Raw node values ->
   % with the calibration in `edge/edge/ble_config.py`, overridable by `data/ble_nodes.json` (see
@@ -144,8 +150,8 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
 - Confirm **P2** = submersible pump in the simulated well, refilling the water tank (assumption), and the
   placeholder refill numbers: stop at 90 %, 300 s cap (+ 600 s rest), no overlap with a zone run (start at <= 25 % and
   the tank thresholds 15 % / 25 % / 60 s are decided – DECISIONS.md 2026-12-02).
-- Manual refill command `refill_tank` (app -> cloud -> Pi): backend + app + edge done, alpha.5 deployed;
-  run it end to end.
+- Manual refill command `refill_tank` (app -> cloud -> Pi): backend + app + edge done, alpha.5 deployed,
+  alpha -> edge verified; still to test from the app.
 - **Fertigation trigger** (when to use SV2 instead of SV1). For now manual (`--source fert`) or by
   hour (`--source schedule --fert-hours 6,18`); hook `select_source()`.
 - **Further interlocks** beyond the 4 hard ones in HARDWARE.md (e.g. P2 vs water-tank level).
