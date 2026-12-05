@@ -1,6 +1,6 @@
 # Rayye – Status
 
-_Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch compiles on core 4.0.0; edge BLE reader + tank/refill rules; lockouts persist on real hardware; systemd unit written – none of it run on the Pi / nodes yet)_
+_Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone against alpha incl. the Refill button; no-flow check ON by default with a real Mega; CI workflow; none of it run on the real Pi / nodes yet)_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
@@ -15,7 +15,7 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   - Verified: command accepted by alpha; ACK `done` ("refill started: P2 for up to 60 s (stops at 90%)"); P2 on, then off after
     22.8 s (water 67 % -> 90 %); stop reason "water tank full (90% >= 90%)"; refused during a zone run ("zone 2 run in progress
     (running); no refill during a run") and with the tank full ("water tank already full (90% >= 90%)"), both ACK `rejected`.
-  - Not verified on alpha: the app button on a phone; `stop_all` during a refill; the automatic 25 % trigger. Also not run:
+  - App button on a real phone verified 2026-12-02 ("Refilling…" shown). Not verified on alpha: `stop_all` during a refill; the automatic 25 % trigger. Also not run:
     the 300 s cap, a real Pi / real pump.
   - Tools: `backend/tools/refill_test.py`, `check_refill.py`, `check_p2.py`.
   Earlier, 2026-12-01: VM alpha container `rayye-alpha` (127.0.0.1:8001) ran `rayye-api:0.4.0-alpha.4`
@@ -37,7 +37,7 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   Stops on tank empty, rain, missing sensors, link down; **lockout** (manual reset) on interlock
   breach, no flow, Mega MAXON, MV1 failure, 3 Mega reboots/link losses in 10 min. Hooks for
   the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 auto refill since 2026-12-02, see below).
-  `python -m tests.check_main` 33/33 pass (virtual time; every run also checks that no valve closed
+  `python -m tests.check_main` 41/41 pass (re-run 2026-12-02) (virtual time; every run also checks that no valve closed
   with a pump on or < 1 s after a pump stop); live runs pass against the Python sim and the firmware
   0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: run on the Pi, real sensors (ESP32), real MV1.
 - **Lockouts persist (2026-12-02):** edge.main clears a stored lockout at start only for a simulated run
@@ -62,8 +62,8 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   zone run in progress, P2 on via set_actuator, resting after the cap. Already refilling -> done ("already running").
   Automatic runs wait for it; a cloud water_zone or stop_all stops it. `stop_all` also stops an AUTOMATIC refill and
   holds the automatic refill off for cooldown_s (600 s); a refill_tank command is still accepted during that hold
-  (decided 2026-12-02). check_main 38/38, check_cloud 25/25,
-  check_ble 18/18, check_service 5/5 (all re-run in main 2026-12-02). alpha -> laptop edge refill verified (script); next: from the app.
+  (decided 2026-12-02). check_main 41/41, check_cloud 25/25,
+  check_ble 18/18, check_service 6/6 (all re-run in main 2026-12-02/03). alpha -> laptop edge refill verified (script) and from the app on a real phone ("Refilling…" shown, 2026-12-02).
 - **Edge BLE reader (2026-12-01/02):** opt-in `python -m edge.main --sensors ble [--ble soil,tanks|soil|tanks]
   [--ble-config F] [--ble-adapter hci0]`; default stays `--sensors sim` (today's commands unchanged). Raw node values ->
   % with the calibration in `edge/edge/ble_config.py`, overridable by `data/ble_nodes.json` (see
@@ -77,7 +77,7 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   (token read from `.alpha_token`, production refused), RAYYE_ARGS e.g. `--sensors ble`; forces SIMULATION_MODE=true;
   status line every 60 s). SIGTERM -> safe shutdown; Restart=on-failure (10 s, max 5 in 10 min); exit 2 = config error,
   not retried. `rayye-alpha-tunnel.service` replaces the tmux tunnel. Install guide `edge/deploy/README.md`.
-  `python -m tests.check_service` 5/5; SIGTERM path checked on Linux (WSL), `systemd-analyze verify` clean.
+  `python -m tests.check_service` 6/6; SIGTERM path checked on Linux (WSL), `systemd-analyze verify` clean.
   NOT yet installed on the Pi. MV1 still simulated -> bench / soak runs only.
 - **Edge cloud client (API v0.4, `edge/edge/cloud.py`, 2026-12-01):** with `--cloud`, two threads next to the
   heartbeat: **command poller** (`GET /devices/{id}/commands` every 5 s) and **telemetry uploader**
@@ -120,12 +120,20 @@ _Last updated: 2026-12-02 (backend alpha.5 deployed to alpha; ESP32 node sketch 
   on esp32 core 4.0.0** (data dir `D:\arduino15`; ported to the core 4.0 BLE API, needs core >= 4.0): SOIL 1,094,397 B /
   TANKS 1,089,257 B flash (83 %), no sketch warnings. Not flashed yet. Build: `arduino-cli compile --fqbn esp32:esp32:esp32
   --build-property "compiler.cpp.extra_flags=-DRAYYE_ROLE=ROLE_SOIL -DRAYYE_NODE=1" firmware/esp32/rayye_node`.
-- **App:** Flutter 1.2.0, fully simulated (Random + 4 s timer). Firebase auth works.
-  2026-12-01 (API prep): Supabase, cloud_firestore, firebase_analytics, sqflite, path, path_provider removed; Dart SDK
-  constraint `>=3.4.0 <4.0.0` (builds on Flutter 3.41.5: `flutter analyze` 0 errors/warnings,
-  13/13 tests, debug APK builds). Screens use the abstract `IrrigationService`; `main.dart` provides
-  `SimulatedIrrigationService` – swap in an API implementation there. Next: `ApiIrrigationService`
-  (Firebase ID token → backend).
+- **App (2026-12-02):** Flutter, `ApiIrrigationService` (Firebase ID token on every request) selected with
+  `--dart-define=RAYYE_BACKEND=api`, `RAYYE_API_BASE_URL`, `RAYYE_DEVICE_ID`; default stays the simulated service.
+  **Verified on a real Android phone** against alpha through the laptop tunnel (`adb reverse tcp:8001 tcp:8001`): login session
+  persists, dashboard shows Online with live zones and tank, the Refill button on the tank screen works ("Refilling…").
+  `flutter analyze` clean; `flutter test` 46/46. Remaining screens still to build: actuators, per-zone stop, thresholds,
+  clearing alerts. **Open bug:** a fresh login shows an "Authentication error" dialog although Firebase signed in
+  (`firebase_auth` 4.16.0 vs `firebase_auth_platform_interface` 7.3.0 mismatch). Fix prepared (upgrade to 4.20.0), NOT applied
+  in main; TEMP logging lines are still in `app/lib/services/auth/firebase_auth_provider.dart` and must go before committing `app`.
+- **Safety fix (2026-12-02):** the no-flow (dry-pump) check is ON by default whenever a real Mega is used (`--port`);
+  `--bench` turns it off for dry bench runs only (remove before water goes in). Legacy `safety.py` removed.
+- **CI (2026-12-02):** GitHub Actions `tests.yml` - backend pytest (`pytest tests`, Python 3.12 and 3.14.3), edge checks,
+  Flutter analyze + test (3.41.5). Result of the latest run to be confirmed on the Actions tab.
+- **Docs:** `docs/WALKTHROUGH.md` (viva walkthrough: architecture, command path, interlocks, lockouts, refill, Mega
+  shutdown/watchdog, BLE path, Q&A) matches main as of 2026-12-02.
 - **Repo:** restructured into `app/ backend/ edge/ firmware/ docs/` (2026-11-30).
 
 ## Next tasks

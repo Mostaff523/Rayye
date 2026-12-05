@@ -1,4 +1,5 @@
 import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/foundation.dart' show debugPrint; // TEMP
 import 'package:rayye/firebase_options.dart';
 import 'package:rayye/services/auth/auth_user.dart';
 import 'package:rayye/services/auth/auth_provider.dart';
@@ -78,9 +79,11 @@ class FirebaseAuthProvider implements AuthProvider {
       } else if (e.code == 'wrong-password') {
         throw WrongPasswordAuthException();
       } else {
+        debugPrint('logIn failed (FirebaseAuthException ${e.code}): $e'); // TEMP
         throw GenericAuthException();
       }
-    } catch (_) {
+    } catch (e, s) {
+      debugPrint('logIn failed: ${e.runtimeType}: $e\n$s'); // TEMP
       throw GenericAuthException();
     }
   }
