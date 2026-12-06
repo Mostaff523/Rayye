@@ -45,14 +45,15 @@
 
 ## Cloud API v0.4 (contract, 2026-12-01)
 
-Backend `0.4.0-alpha.4`. All times are UTC epoch seconds (float). Bodies are JSON; unknown fields → 422.
+Backend `0.4.0-alpha.6` (alpha.5: `refill_tank`; alpha.6: alerts screen routes, thresholds, per-device tokens). All times are UTC epoch seconds (float). Bodies are JSON; unknown fields → 422.
 The cloud **never switches anything**: it stores what the Pi reports and relays what the user asks.
 The Pi decides whether to carry out a command (interlocks, lockout, tank level) and says so in its ACK.
 
 ### Auth
 | Caller | Header | Accepted on |
 |---|---|---|
-| Pi (device) | `Authorization: Bearer <RAYYE_API_TOKEN>` (shared device token until per-device tokens, Week 3) | device routes **and** app routes (admin/ops) |
+| Pi (device), per-device token | `Authorization: Bearer rdt_…` (one token per `device_id`, alpha.6) | device routes only; on routes with `{device_id}` in the path only its **own** id (403 otherwise) |
+| Pi / ops, shared token | `Authorization: Bearer <RAYYE_API_TOKEN>` (kept so alpha and the laptop edge keep working) | device routes **and** app routes (admin/ops) |
 | Flutter app | `Authorization: Bearer <Firebase ID token>` (`FirebaseAuth.instance.currentUser.getIdToken()`) | app routes only |
 
 Firebase ID token check (no Admin SDK; Google's public certs, cached per `Cache-Control`):
@@ -63,9 +64,18 @@ Empty allowlist → every Firebase user is refused (fail closed: anyone can sign
 these routes move water). Errors: 401 missing/invalid/expired token, 403 valid token but UID not allowed,
 503 Google certs unreachable and none cached. The `WS /ws/live` first message `{"token": …}` accepts either kind.
 
-Device routes: `POST /devices`, `POST /devices/{id}/heartbeat`, `POST /telemetry`, `POST /water-levels`,
-`GET /devices/{id}/commands`, `POST /devices/{id}/commands/{cid}/ack`, `POST /devices/{id}/telemetry/batch`.
-Everything else is an app route.
+Device routes: `POST /devices/{id}/heartbeat`, `POST /telemetry`, `POST /water-levels`,
+`GET /devices/{id}/commands`, `POST /devices/{id}/commands/{cid}/ack`, `POST /devices/{id}/telemetry/batch`,
+`GET /devices/{id}/config`. `POST /devices` (registration) takes the **shared** token only.
+Everything else is an app route; a per-device token there → 401 (a stolen Pi token cannot queue commands).
+The legacy `POST /telemetry` / `POST /water-levels` have no `{device_id}` in the path, so any valid device token is accepted.
+
+**Per-device tokens (alpha.6).** Format `rdt_` + 43 url-safe chars (256 bits). The DB table `device_tokens` keeps
+only `sha256:<hex>` plus `created_at`, `last_used_at` (written at most once a minute), `revoked_at`; one active token per
+device. Issued with `backend/tools/issue_device_token.py issue --device <id> --out <new file>` against the SQLite file
+(inside the container on the VM): the token goes only into that file (created new, mode 0600, never overwritten), never
+to the terminal or a log. `--rotate` replaces an active token (the old one stops at once), `revoke` disables it, `list`
+shows who has one (no secrets). The device must already be registered. Edge side: same header, only the token file changes.
 
 ### Actuator registry
 Fixed set, seeded on start; mirrors HARDWARE.md. The state is **what the Pi last reported**, never a wish.
@@ -82,6 +92,34 @@ Fixed set, seeded on start; mirrors HARDWARE.md. The state is **what the Pi last
 - `GET /actuators` → `[{"id":"SV1","kind":"solenoid","controller":"mega","role":"…","zone_id":null,"enabled":true,"state":"on"|"off"|null,"state_at":<t>|null,"state_received_at":<t>|null}]`
 - `GET /actuators/{id}` → one record, 404 if unknown.
 - `PUT /actuators/{id}` `{"enabled": false}` → disables manual `set_actuator` commands for it (e.g. not wired yet).
+
+### Alerts (notifications) – app routes (alpha.6 adds filters, count, clear all)
+Alerts are the `notifications` rows the cloud creates (low water level, device timeout, edge lockout
+`actuator_failure`, excessive moisture, …). "Clearing" = marking read; nothing is deleted (reports/CSV keep the history).
+- `GET /notifications?unread=false&limit=200&before_id=` → newest first. Defaults = the old behaviour (newest 200, read and
+  unread). `unread=true` → only uncleared; `before_id` → the page older than that id; `limit` 1–500 (422 otherwise).
+  Row: `{"id","event_type","severity","zone_id","message","created_at","read_at"|null,"push_status"}`.
+- `GET /notifications/unread-count` → `{"unread": 4, "by_type": {"low_water_level": 3, …}, "by_severity": {"high": 3, "critical": 1}}`
+  (badge on the dashboard / alerts tab).
+- `POST /notifications/{id}/read` → `{"read": id}`; 404 if unknown. Repeating it keeps the first `read_at`.
+- `POST /notifications/read-all` body `{"up_to_id": <newest id the screen showed>}` (or no body = everything) →
+  `{"read": <rows changed>, "up_to_id": …}`. With `up_to_id`, an alert that arrived after the list was loaded stays unread.
+
+### Watering thresholds – config the app edits and the Pi reads (alpha.6)
+Per zone: `low` = the Pi starts watering below this moisture % (edge `dry_pct`), `high` = wet enough (stop target and
+`excessive_moisture` alert above it). Stored in `zones.low/high`. **Changing them switches nothing**: no command is queued,
+a running run is not stopped; the Pi picks them up on its next config read and decides itself (its own bounds still apply).
+- `GET /zones/{id}/thresholds` → `{"zone_id":1,"name":"Zone 1","low":30,"high":55,"plant_id":null,"growth_stage":"vegetative",
+  "effective":{"low":30,"high":55}|null,"source":"zone"|"plant_stage","updated_at":<t>|null,"updated_by":"firebase:<uid>"|null}`.
+  `effective` = what the Pi gets; `null` when the zone follows a plant whose stage has no band yet.
+- `PUT /zones/{id}/thresholds` `{"low":25,"high":60}` → 200 with the same shape. 0–100, `high − low ≥ 5` (no start/stop on
+  sensor noise), unknown fields → 422; unknown zone → 404; zone with a `plant_id` → 409 (edit `PUT /plants/{pid}/stages`).
+  Only `low`/`high` change (unlike `PUT /zones/{id}`, which replaces every field and stops a simulated session). An event
+  `config` "thresholds 30/55 -> 25/60 by firebase:<uid>" is logged.
+- Pi: `GET /devices/{device_id}/config` (device token) → `{"device_id":"rayyeport","version":"<16 hex>","zones":[{"zone_id":1,
+  "name":"Zone 1","mode":"manual","low":30,"high":55,"updated_at":<t>|null}],"server_time":<t>}`. `version` is a hash of the
+  zone list: same version = nothing changed. `low`/`high` `null` = keep the Pi's own default. Updates `last_seen`.
+  Edge use (not built yet): read it e.g. every 60 s and at start, keep the last good copy in SQLite, run on it offline.
 
 ### Command queue (app → cloud → Pi, polled)
 Lifecycle: `queued` → `delivered` (Pi has fetched it at least once) → `done` | `rejected` | `failed` (the Pi's ACK).

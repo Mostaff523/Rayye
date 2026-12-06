@@ -1,4 +1,4 @@
-"""Rayye v0.4.0-alpha.5: database-backed SIMULATION. Never drives GPIO or serial outputs.
+"""Rayye v0.4.0-alpha.6: database-backed SIMULATION. Never drives GPIO or serial outputs.
 The cloud is monitoring-only: watering decisions belong to the Pi edge controller."""
 import asyncio
 import csv
@@ -21,9 +21,10 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
+from app import device_tokens
 from app.firebase_auth import CertsUnavailable, FirebaseVerifier, TokenError
 
-API_VERSION = '0.4.0-alpha.5'
+API_VERSION = '0.4.0-alpha.6'
 
 # Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')
@@ -48,16 +49,40 @@ def is_device_token(candidate):
 
 
 def auth(credentials: HTTPAuthorizationCredentials | None = Depends(AUTH)):
-    """Device routes: only the device token (RAYYE_API_TOKEN)."""
+    """Device routes: the shared device token (RAYYE_API_TOKEN) -> 'device-token', or a per-device token
+    (device_tokens table) -> 'device:<id>'. Routes with {device_id} in the path use device_auth instead."""
+    if credentials is not None:
+        if is_device_token(credentials.credentials):
+            return 'device-token'
+        if device_tokens.looks_like_device_token(credentials.credentials):
+            with conn() as db:
+                device_id = device_tokens.lookup(db, credentials.credentials)
+            if device_id is not None:
+                return f'device:{device_id}'
+    raise HTTPException(401, 'Bearer device token required (per-device token or RAYYE_API_TOKEN)')
+
+
+def device_auth(device_id: str, who: str = Depends(auth)):
+    """Device routes with {device_id} in the path: a per-device token only works for its own device."""
+    if who.startswith('device:') and who != f'device:{device_id}':
+        raise HTTPException(403, 'This device token belongs to another device')
+    return who
+
+
+def shared_auth(credentials: HTTPAuthorizationCredentials | None = Depends(AUTH)):
+    """Admin device routes (POST /devices): the shared RAYYE_API_TOKEN only."""
     if credentials is None or not is_device_token(credentials.credentials):
         raise HTTPException(401, 'Bearer RAYYE_API_TOKEN required')
     return 'device-token'
 
 
 def principal(candidate):
-    """Returns 'device-token' or 'firebase:<uid>', or raises 401 / 403 / 503."""
+    """App routes. Returns 'device-token' or 'firebase:<uid>', or raises 401 / 403 / 503.
+    Per-device tokens are refused here: a stolen Pi token must not be able to queue commands."""
     if is_device_token(candidate):
         return 'device-token'
+    if device_tokens.looks_like_device_token(candidate):
+        raise HTTPException(401, 'Per-device tokens are not accepted on app routes')
     if not isinstance(candidate, str) or candidate.count('.') != 2:
         raise HTTPException(401, 'Bearer token required (Firebase ID token or device token)')
     try:
@@ -109,7 +134,7 @@ def init():
         CREATE INDEX IF NOT EXISTS idx_events ON events(at);
         ''')
         # Additive migrations support the previous prototype's SQLite database.
-        migrations = {'zones': {'stop_rule': "TEXT DEFAULT 'both'", 'duration_seconds':'INTEGER DEFAULT 60', 'preset_id':'INTEGER', 'max_duration_seconds':'INTEGER DEFAULT 180', 'cooldown_seconds':'INTEGER DEFAULT 300', 'daily_limit_liters':'REAL DEFAULT 50', 'flow_rate_lpm':'REAL DEFAULT 2', 'plant_id':'INTEGER', 'soil_id':'INTEGER', 'growth_stage':"TEXT DEFAULT 'vegetative'", 'area_m2':'REAL DEFAULT 1'}, 'readings': {}, 'events': {}}
+        migrations = {'zones': {'stop_rule': "TEXT DEFAULT 'both'", 'duration_seconds':'INTEGER DEFAULT 60', 'preset_id':'INTEGER', 'max_duration_seconds':'INTEGER DEFAULT 180', 'cooldown_seconds':'INTEGER DEFAULT 300', 'daily_limit_liters':'REAL DEFAULT 50', 'flow_rate_lpm':'REAL DEFAULT 2', 'plant_id':'INTEGER', 'soil_id':'INTEGER', 'growth_stage':"TEXT DEFAULT 'vegetative'", 'area_m2':'REAL DEFAULT 1', 'thresholds_updated_at':'REAL', 'thresholds_updated_by':'TEXT'}, 'readings': {}, 'events': {}}
         for table, fields in migrations.items():
             available = columns(db, table)
             for key, spec in fields.items():
@@ -126,6 +151,7 @@ def init():
         for name in ['Sandy','Loamy','Clay','Coco coir']:
             db.execute('INSERT OR IGNORE INTO soils(name,notes) VALUES(?,?)',(name,'Starter entry; no universal sensor calibration implied'))
         # No fabricated thresholds for growth stages: user must enter validated values.
+        device_tokens.init_table(db)
         control.init_tables(db)
 
 
@@ -410,14 +436,14 @@ def setup_update(body:Config):
 def devices():
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM devices ORDER BY id')]
 
-@app.post('/devices',dependencies=[Depends(auth)],status_code=201)
+@app.post('/devices',dependencies=[Depends(shared_auth)],status_code=201)
 def device_create(body:Device):
     with conn() as db:
         try: db.execute('INSERT INTO devices(id,kind,transport) VALUES(?,?,?)',tuple(body.model_dump().values()))
         except sqlite3.IntegrityError: raise HTTPException(409,'Device exists')
     return body
 
-@app.post('/devices/{device_id}/heartbeat',dependencies=[Depends(auth)])
+@app.post('/devices/{device_id}/heartbeat',dependencies=[Depends(device_auth)])
 def heartbeat(device_id:str):
     with conn() as db:
         cur=db.execute('UPDATE devices SET last_seen=? WHERE id=?',(time.time(),device_id))
@@ -532,15 +558,39 @@ def status():
 def events(limit:int=100):
     with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT ?',(min(1000,max(1,limit)),))]
 
+class ReadAll(Strict):
+    up_to_id:int|None=Field(default=None,ge=1)
+
 @app.get('/notifications',dependencies=[Depends(app_auth)])
-def notifications():
-    with conn() as db: return [dict(r) for r in db.execute('SELECT * FROM notifications ORDER BY id DESC LIMIT 200')]
+def notifications(unread:bool=False,limit:int=200,before_id:int|None=None):
+    # Defaults = the v0.3 behaviour (newest 200, read and unread). before_id pages further back.
+    if not 1<=limit<=500: raise HTTPException(422,'limit must be 1..500')
+    query,params='SELECT * FROM notifications WHERE 1=1',[]
+    if unread: query+=' AND read_at IS NULL'
+    if before_id is not None: query+=' AND id<?'; params.append(before_id)
+    with conn() as db: return [dict(r) for r in db.execute(query+' ORDER BY id DESC LIMIT ?',(*params,limit))]
+
+@app.get('/notifications/unread-count',dependencies=[Depends(app_auth)])
+def notifications_unread_count():
+    with conn() as db:
+        by_type={r['event_type']:r['n'] for r in db.execute('SELECT event_type,COUNT(*) n FROM notifications WHERE read_at IS NULL GROUP BY event_type')}
+        by_severity={r['severity']:r['n'] for r in db.execute('SELECT severity,COUNT(*) n FROM notifications WHERE read_at IS NULL GROUP BY severity')}
+    return {'unread':sum(by_type.values()),'by_type':by_type,'by_severity':by_severity}
+
+@app.post('/notifications/read-all',dependencies=[Depends(app_auth)])
+def mark_all_read(body:ReadAll|None=None):
+    # up_to_id = the newest id the screen showed, so an alert that arrived after it is not cleared unseen.
+    up_to=body.up_to_id if body else None
+    with conn() as db:
+        if up_to is None: cur=db.execute('UPDATE notifications SET read_at=? WHERE read_at IS NULL',(time.time(),))
+        else: cur=db.execute('UPDATE notifications SET read_at=? WHERE read_at IS NULL AND id<=?',(time.time(),up_to))
+    return {'read':cur.rowcount,'up_to_id':up_to}
 
 @app.post('/notifications/{nid}/read',dependencies=[Depends(app_auth)])
 def mark_read(nid:int):
     with conn() as db:
-        result=db.execute('UPDATE notifications SET read_at=? WHERE id=?',(time.time(),nid))
-        if not result.rowcount: raise HTTPException(404,'Notification not found')
+        if not db.execute('SELECT 1 FROM notifications WHERE id=?',(nid,)).fetchone(): raise HTTPException(404,'Notification not found')
+        db.execute('UPDATE notifications SET read_at=? WHERE id=? AND read_at IS NULL',(time.time(),nid))  # first read time stays
     return {'read':nid}
 
 @app.get('/plants',dependencies=[Depends(app_auth)])

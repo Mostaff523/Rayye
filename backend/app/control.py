@@ -4,9 +4,12 @@
 - Command queue: the app queues, the Pi polls (GET) and ACKs (POST). The Pi decides whether to carry
   a command out; the cloud never switches anything.
 - Telemetry batches from the Pi, deduplicated on (device_id, record id) so a re-sent batch is harmless.
+- Watering thresholds: config the app edits and the Pi reads (GET /devices/{id}/config). Changing them never
+  switches anything; the Pi decides when (and whether) to apply them.
 
 Imported by app.main at the end of the module (app.main is the entry point).
 """
+import hashlib
 import json
 import time
 from typing import Annotated, Literal, Union
@@ -35,6 +38,7 @@ MAX_REFILL_S = 300            # matches the Pi's P2 refill hard cap (the well ha
 EARLIEST_AT = 1735689600.0    # 2025-01-01: anything older is a Pi clock without NTP
 MAX_FUTURE_S = 300
 POLL_LIMIT = 20
+MIN_THRESHOLD_GAP = 5         # percentage points between low and high, so the Pi does not start/stop on noise
 
 
 def init_tables(db):
@@ -203,7 +207,7 @@ def command_cancel(cid: int):
         return get_command(db, cid)
 
 
-@router.get('/devices/{device_id}/commands', dependencies=[Depends(core.auth)], tags=['pi'])
+@router.get('/devices/{device_id}/commands', dependencies=[Depends(core.device_auth)], tags=['pi'])
 def command_poll(device_id: str):
     """Un-ACKed, unexpired commands for this Pi, oldest first. Safe to repeat: they come back until ACKed."""
     now = time.time()
@@ -221,7 +225,7 @@ def command_poll(device_id: str):
     return {'commands': commands, 'server_time': now}
 
 
-@router.post('/devices/{device_id}/commands/{cid}/ack', dependencies=[Depends(core.auth)], tags=['pi'])
+@router.post('/devices/{device_id}/commands/{cid}/ack', dependencies=[Depends(core.device_auth)], tags=['pi'])
 def command_ack(device_id: str, cid: int, body: Ack):
     now = time.time()
     with core.LOCK, core.conn() as db:
@@ -302,7 +306,7 @@ def record_problem(rec, now, zones, actuator_ids):
     return None
 
 
-@router.post('/devices/{device_id}/telemetry/batch', dependencies=[Depends(core.auth)], tags=['pi'])
+@router.post('/devices/{device_id}/telemetry/batch', dependencies=[Depends(core.device_auth)], tags=['pi'])
 def telemetry_batch(device_id: str, body: Batch):
     now = time.time()
     low_pct = float(core.setting('low_water_level_pct'))
@@ -349,3 +353,66 @@ def telemetry_batch(device_id: str, body: Batch):
         if bands is not None and peak > bands[1]:
             core.notify_once_per_hour('excessive_moisture', zone_id, 'Moisture exceeds configured upper threshold', now)
     return {'accepted': accepted, 'duplicates': duplicates, 'rejected': rejected, 'received_at': now}
+
+
+# --------------------------------------------------------------------------------- thresholds
+
+class ThresholdsIn(core.Strict):
+    low: float = Field(ge=0, le=100, allow_inf_nan=False)    # Pi starts watering below this (edge dry_pct)
+    high: float = Field(ge=0, le=100, allow_inf_nan=False)   # wet enough: stop / "excessive moisture" alert above
+
+    @model_validator(mode='after')
+    def check(self):
+        if self.high - self.low < MIN_THRESHOLD_GAP:
+            raise ValueError(f'high must be at least {MIN_THRESHOLD_GAP} points above low')
+        return self
+
+
+def thresholds_row(z):
+    effective = core.thresholds(z)
+    return {'zone_id': z['id'], 'name': z['name'], 'low': z['low'], 'high': z['high'],
+            'plant_id': z['plant_id'], 'growth_stage': z['growth_stage'],
+            'effective': None if effective is None else {'low': effective[0], 'high': effective[1]},
+            'source': 'plant_stage' if z['plant_id'] else 'zone',
+            'updated_at': z.get('thresholds_updated_at'), 'updated_by': z.get('thresholds_updated_by')}
+
+
+@router.get('/zones/{zid}/thresholds', dependencies=[Depends(core.app_auth)], tags=['thresholds'])
+def thresholds_get(zid: int):
+    return thresholds_row(core.zone(zid))
+
+
+@router.put('/zones/{zid}/thresholds', tags=['thresholds'])
+def thresholds_put(zid: int, body: ThresholdsIn, who: str = Depends(core.app_auth)):
+    """Changes only low/high. Unlike PUT /zones/{id} it never touches a running session or other zone fields."""
+    now = time.time()
+    with core.LOCK:
+        z = core.zone(zid)
+        if z['plant_id']:
+            raise HTTPException(409, f"Zone {zid} uses the thresholds of plant {z['plant_id']} "
+                                     f"(stage {z['growth_stage']}); change them with PUT /plants/{z['plant_id']}/stages")
+        with core.conn() as db:
+            db.execute('UPDATE zones SET low=?, high=?, thresholds_updated_at=?, thresholds_updated_by=? WHERE id=?',
+                       (body.low, body.high, now, who, zid))
+        core.record_event(zid, 'config', f"thresholds {z['low']:g}/{z['high']:g} -> {body.low:g}/{body.high:g} by {who}", now)
+    return thresholds_row(core.zone(zid))
+
+
+@router.get('/devices/{device_id}/config', dependencies=[Depends(core.device_auth)], tags=['pi'])
+def device_config(device_id: str):
+    """Read-only config for the Pi. `version` is a hash of the content: same version = nothing changed.
+    A zone's `low`/`high` are null when its plant stage has no thresholds yet: the Pi keeps its own default."""
+    now = time.time()
+    with core.conn() as db:
+        require_pi(db, device_id)
+        rows = [dict(r) for r in db.execute('SELECT * FROM zones ORDER BY id')]
+        db.execute('UPDATE devices SET last_seen=? WHERE id=?', (now, device_id))
+    zones = []
+    for z in rows:
+        effective = core.thresholds(z)
+        zones.append({'zone_id': z['id'], 'name': z['name'], 'mode': z['mode'],
+                      'low': None if effective is None else effective[0],
+                      'high': None if effective is None else effective[1],
+                      'updated_at': z.get('thresholds_updated_at')})
+    version = hashlib.sha256(json.dumps(zones, sort_keys=True).encode()).hexdigest()[:16]
+    return {'device_id': device_id, 'version': version, 'zones': zones, 'server_time': now}

@@ -4,6 +4,8 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
+# Only the token tool (run with docker exec, see docs/RUNBOOK.md); the other tools are laptop scripts.
+COPY tools/issue_device_token.py ./tools/issue_device_token.py
 # Do NOT copy the development SQLite DB into the image.
 RUN mkdir -p /data && chown -R 10001:10001 /data /app
 USER 10001
