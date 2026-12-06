@@ -6,6 +6,12 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-06 | Rayye_session_reports_2026-12-06.md | Verbatim Claude Code session reports (edge, app, backend) + planning chat summary for 6 Dec | – |
+| 2026-12-06 | Rayye_project_record_2026-12-06.pdf | Project record with the 6 Dec update log (sessions, alpha.6 deploy, phone test) | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-06 | Rayye_test_record_2026-12-06.pdf | Test record with the 6 Dec update: 406 checks, plus live alpha.6 checks and phone test | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-06 | Rayye_repo_map_2026-12-06.pdf / .xlsx | Repo map updated for device_tokens, issue_device_token, Tuya MV1, manual control and thresholds screens | – |
+| 2026-12-06 | Rayye_project_record_2026-12-05.xlsx (updated in place) | Rows added on every sheet; Tests sheet now keeps one block per snapshot date | – |
+| 2026-12-05 | Rayye_test_record_2026-12-05.pdf | Test record: all 329 checks across backend, edge, Mega firmware, ESP32 and app, each explained; live end-to-end tests; what is not yet tested | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-05 | Rayye_repo_map_2026-12-05.pdf | Repository map: 7 diagrams (system, folders, edge modules, backend, app, firmware contracts, tests/CI) + connection, interface and file tables | – |
 | 2026-12-05 | Rayye_repo_map_2026-12-05.xlsx | Every file in the repo: purpose, what it uses, tests; connections; interfaces | – |
 | 2026-12-05 | Rayye_project_record_2026-12-05.docx / .pdf | Project record: summary, architecture, phase timeline, components, issues, decisions, open items | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
@@ -27,3 +33,10 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 | docs/WALKTHROUGH.md | Viva walkthrough with Q&A |
 
 Notes: the .docx and .pdf exports are snapshots of the live docs on their date. Dates before 2026-11-29 come from the git log only. Decisions marked "Placeholder" are code defaults not yet confirmed.
+
+## Update history
+
+| Date | What was updated |
+|---|---|
+| 2026-12-06 | Three sessions recorded (commits 21:30–21:34): backend 0.4.0-alpha.6, edge real Tuya MV1 driver, app login fix and new screens. Live docs got an Update log section; workbook rows appended; new dated PDFs and repo map. Earlier files kept unchanged. |
+| 2026-12-06 evening | Session reports saved verbatim; alpha.6 deploy and phone test (user-reported) recorded in both docs and the workbook; repo map adds status_banner.dart, zone_thresholds.dart and the devices.json link; same-day PDFs re-exported. |
