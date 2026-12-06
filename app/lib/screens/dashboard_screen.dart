@@ -11,6 +11,7 @@ import '../theme/app_theme.dart';
 import 'zone_detail_screen.dart';
 import 'add_zone_screen.dart';
 import 'tank_screen.dart';
+import 'manual_control_screen.dart';
 
 class DashboardScreen extends StatelessWidget {
   const DashboardScreen({Key? key}) : super(key: key);
@@ -123,6 +124,17 @@ class DashboardScreen extends StatelessWidget {
 
             // ── Auto mode ────────────────────────────────────────────────
             _AutoBar(enabled: svc.autoMode, onChanged: svc.setAutoMode),
+
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              key: const Key('open-manual'),
+              onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => const ManualControlScreen())),
+              icon: const Icon(Icons.tune),
+              label: const Text('Manual control'),
+            ),
 
             const SizedBox(height: 22),
 

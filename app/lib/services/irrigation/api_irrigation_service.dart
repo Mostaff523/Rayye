@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
 
 /// Returns the user's Firebase ID token, or `null` when nobody is signed in.
@@ -40,8 +41,8 @@ class ApiException implements Exception {
 /// * Reads: `/dashboard` (zones, moisture, tank), `/actuators`, `/devices`,
 ///   `/notifications`, plus `/zones/{id}/telemetry` and `/reports/summary`
 ///   on a slower cycle.
-/// * Writes: only `POST /commands` with `water_zone`, `stop_all` or
-///   `refill_tank`. The cloud never switches anything; the Pi decides and
+/// * Writes: only `POST /commands` with `water_zone`, `stop_all`,
+///   `refill_tank` or `set_actuator` (timed "on", SV1-SV4 / P2 only). The cloud never switches anything; the Pi decides and
 ///   says so in its ACK.
 /// * ACK meaning: `done` for `water_zone` = the run **started** (not
 ///   finished) - the zone shows "Watering…" until the Pi reports the zone
@@ -51,8 +52,11 @@ class ApiException implements Exception {
 ///   **started** ("Refilling…" until P2 is reported off after the ACK, the
 ///   time is up, or a `stop_all` is ACKed).
 ///
+/// Also: `GET/PUT /zones/{id}/thresholds` (alpha.6; they switch nothing, the
+/// Pi reads them) and `POST /notifications/read-all` ("clear" = mark read).
+///
 /// Not supported from the app yet (shown as an info notification, nothing is
-/// sent): add/remove zone, thresholds, auto mode - the Pi owns those rules.
+/// sent): add/remove zone, auto mode - the Pi owns those rules.
 class ApiIrrigationService extends IrrigationService {
   ApiIrrigationService({
     required String baseUrl,
@@ -130,6 +134,21 @@ class ApiIrrigationService extends IrrigationService {
   DateTime? _refillUntil;
   DateTime? _refillAckedAt;
   ({String text, DateTime until})? _refillProblem;
+
+  /// When the last `stop_all` was ACKed `done`. For [_staleAfterStop] after
+  /// that, an "on" report older than the ACK is stale (the Pi has not yet
+  /// uploaded the "off" that followed) and is ignored.
+  DateTime? _stopAckedAt;
+  static const Duration _staleAfterStop = Duration(seconds: 60);
+
+  /// Last `stop_all` outcome (shown 20 s) - see [stopStatus].
+  ({String text, bool warning, DateTime until})? _stopResult;
+
+  /// Manual `set_actuator` bookkeeping, per actuator id.
+  final Map<String, String> _manualSending = {};
+  final Map<String, DateTime> _manualUntil = {};
+  final Map<String, DateTime> _manualAckedAt = {};
+  final Map<String, ({String text, DateTime until})> _manualProblems = {};
 
   @override
   bool get autoMode => _autoMode;
@@ -243,6 +262,7 @@ class ApiIrrigationService extends IrrigationService {
           .toList();
       _applyRunEnded();
       _applyRefillEnded();
+      _applyManualEnded();
       _applyDevices(results[2] as List);
       _serverNotifications = _parseNotifications(results[3] as List);
       _applyDashboard(dashboard);
@@ -358,12 +378,15 @@ class ApiIrrigationService extends IrrigationService {
   /// "Clear all" hides what the server already sent (it has no delete).
   DateTime? _clearedAt;
 
+  /// Only alerts nobody has cleared (`read_at == null`; "clear" = mark read).
   List<Map<String, dynamic>> _parseNotifications(List rows) => [
         for (final r in rows.cast<Map>())
-          if (_clearedAt == null ||
-              (((r['created_at'] as num?) ?? 0) * 1000).round() >
-                  _clearedAt!.millisecondsSinceEpoch)
+          if (r['read_at'] == null &&
+              (_clearedAt == null ||
+                  (((r['created_at'] as num?) ?? 0) * 1000).round() >
+                      _clearedAt!.millisecondsSinceEpoch))
           {
+            'id': r['id'],
             'title': _humanise(r['event_type'] as String? ?? 'notice'),
             'body': (r['message'] as String?) ?? '',
             'time': DateTime.fromMillisecondsSinceEpoch(
@@ -380,6 +403,17 @@ class ApiIrrigationService extends IrrigationService {
 
   // ── Watering state ───────────────────────────────────────────────────────
 
+  /// The Pi reports [a] on - unless that report is older than a `stop_all`
+  /// ACKed `done` a moment ago (then it is stale, the stop switched it off).
+  bool _reportedOn(ActuatorState? a) {
+    if (a?.isOn != true) return false;
+    final cut = _stopAckedAt;
+    final at = a!.reportedAt;
+    if (cut == null || at == null) return true;
+    final recent = _clock().difference(cut) <= _staleAfterStop;
+    return !(recent && !at.isAfter(cut));
+  }
+
   ActuatorState? _valveFor(String zoneId) {
     final id = int.tryParse(zoneId);
     for (final a in _actuators) {
@@ -391,7 +425,7 @@ class ApiIrrigationService extends IrrigationService {
   /// Watering = the Pi reports the zone valve on, OR the Pi ACKed a
   /// `water_zone` as `done` (run started) and the run has not ended yet.
   bool _isWatering(String zoneId) {
-    if (_valveFor(zoneId)?.isOn == true) return true;
+    if (_reportedOn(_valveFor(zoneId))) return true;
     final until = _runUntil[zoneId];
     return until != null && _clock().isBefore(until);
   }
@@ -436,7 +470,7 @@ class ApiIrrigationService extends IrrigationService {
   /// Refilling = the Pi reports P2 on, OR it ACKed a `refill_tank` as `done`
   /// (P2 started) and the refill time is not up yet.
   bool get _isRefilling {
-    if (_p2?.isOn == true) return true;
+    if (_reportedOn(_p2)) return true;
     final until = _refillUntil;
     return until != null && _clock().isBefore(until);
   }
@@ -461,7 +495,8 @@ class ApiIrrigationService extends IrrigationService {
       return TankRefillStatus(label: _refillSending, busy: true);
     }
     if (_isRefilling) {
-      return const TankRefillStatus(label: 'Refilling…', busy: true);
+      return const TankRefillStatus(
+          label: 'Refilling…', busy: true, running: true);
     }
     final p = _refillProblem;
     if (p != null && _clock().isBefore(p.until)) {
@@ -588,10 +623,34 @@ class ApiIrrigationService extends IrrigationService {
     }
   }
 
+  @override
+  CommandStatus get stopStatus {
+    if (_stopping) return const CommandStatus(label: 'Stopping…', busy: true);
+    final r = _stopResult;
+    if (r != null && _clock().isBefore(r.until)) {
+      return CommandStatus(label: r.text, warning: r.warning);
+    }
+    return CommandStatus.idle;
+  }
+
+  void _setStopResult(String text, {required bool warning}) {
+    _stopResult = (
+      text: text,
+      warning: warning,
+      until: _clock().add(const Duration(seconds: 20)),
+    );
+  }
+
   /// Queue `stop_all` and follow it until the Pi ACKs. Never throws.
+  ///
+  /// There is no per-zone or per-actuator stop command in the API
+  /// (ARCHITECTURE.md, "Command queue"): this stops every run, manual output
+  /// and refill, in the Pi's safe order.
+  @override
   Future<void> stopAll() async {
     if (_stopping) return;
     _stopping = true;
+    _stopResult = null;
     _notify();
     try {
       final cmd = await _postCommand('stop_all', const {});
@@ -602,26 +661,155 @@ class ApiIrrigationService extends IrrigationService {
           _ackedAt.clear();
           _refillUntil = null;
           _refillAckedAt = null;
+          _manualUntil.clear();
+          _manualAckedAt.clear();
+          _stopAckedAt = _fromEpoch(done!['acked_at']) ?? _clock();
+          _setStopResult('Stopped: the Pi switched everything off.',
+              warning: false);
           _addLocal('Stopped', 'The Pi stopped all watering.', isInfo: true);
           break;
         case null:
+          _setStopResult('Stop not confirmed: no answer from the Pi. '
+              'Check the system.', warning: true);
           _addLocal('Stop not confirmed',
               'No answer from the Pi - check the system.',
               isWarning: true);
           break;
+        case 'expired':
+          _setStopResult('Stop expired: the Pi did not pick it up. '
+              'Check the system.', warning: true);
+          _addLocal('Stop expired',
+              'The Pi did not pick up the stop - check the system.',
+              isWarning: true);
+          break;
         default:
           final why = (done!['result_detail'] as String?) ?? '';
+          _setStopResult(
+              'Stop ${done['status']}${why.isEmpty ? '' : ': $why'}',
+              warning: true);
           _addLocal('Stop ${done['status']}',
               'The Pi ${done['status']} the stop${why.isEmpty ? '' : ' ($why)'}.',
               isWarning: true);
       }
     } on ApiException catch (e) {
+      _setStopResult('Stop failed: ${e.message}', warning: true);
       _addLocal('Stop failed', e.message, isWarning: true);
     } finally {
       _stopping = false;
       _zones = [for (final z in _zones) _decorate(z)];
       _notify();
     }
+  }
+
+  // ── Manual actuators (set_actuator) ──────────────────────────────────────
+
+  ActuatorState? _actuator(String id) {
+    for (final a in _actuators) {
+      if (a.id == id) return a;
+    }
+    return null;
+  }
+
+  /// On = the Pi reports it on, OR it ACKed our `set_actuator` as `done`
+  /// (started) and the time is not up yet.
+  bool _isManualOn(String id) {
+    if (_reportedOn(_actuator(id))) return true;
+    final until = _manualUntil[id];
+    return until != null && _clock().isBefore(until);
+  }
+
+  /// A fresh "off" report (newer than the ACK) ends the optimistic state.
+  void _applyManualEnded() {
+    for (final id in _manualUntil.keys.toList()) {
+      final a = _actuator(id);
+      final acked = _manualAckedAt[id];
+      final at = a?.reportedAt;
+      if (a?.isOn == false && at != null && acked != null && at.isAfter(acked)) {
+        _manualUntil.remove(id);
+        _manualAckedAt.remove(id);
+      }
+    }
+  }
+
+  @override
+  CommandStatus actuatorStatus(String actuatorId) {
+    if (_stopping) return const CommandStatus(label: 'Stopping…', busy: true);
+    final sending = _manualSending[actuatorId];
+    if (sending != null) return CommandStatus(label: sending, busy: true);
+    if (_isManualOn(actuatorId)) {
+      return const CommandStatus(label: 'Running…', busy: true);
+    }
+    final p = _manualProblems[actuatorId];
+    if (p != null && _clock().isBefore(p.until)) {
+      return CommandStatus(label: p.text, warning: true);
+    }
+    return CommandStatus.idle;
+  }
+
+  /// Queue a timed `set_actuator` (on) and follow it until the Pi ACKs.
+  /// ACK `done` = the output was switched on (the Pi switches it off again
+  /// after [durationS]). Never throws.
+  @override
+  Future<void> setActuator(String actuatorId, {int durationS = 30}) async {
+    if (!IrrigationService.manualActuators.contains(actuatorId)) return;
+    if (_manualSending.containsKey(actuatorId) ||
+        _stopping ||
+        _isManualOn(actuatorId)) {
+      return;
+    }
+    _manualProblems.remove(actuatorId);
+    if (_actuator(actuatorId)?.enabled == false) {
+      _manualProblem(actuatorId, 'Disabled in the system');
+      _notify();
+      return;
+    }
+    final run = durationS.clamp(1, IrrigationService.maxManualSeconds);
+    _manualSending[actuatorId] = 'Sending…';
+    _notify();
+    try {
+      final cmd = await _postCommand('set_actuator',
+          {'actuator': actuatorId, 'on': true, 'duration_s': run});
+      _manualSending[actuatorId] = 'Queued…';
+      _notify();
+      final done = await _follow(cmd);
+      switch (done?['status']) {
+        case 'done':
+          final acked = _fromEpoch(done!['acked_at']) ?? _clock();
+          _manualAckedAt[actuatorId] = acked;
+          _manualUntil[actuatorId] = acked.add(Duration(seconds: run));
+          _addLocal('$actuatorId on',
+              'The Pi switched $actuatorId on for up to $run s.',
+              isInfo: true);
+          break;
+        case null:
+          _manualProblem(actuatorId, 'No answer from the Pi',
+              body: '$actuatorId: lost track of the command.');
+          break;
+        case 'expired':
+          _manualProblem(actuatorId, 'Pi did not pick it up',
+              body: '$actuatorId: the command expired before the Pi took it.');
+          break;
+        default:
+          final why = (done!['result_detail'] as String?) ?? '';
+          _manualProblem(
+              actuatorId, '${_cap(done['status'])}${why.isEmpty ? '' : ': $why'}',
+              body:
+                  '$actuatorId: the Pi ${done['status']} it${why.isEmpty ? '' : ' ($why)'}.');
+      }
+    } on ApiException catch (e) {
+      _manualProblem(actuatorId, e.message, body: '$actuatorId: ${e.message}');
+    } finally {
+      _manualSending.remove(actuatorId);
+      _notify();
+    }
+  }
+
+  void _manualProblem(String id, String label, {String? body}) {
+    _manualProblems[id] = (
+      text: label,
+      until: _clock().add(const Duration(seconds: 20)),
+    );
+    if (body != null) _addLocal('$id did not start', body, isWarning: true);
   }
 
   Future<Map<String, dynamic>> _postCommand(
@@ -704,9 +892,11 @@ class ApiIrrigationService extends IrrigationService {
     _notify();
   }
 
+  /// The old single-value slider: use the thresholds screen instead
+  /// ([saveThresholds]); nothing is sent from here.
   @override
   void setThreshold(String zoneId, double value) =>
-      _notSupported('Thresholds');
+      _notSupported('Thresholds from the slider');
 
   @override
   void setAutoMode(bool value) => _notSupported('Automatic mode');
@@ -720,13 +910,76 @@ class ApiIrrigationService extends IrrigationService {
   @override
   void setZones(List<PlantZone> zones) => _notSupported('Zones');
 
+  /// Hides everything at once, then marks the alerts the screen showed as
+  /// read on the server (`POST /notifications/read-all` with `up_to_id`, so an
+  /// alert that arrived meanwhile stays unread). If that fails the alerts
+  /// stay hidden for now but come back after a restart: a warning says so.
   @override
   void clearNotifications() {
+    int? newest;
+    for (final n in _serverNotifications) {
+      final id = n['id'];
+      if (id is int && (newest == null || id > newest)) newest = id;
+    }
     _localNotifications.clear();
     _clearedAt = _clock();
     _serverNotifications = _serverNotifications
         .where((n) => (n['time'] as DateTime).isAfter(_clearedAt!))
         .toList();
     _notify();
+    if (newest != null) unawaited(_markRead(newest));
+  }
+
+  Future<void> _markRead(int upToId) async {
+    try {
+      await _request('POST', '/notifications/read-all',
+          body: {'up_to_id': upToId});
+    } on ApiException catch (e) {
+      _addLocal('Alerts not cleared on the server',
+          '${e.message}. They may reappear after a restart.',
+          isWarning: true);
+      _notify();
+    }
+  }
+
+  // ── Thresholds ───────────────────────────────────────────────────────────
+
+  @override
+  Future<ThresholdsResult> loadThresholds(String zoneId) async {
+    try {
+      final j = await _get('/zones/$zoneId/thresholds');
+      return ThresholdsResult.ok(
+          ZoneThresholds.fromJson(j as Map<String, dynamic>));
+    } on ApiException catch (e) {
+      return ThresholdsResult.failed(e.message);
+    } catch (_) {
+      return const ThresholdsResult.failed('Unexpected reply from the server');
+    }
+  }
+
+  @override
+  Future<ThresholdsResult> saveThresholds(
+      String zoneId, double low, double high) async {
+    final bad = ZoneThresholds.validate(low, high);
+    if (bad != null) return ThresholdsResult.failed(bad);
+    try {
+      final j = await _request('PUT', '/zones/$zoneId/thresholds',
+          body: {'low': low, 'high': high});
+      final saved = ZoneThresholds.fromJson(j as Map<String, dynamic>);
+      _zones = [
+        for (final z in _zones)
+          z.id == zoneId ? z.copyWith(threshold: saved.effectiveLow ?? saved.low) : z
+      ];
+      _addLocal('Thresholds saved',
+          '${_zoneName(zoneId)}: water below ${saved.low.toStringAsFixed(0)} %, '
+          'wet at ${saved.high.toStringAsFixed(0)} %.',
+          isInfo: true);
+      _notify();
+      return ThresholdsResult.ok(saved);
+    } on ApiException catch (e) {
+      return ThresholdsResult.failed(e.message);
+    } catch (_) {
+      return const ThresholdsResult.failed('Unexpected reply from the server');
+    }
   }
 }

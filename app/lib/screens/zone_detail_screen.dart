@@ -5,6 +5,7 @@ import '../services/irrigation/irrigation_service.dart';
 import '../widgets/moisture_gauge.dart';
 import '../widgets/pump_button.dart';
 import '../theme/app_theme.dart';
+import 'thresholds_screen.dart';
 
 class ZoneDetailScreen extends StatelessWidget {
   final String zoneId;
@@ -184,12 +185,17 @@ class ZoneDetailScreen extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text('Auto-water when moisture drops below this level',
                         style: Theme.of(context).textTheme.bodySmall),
-                    Slider(
-                        value: zone.threshold,
-                        min: 10,
-                        max: 80,
-                        divisions: 70,
-                        onChanged: (v) => svc.setThreshold(zone.id, v)),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      key: const Key('edit-thresholds'),
+                      onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) =>
+                                  ThresholdsScreen(zoneId: zone.id))),
+                      icon: const Icon(Icons.tune),
+                      label: const Text('Edit thresholds'),
+                    ),
                   ])),
 
               const SizedBox(height: 24),

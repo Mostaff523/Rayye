@@ -1,10 +1,22 @@
 # Rayye – Status
 
-_Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone against alpha incl. the Refill button; no-flow check ON by default with a real Mega; CI workflow; none of it run on the real Pi / nodes yet)_
+_Last updated: 2026-12-06 (backend alpha.6 in the repo, not deployed; verified 2026-12-02: app on a real Android phone against alpha incl. the Refill button; no-flow check ON by default with a real Mega; CI workflow; none of it run on the real Pi / nodes yet)_
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
-- **Backend:** repo is at v0.4.0-alpha.5 – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
+- **Backend 0.4.0-alpha.6 (2026-12-06, repo only, NOT deployed, uncommitted):** closes the API gaps behind the remaining
+  app screens. Alerts: `GET /notifications?unread=&limit=&before_id=`, `GET /notifications/unread-count`,
+  `POST /notifications/read-all {up_to_id}` (single `/read` now keeps the first read time). Thresholds:
+  `GET/PUT /zones/{id}/thresholds` (only low/high, high-low >= 5, 409 for a plant-stage zone; switches nothing, queues nothing)
+  and `GET /devices/{id}/config` for the Pi (content-hash `version`). Per-device tokens: table `device_tokens` (SHA-256 only),
+  `backend/tools/issue_device_token.py issue|revoke|list` (token only to a new 0600 file; copied into the image), bound to
+  their own `{device_id}`, refused on app routes and `POST /devices`; shared `RAYYE_API_TOKEN` unchanged. 103/103 pytest
+  (79 + 24). Deploy + rollback guide for alpha and production: RUNBOOK "Deploy backend 0.4.0-alpha.6". Contract: ARCHITECTURE.
+  **Edge follow-ups (not done):** read `GET /devices/{id}/config` and use `low` as `dry_pct`; `edge.service` reads only
+  `.alpha_token` and refuses production -> needs a `.device_token` / production path; legacy `edge/sync.py` (`/setup`,
+  `/zones`, `/devices`) and any Pi diagnostic that calls app routes get 401 with a per-device token. **App follow-ups:**
+  alerts screen + thresholds screen against these routes.
+- **Backend (deployed state):** alpha runs v0.4.0-alpha.5 – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
   "Cloud API v0.4"): actuator registry SV1–SV4/P1/P2/MV1 (state = what the Pi reports), command queue
   (`water_zone`, `stop_all`, `set_actuator`, `reset_lockout`, `refill_tank`; Pi polls GET, ACKs by POST; TTL 120 s),
   idempotent telemetry batches (dedupe on Pi record id), Firebase ID-token auth for app routes
@@ -37,9 +49,31 @@ _Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone agai
   Stops on tank empty, rain, missing sensors, link down; **lockout** (manual reset) on interlock
   breach, no flow, Mega MAXON, MV1 failure, 3 Mega reboots/link losses in 10 min. Hooks for
   the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 auto refill since 2026-12-02, see below).
-  `python -m tests.check_main` 41/41 pass (re-run 2026-12-02) (virtual time; every run also checks that no valve closed
+  `python -m tests.check_main` 45/45 pass (2026-12-06) (virtual time; every run also checks that no valve closed
   with a pump on or < 1 s after a pump stop); live runs pass against the Python sim and the firmware
   0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: run on the Pi, real sensors (ESP32), real MV1.
+- **Edge pre-bring-up gaps closed (2026-12-06, uncommitted, offline tests only):**
+  - `edge/requirements.txt` now has `pyserial==3.5` and `tinytuya==1.21.2`; deploy README step 2 is plain
+    `pip install -r requirements.txt`.
+  - **Real MV1 driver** `TuyaMV1Valve` in `edge/edge/mv1_tuya.py` (tinytuya `OutletDevice`, switch data point `1`, True = open),
+    same interface as the simulated `MV1Valve`, which stays the default. Select with `--mv1 tuya` / `RAYYE_MV1=tuya`
+    (`Settings.mv1_driver`). Id + local key read at run time from the tinytuya wizard `devices.json` on the Pi
+    (`--tuya-devices` / `RAYYE_TUYA_DEVICES`, default `~/rayye/devices.json`; `--mv1-name` / `RAYYE_MV1_NAME` if it lists
+    several; `RAYYE_MV1_IP`, `RAYYE_MV1_DPS`); never in the repo, logs, errors, events or the status line (redacted;
+    tinytuya's own logger capped at WARNING). State starts `unknown` (closed while idle); every move is confirmed by
+    reading the data point back, command re-sent every 5 s; no confirmation within 15 s / Tuya error / exception ->
+    state `unknown` + `MV1Error` -> the existing MV1 failure lockout. Bad/missing devices.json -> exit 2 (not retried).
+    Unit `TimeoutStopSec` 45 -> 60 s (room for a Tuya move + the closing move). Tested only with a fake tinytuya.
+  - **MV1 fallback (relay ball valve on the Mega): needs a firmware change**, not made. PROTO=2 has no spare output
+    (SV1-SV4, P1, P2 use all 6 relays; `MASTER` cannot be SET; an unknown name gets `NAK BADOUT`). Needed: a new `MV1`
+    output (pin + relay, e.g. D29 on a spare 1-ch relay; 2 outputs if the valve is 3-wire open/close), in VERSION `OUTPUTS=`,
+    STATUS and the valve stage of the safe shutdown (closes with the valves, 1 s after the pumps), max-ON cap for a
+    powered-open valve, then PROTO=3 and the edge driver behind the same MV1 interface.
+  - Refill checks: the 25 % auto trigger (`t_auto_refill`) and `stop_all` during a refill (manual: `t_manual_refill_no_overlap`,
+    automatic: `t_stop_all_holds_auto_refill`) were already covered; `t_refill_cap` now also proves the 600 s rest ends with
+    a new refill (P2 on, 300 s, off, 600 s, on again).
+  - Status line after a normal shutdown prints `STOPPED` instead of `LINK DOWN`.
+  - check_main 45/45, check_cloud 25/25, check_ble 18/18, check_service 6/6 (2026-12-06).
 - **Lockouts persist (2026-12-02):** edge.main clears a stored lockout at start only for a simulated run
   (SIMULATION_MODE=true and no `--port`); with a real Mega or SIMULATION_MODE=false it survives crash-restarts /
   reboots until the cloud `reset_lockout` or `--reset-lockout` (journal: `LOCKED OUT (kept from an earlier run)`).
@@ -78,7 +112,8 @@ _Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone agai
   status line every 60 s). SIGTERM -> safe shutdown; Restart=on-failure (10 s, max 5 in 10 min); exit 2 = config error,
   not retried. `rayye-alpha-tunnel.service` replaces the tmux tunnel. Install guide `edge/deploy/README.md`.
   `python -m tests.check_service` 6/6; SIGTERM path checked on Linux (WSL), `systemd-analyze verify` clean.
-  NOT yet installed on the Pi. MV1 still simulated -> bench / soak runs only.
+  NOT yet installed on the Pi. MV1 simulated by default (`RAYYE_MV1=tuya` for the real valve, not yet tested on it)
+  -> bench / soak runs only.
 - **Edge cloud client (API v0.4, `edge/edge/cloud.py`, 2026-12-01):** with `--cloud`, two threads next to the
   heartbeat: **command poller** (`GET /devices/{id}/commands` every 5 s) and **telemetry uploader**
   (`POST .../telemetry/batch` every 10 s, <= 500 records). Run against alpha 0.4.0-alpha.4 on 2026-12-01
@@ -124,10 +159,20 @@ _Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone agai
   `--dart-define=RAYYE_BACKEND=api`, `RAYYE_API_BASE_URL`, `RAYYE_DEVICE_ID`; default stays the simulated service.
   **Verified on a real Android phone** against alpha through the laptop tunnel (`adb reverse tcp:8001 tcp:8001`): login session
   persists, dashboard shows Online with live zones and tank, the Refill button on the tank screen works ("Refilling…").
-  `flutter analyze` clean; `flutter test` 46/46. Remaining screens still to build: actuators, per-zone stop, thresholds,
-  clearing alerts. **Open bug:** a fresh login shows an "Authentication error" dialog although Firebase signed in
-  (`firebase_auth` 4.16.0 vs `firebase_auth_platform_interface` 7.3.0 mismatch). Fix prepared (upgrade to 4.20.0), NOT applied
-  in main; TEMP logging lines are still in `app/lib/services/auth/firebase_auth_provider.dart` and must go before committing `app`.
+  **App work 2026-12-06 (demo push; all uncommitted, only offline tests run - NOT yet tried on a phone):**
+  - Login fix applied: `firebase_auth` `^4.20.0` (resolved 4.20.0 with `firebase_auth_platform_interface` 7.3.0, `firebase_core`
+    2.32.0 unchanged; `pubspec.lock` changed too). To confirm on the phone. TEMP debug lines still in
+    `app/lib/services/auth/firebase_auth_provider.dart` (lines 2, 82, 86) - remove after the phone test.
+  - Tank screen: **Stop refill** button while "Refilling…" -> `stop_all` (no refill-only stop exists), shows Stopping… / success / warning.
+  - **Manual control** screen (dashboard -> "Manual control"): timed `set_actuator` for SV1-SV4 and P2 (15 s-5 min), ACK shown per row
+    (Running… / Rejected / Failed / Expired), **Stop all** = `stop_all` (no per-zone stop in ARCHITECTURE.md, none invented). P1 / MV1 not offered.
+  - "Watering…" re-check: after a `stop_all` ACKed `done`, a stale "on" report (older than the ACK, for 60 s) no longer revives
+    "Watering…" / "Refilling…". A rejected stop leaves them on.
+  - **Alerts:** list already worked; Clear now also calls `POST /notifications/read-all {up_to_id}` and the list hides `read_at` rows.
+    **Thresholds:** zone detail -> "Edit thresholds" -> low/high sliders -> `GET/PUT /zones/{id}/thresholds`. Both endpoints are
+    **backend alpha.6 (uncommitted, not deployed)**: on alpha.5 they return 404 and the app shows the error / a warning. They store
+    config only; the edge does not read it yet.
+  - `flutter test` 95/95; `flutter analyze` 0 errors/warnings, 9 existing deprecation infos (`withOpacity`, `EquatableMixin`) in untouched code.
 - **Safety fix (2026-12-02):** the no-flow (dry-pump) check is ON by default whenever a real Mega is used (`--port`);
   `--bench` turns it off for dry bench runs only (remove before water goes in). Legacy `safety.py` removed.
 - **CI (2026-12-02):** GitHub Actions `tests.yml` - backend pytest (`pytest tests`, Python 3.12 and 3.14.3), edge checks,
@@ -151,7 +196,7 @@ _Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone agai
 4. ~~Bench test of the Mega~~ done 2026-12-01 on the real relay board (see Firmware). Next: 1-ch master relay
    polarity, then a longer soak run (e.g. 30 min) to count dropped serial replies (see cautions).
 7. ESP32 nodes: ~~sketch + edge BLE reader~~ done 2026-12-02 (compiles, offline tests). Next: flash esp32-1/2/3, wire per
-   HARDWARE.md, `pip install -r requirements.txt pyserial` on the Pi, run `--sensors ble`, then calibrate.
+   HARDWARE.md, `pip install -r requirements.txt` on the Pi, run `--sensors ble`, then calibrate.
 
 ## Waiting on Mostafa
 - Active-LOW/HIGH result for the **1-ch** master relay (`MASTER_ACTIVE_LOW`, assumed true). 6-ch confirmed active-LOW.
@@ -166,8 +211,10 @@ _Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone agai
 - Flow meter YF-S201C: bucket-test calibration of pulses per litre (450 used until then).
 - Valve and pump voltages/currents (relay contact rating, supply sizing).
 - Mega pin for SV1–SV4, pump 1–2, MV1, flow meter.
-- MV1: paired in the Tuya app. `edge/mv1_tuya.py` is a SIMULATED placeholder (final interface);
-  real tinytuya driver needs the local key from the wizard (devices.json, Pi only).
+- MV1: paired in the Tuya app. Real tinytuya driver written 2026-12-06 (fake-tested only): on the Pi run the
+  tinytuya wizard / `tinytuya scan` (devices.json stays on the Pi), then a hand test with `--mv1 tuya` (check data point 1
+  opens/closes the valve and how long it takes; adjust `RAYYE_MV1_DPS` if not). Decide if a relay ball valve fallback is
+  wanted (needs Mega firmware + PROTO=3, see Edge section).
 - Soil sensor model (2 per zone, 2 ESP32 nodes – confirmed) and calibration: dry/wet raw ADC per sensor
   (SM1A–SM2B) and empty/full distance (mm) per tank – put them in `data/ble_nodes.json` on the Pi
   (placeholders: dry 2900 / wet 1300, empty 600 / full 250 mm).
@@ -180,9 +227,7 @@ _Last updated: 2026-12-03 (verified 2026-12-02: app on a real Android phone agai
   `PING` (edge retry recovered) in ~6 min. Suspect relay coil current on the Mega/USB 5 V – power the relay coils
   from a separate 5 V supply (JD-VCC jumper off, coil supply GND to JD-VCC GND only – not tied to Mega GND, so the optocouplers keep them isolated) and recheck. The first upload after plugging in
   also timed out once (second try OK).
-- Edge status line prints `LINK DOWN` after a normal shutdown (port already closed) – cosmetic.
 - Pi shell history may still contain the alpha token – clear it.
 - `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
 - Pi `.env` points at production; alpha runs use command-line overrides only (the systemd launcher refuses
   `RAYYE_CLOUD=production` and reads the alpha token from `.alpha_token`).
-- `pyserial` (needed for the real Mega) is not in `edge/requirements.txt`; the deploy guide installs it explicitly.

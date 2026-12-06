@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:rayye/services/irrigation/api_irrigation_service.dart';
 import 'package:rayye/services/irrigation/irrigation_backend.dart';
+import 'package:rayye/services/irrigation/irrigation_service.dart';
 import 'package:rayye/services/irrigation/simulated_irrigation_service.dart';
 
 /// Fake alpha server: answers the routes ApiIrrigationService uses.
@@ -15,6 +16,14 @@ class _FakeApi {
   // Mutable server state.
   String sv3State = 'off';
   double? sv3At;
+  bool sv3Enabled = true;
+  int readUpTo = 0; // alerts with id <= this are read on the server
+  int readAllStatus = 200;
+  List<Map<String, dynamic>> extraNotifications = [];
+  int thresholdsStatus = 200;
+  String thresholdsDetail = '';
+  double low = 30;
+  double high = 55;
   String? p2State;
   double? p2At;
   List<String> commandStatuses = ['queued', 'delivered', 'done']; // per GET
@@ -75,7 +84,7 @@ class _FakeApi {
           'kind': 'solenoid',
           'role': 'Zone 1 valve',
           'zone_id': 1,
-          'enabled': true,
+          'enabled': sv3Enabled,
           'state': sv3State,
           'state_at': sv3At,
         },
@@ -107,12 +116,42 @@ class _FakeApi {
     if (r.method == 'GET' && path == '/notifications') {
       return ok([
         {
+          'id': 7,
           'event_type': 'low_water_level',
           'severity': 'warning',
           'message': 'Water level 12%',
           'created_at': nowEpoch - 60,
-        }
+          'read_at': readUpTo >= 7 ? nowEpoch : null,
+        },
+        ...extraNotifications,
       ]);
+    }
+    if (r.method == 'POST' && path == '/notifications/read-all') {
+      if (readAllStatus != 200) {
+        return http.Response('{"detail":"Not Found"}', readAllStatus);
+      }
+      readUpTo = (jsonDecode(r.body) as Map)['up_to_id'] as int;
+      return ok({'read': 1, 'up_to_id': readUpTo});
+    }
+    if (path == '/zones/1/thresholds') {
+      if (thresholdsStatus != 200) {
+        return http.Response(
+            jsonEncode({'detail': thresholdsDetail}), thresholdsStatus);
+      }
+      if (r.method == 'PUT') {
+        final b = jsonDecode(r.body) as Map;
+        low = (b['low'] as num).toDouble();
+        high = (b['high'] as num).toDouble();
+      }
+      return ok({
+        'zone_id': 1,
+        'name': 'Field A',
+        'low': low,
+        'high': high,
+        'effective': {'low': low, 'high': high},
+        'source': 'zone',
+        'updated_at': nowEpoch,
+      });
     }
     if (r.method == 'GET' && path == '/reports/summary') {
       return ok({'watering_sessions': 3, 'estimated_liters': 12.5});
@@ -478,6 +517,420 @@ void main() {
       api.commandStatuses = ['done'];
       await svc.stopAll();
       expect(svc.refillStatus.busy, isFalse);
+    });
+  });
+
+  group('alerts', () {
+    test('rows carry their id; cleared (read) rows are not listed', () async {
+      api.extraNotifications = [
+        {
+          'id': 9,
+          'event_type': 'actuator_failure',
+          'severity': 'critical',
+          'message': 'lockout: no flow',
+          'created_at': api.nowEpoch - 30,
+          'read_at': null,
+        },
+        {
+          'id': 8,
+          'event_type': 'device_timeout',
+          'severity': 'high',
+          'message': 'old',
+          'created_at': api.nowEpoch - 90,
+          'read_at': api.nowEpoch - 10,
+        },
+      ];
+      await svc.refresh();
+      expect(svc.notifications.map((n) => n['id']), [7, 9].reversed.toList());
+      expect(svc.notifications.first['title'], 'Actuator failure');
+      expect(svc.notifications.first['isWarning'], isTrue);
+    });
+
+    test('Clear hides at once and marks the shown alerts read (up_to_id)',
+        () async {
+      api.extraNotifications = [
+        {
+          'id': 9,
+          'event_type': 'actuator_failure',
+          'severity': 'critical',
+          'message': 'lockout: no flow',
+          'created_at': api.nowEpoch - 30,
+          'read_at': null,
+        },
+      ];
+      await svc.refresh();
+      expect(svc.notifications, hasLength(2));
+      api.now = api.now.add(const Duration(seconds: 1));
+      svc.clearNotifications();
+      expect(svc.notifications, isEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final post = api.posts().singleWhere(
+          (r) => r.url.path == '/notifications/read-all');
+      expect(jsonDecode(post.body), {'up_to_id': 9});
+    });
+
+    test('a failed server clear leaves a warning', () async {
+      api.readAllStatus = 404;
+      await svc.refresh();
+      svc.clearNotifications();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final n = svc.notifications.single;
+      expect(n['title'], 'Alerts not cleared on the server');
+      expect(n['isWarning'], isTrue);
+    });
+
+    test('Clear with only local entries sends nothing', () async {
+      svc.clearNotifications();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(api.posts(), isEmpty);
+    });
+  });
+
+  group('thresholds', () {
+    test('load reads GET /zones/{id}/thresholds', () async {
+      final r = await svc.loadThresholds('1');
+      expect(r.error, isNull);
+      expect(r.value!.low, 30);
+      expect(r.value!.high, 55);
+      expect(r.value!.name, 'Field A');
+      expect(api.requests.last.url.path, '/zones/1/thresholds');
+    });
+
+    test('save sends PUT {low, high} and updates the zone threshold',
+        () async {
+      await svc.refresh();
+      final r = await svc.saveThresholds('1', 25, 60);
+      expect(r.error, isNull);
+      final put = api.requests.lastWhere((r) => r.method == 'PUT');
+      expect(put.url.path, '/zones/1/thresholds');
+      expect(jsonDecode(put.body), {'low': 25.0, 'high': 60.0});
+      expect(put.headers['Authorization'], 'Bearer id-token-1');
+      expect(r.value!.high, 60);
+      expect(svc.zones[0].threshold, 25);
+      expect(svc.notifications.first['title'], 'Thresholds saved');
+    });
+
+    test('a gap below 5 % is refused without a request', () async {
+      final r = await svc.saveThresholds('1', 40, 43);
+      expect(r.error, contains('5 %'));
+      expect(api.requests.where((r) => r.method == 'PUT'), isEmpty);
+      expect((await svc.saveThresholds('1', -1, 50)).error, isNotNull);
+      expect((await svc.saveThresholds('1', 50, 101)).error, isNotNull);
+    });
+
+    test('server refusals come back as the error text, nothing throws',
+        () async {
+      api.thresholdsStatus = 409;
+      api.thresholdsDetail = 'Zone 1 uses the thresholds of plant 2';
+      final r = await svc.saveThresholds('1', 25, 60);
+      expect(r.value, isNull);
+      expect(r.error, 'Zone 1 uses the thresholds of plant 2');
+      expect((await svc.loadThresholds('1')).error, isNotNull);
+    });
+
+    test('an older server without the route reports an error', () async {
+      api.thresholdsStatus = 404;
+      api.thresholdsDetail = 'Not Found';
+      expect((await svc.loadThresholds('1')).error, 'Not Found');
+    });
+  });
+
+  group('stop_all', () {
+    Map<String, dynamic> lastBody() =>
+        jsonDecode(api.posts().last.body) as Map<String, dynamic>;
+
+    test('done: stopStatus is a success, body is stop_all', () async {
+      await svc.refresh();
+      api.commandStatuses = ['done'];
+      expect(svc.stopStatus.label, isNull);
+      final labels = <String?>[];
+      svc.addListener(() => labels.add(svc.stopStatus.label));
+
+      await svc.stopAll();
+
+      expect(lastBody()['type'], 'stop_all');
+      expect(labels.first, 'Stopping…');
+      expect(svc.stopStatus.label, startsWith('Stopped'));
+      expect(svc.stopStatus.warning, isFalse);
+      expect(svc.stopStatus.busy, isFalse);
+    });
+
+    test('rejected / failed show the Pi\'s reason as a warning', () async {
+      await svc.refresh();
+      api.commandStatuses = ['rejected'];
+      api.ackDetail = 'busy';
+      await svc.stopAll();
+      expect(svc.stopStatus.label, 'Stop rejected: busy');
+      expect(svc.stopStatus.warning, isTrue);
+
+      api.commandStatuses = ['failed'];
+      api.ackDetail = 'control loop busy';
+      await svc.stopAll();
+      expect(svc.stopStatus.label, 'Stop failed: control loop busy');
+      expect(svc.stopStatus.warning, isTrue);
+    });
+
+    test('expired and cloud errors are warnings', () async {
+      await svc.refresh();
+      api.commandStatuses = ['queued', 'expired'];
+      await svc.stopAll();
+      expect(svc.stopStatus.label, startsWith('Stop expired'));
+      expect(svc.stopStatus.warning, isTrue);
+
+      api.postStatus = 409;
+      await svc.stopAll();
+      expect(svc.stopStatus.label, startsWith('Stop failed'));
+      expect(svc.stopStatus.warning, isTrue);
+    });
+
+    test('the result is shown for 20 s only', () async {
+      await svc.refresh();
+      api.commandStatuses = ['done'];
+      await svc.stopAll();
+      expect(svc.stopStatus.label, isNotNull);
+      api.now = api.now.add(const Duration(seconds: 21));
+      expect(svc.stopStatus.label, isNull);
+    });
+
+    test('stop_all ends "Refilling…" and a stale P2 "on" does not bring it back',
+        () async {
+      api.p2State = 'on';
+      api.p2At = api.nowEpoch - 10;
+      await svc.refresh();
+      expect(svc.refillStatus.running, isTrue);
+      expect(svc.refillStatus.label, 'Refilling…');
+
+      api.commandStatuses = ['done'];
+      await svc.stopAll();
+      // The registry still has the old "on" (reported before the stop).
+      await svc.refresh();
+      expect(svc.refillStatus.label, isNull);
+      expect(svc.refillStatus.running, isFalse);
+
+      // The Pi reports P2 off; later a newer "on" (a new refill) counts.
+      api.now = api.now.add(const Duration(seconds: 10));
+      api.p2State = 'on';
+      api.p2At = api.nowEpoch;
+      await svc.refresh();
+      expect(svc.refillStatus.label, 'Refilling…');
+    });
+
+    test('rejected stop leaves the refill running', () async {
+      api.p2State = 'on';
+      api.p2At = api.nowEpoch - 10;
+      await svc.refresh();
+      api.commandStatuses = ['rejected'];
+      await svc.stopAll();
+      expect(svc.refillStatus.label, 'Refilling…');
+    });
+  });
+
+  group('Watering… label and its stop path', () {
+    test('label is "Watering…" only after ACK done or a valve reported on',
+        () async {
+      await svc.refresh();
+      expect(svc.zoneStatusLabel('1'), isNull);
+      await svc.waterZone('1');
+      expect(svc.zoneStatusLabel('1'), 'Watering…');
+      expect(svc.zoneStatusLabel('2'), isNull);
+    });
+
+    test('tapping the pump of a watering zone sends stop_all', () async {
+      await svc.refresh();
+      await svc.waterZone('1');
+      expect(svc.zones[0].pumpActive, isTrue);
+      api.commandStatuses = ['done'];
+      svc.togglePump('1');
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect((jsonDecode(api.posts().last.body) as Map)['type'], 'stop_all');
+      expect(svc.zoneStatusLabel('1'), isNull);
+    });
+
+    test('every zone shows "Stopping…" while stop_all is in flight', () async {
+      await svc.refresh();
+      await svc.waterZone('1');
+      final labels = <String?>[];
+      svc.addListener(() => labels.add(svc.zoneStatusLabel('1')));
+      api.commandStatuses = ['queued', 'done'];
+      await svc.stopAll();
+      expect(labels.first, 'Stopping…');
+      expect(labels.last, isNull);
+    });
+
+    test('a stale valve "on" report does not revive "Watering…" after a stop',
+        () async {
+      await svc.refresh();
+      await svc.waterZone('1');
+      api.sv3State = 'on';
+      api.sv3At = api.nowEpoch - 3; // reported before the stop
+      api.commandStatuses = ['done'];
+      await svc.stopAll();
+      await svc.refresh();
+      expect(svc.zones[0].pumpActive, isFalse);
+      expect(svc.zoneStatusLabel('1'), isNull);
+
+      // A newer "on" (someone started another run) counts again.
+      api.now = api.now.add(const Duration(seconds: 10));
+      api.sv3At = api.nowEpoch;
+      await svc.refresh();
+      expect(svc.zoneStatusLabel('1'), 'Watering…');
+    });
+
+    test('a stop the Pi rejects leaves "Watering…" on', () async {
+      await svc.refresh();
+      await svc.waterZone('1');
+      api.commandStatuses = ['rejected'];
+      await svc.stopAll();
+      expect(svc.zoneStatusLabel('1'), 'Watering…');
+      expect(svc.stopStatus.warning, isTrue);
+    });
+
+    test('a failed start never shows "Watering…" (failed ACK)', () async {
+      api.commandStatuses = ['failed'];
+      api.ackDetail = 'control loop busy';
+      await svc.refresh();
+      await svc.waterZone('1');
+      expect(svc.zoneStatusLabel('1'), 'Failed: control loop busy');
+      expect(svc.zones[0].pumpActive, isFalse);
+    });
+  });
+
+  group('set_actuator', () {
+    Map<String, dynamic> lastBody() =>
+        jsonDecode(api.posts().last.body) as Map<String, dynamic>;
+
+    test('body is right; ACK done shows "Running…"', () async {
+      await svc.refresh();
+      final labels = <String?>[];
+      svc.addListener(() => labels.add(svc.actuatorStatus('SV3').label));
+      expect(svc.actuatorStatus('SV3').label, isNull);
+
+      await svc.setActuator('SV3', durationS: 30);
+
+      expect(lastBody(), {
+        'device_id': 'rayyeport',
+        'type': 'set_actuator',
+        'args': {'actuator': 'SV3', 'on': true, 'duration_s': 30},
+        'ttl_s': 120,
+      });
+      expect(labels, containsAllInOrder(['Sending…', 'Queued…']));
+      expect(svc.actuatorStatus('SV3').label, 'Running…');
+      expect(svc.actuatorStatus('SV3').busy, isTrue);
+      expect(svc.actuatorStatus('SV3').warning, isFalse);
+      expect(svc.actuatorStatus('SV1').label, isNull); // others unaffected
+    });
+
+    test('only SV1-SV4 and P2 are ever sent (P1, MV1, unknown are not)',
+        () async {
+      expect(IrrigationService.manualActuators, ['SV1', 'SV2', 'SV3', 'SV4', 'P2']);
+      await svc.refresh();
+      for (final id in ['P1', 'MV1', 'XX']) {
+        await svc.setActuator(id);
+      }
+      expect(api.posts(), isEmpty);
+      for (final id in IrrigationService.manualActuators) {
+        await svc.setActuator(id, durationS: 15);
+        api.now = api.now.add(const Duration(seconds: 20));
+        await svc.refresh();
+      }
+      final sent = [
+        for (final r in api.posts())
+          ((jsonDecode(r.body) as Map)['args'] as Map)['actuator']
+      ];
+      expect(sent, IrrigationService.manualActuators);
+    });
+
+    test('duration is clamped to 1..600 s', () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 9999);
+      expect((lastBody()['args'] as Map)['duration_s'], 600);
+      api.commandStatuses = ['done'];
+      await svc.setActuator('SV4', durationS: 0);
+      expect((lastBody()['args'] as Map)['duration_s'], 1);
+    });
+
+    test('ends when the Pi reports it off after the ACK, not before',
+        () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 300);
+      api.sv3State = 'off';
+      api.sv3At = api.nowEpoch - 5; // stale
+      await svc.refresh();
+      expect(svc.actuatorStatus('SV3').label, 'Running…');
+
+      api.now = api.now.add(const Duration(seconds: 20));
+      api.sv3At = api.nowEpoch;
+      await svc.refresh();
+      expect(svc.actuatorStatus('SV3').label, isNull);
+      expect(svc.actuatorStatus('SV3').busy, isFalse);
+    });
+
+    test('optimistic state times out after duration_s', () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 15);
+      api.now = api.now.add(const Duration(seconds: 16));
+      await svc.refresh();
+      expect(svc.actuatorStatus('SV3').busy, isFalse);
+    });
+
+    test('rejected / failed / expired are warnings, never "Running…"',
+        () async {
+      await svc.refresh();
+      api.commandStatuses = ['rejected'];
+      api.ackDetail = 'SV1 and SV2 never together';
+      await svc.setActuator('SV3');
+      var s = svc.actuatorStatus('SV3');
+      expect(s.label, 'Rejected: SV1 and SV2 never together');
+      expect(s.warning, isTrue);
+      expect(s.busy, isFalse);
+      expect(svc.notifications.first['isWarning'], isTrue);
+
+      api.commandStatuses = ['failed'];
+      api.ackDetail = 'edge error';
+      await svc.setActuator('SV3');
+      s = svc.actuatorStatus('SV3');
+      expect(s.label, 'Failed: edge error');
+      expect(s.warning, isTrue);
+
+      api.commandStatuses = ['queued', 'expired'];
+      await svc.setActuator('SV3');
+      s = svc.actuatorStatus('SV3');
+      expect(s.label, 'Pi did not pick it up');
+      expect(s.warning, isTrue);
+    });
+
+    test('cloud error on POST is a warning', () async {
+      api.postStatus = 409;
+      await svc.refresh();
+      await svc.setActuator('SV3');
+      expect(svc.actuatorStatus('SV3').warning, isTrue);
+      expect(svc.actuatorStatus('SV3').label, isNotNull);
+    });
+
+    test('a disabled actuator sends nothing', () async {
+      api.sv3Enabled = false;
+      await svc.refresh();
+      await svc.setActuator('SV3');
+      expect(api.posts(), isEmpty);
+      expect(svc.actuatorStatus('SV3').label, 'Disabled in the system');
+      expect(svc.actuatorStatus('SV3').warning, isTrue);
+    });
+
+    test('two quick taps queue only one command', () async {
+      await svc.refresh();
+      await Future.wait([svc.setActuator('SV3'), svc.setActuator('SV3')]);
+      expect(api.posts(), hasLength(1));
+    });
+
+    test('reported on counts as running; stop_all done clears it', () async {
+      api.sv3State = 'on';
+      api.sv3At = api.nowEpoch - 5;
+      await svc.refresh();
+      expect(svc.actuatorStatus('SV3').label, 'Running…');
+      api.commandStatuses = ['done'];
+      await svc.stopAll();
+      await svc.refresh(); // stale "on" is ignored after the stop
+      expect(svc.actuatorStatus('SV3').label, isNull);
     });
   });
 

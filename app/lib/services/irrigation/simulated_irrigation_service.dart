@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import '../../models/plant_zone.dart';
+import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
 
 /// Offline stand-in for the real backend: random moisture drift on a 4 s
@@ -47,7 +48,47 @@ class SimulatedIrrigationService extends IrrigationService {
   @override
   TankRefillStatus get refillStatus => _refillUntil == null
       ? TankRefillStatus.idle
-      : const TankRefillStatus(label: 'Refilling…', busy: true);
+      : const TankRefillStatus(
+          label: 'Refilling…', busy: true, running: true);
+
+  /// Simulated manual outputs: actuator id -> when they switch off again.
+  final Map<String, DateTime> _manualUntil = {};
+  bool _stopped = false;
+
+  @override
+  CommandStatus get stopStatus => _stopped
+      ? const CommandStatus(label: 'Stopped: everything switched off.')
+      : CommandStatus.idle;
+
+  /// Stops every simulated run, manual output and refill.
+  @override
+  Future<void> stopAll() async {
+    _refillUntil = null;
+    _manualUntil.clear();
+    _zones = [for (final z in _zones) z.copyWith(pumpActive: false)];
+    _stopped = true;
+    _addNotification('Stopped', 'All watering stopped.', isInfo: true);
+    notifyListeners();
+  }
+
+  @override
+  CommandStatus actuatorStatus(String actuatorId) {
+    final until = _manualUntil[actuatorId];
+    return until != null && DateTime.now().isBefore(until)
+        ? const CommandStatus(label: 'Running…', busy: true)
+        : CommandStatus.idle;
+  }
+
+  @override
+  Future<void> setActuator(String actuatorId, {int durationS = 30}) async {
+    if (!IrrigationService.manualActuators.contains(actuatorId)) return;
+    final run = durationS.clamp(1, IrrigationService.maxManualSeconds);
+    _manualUntil[actuatorId] = DateTime.now().add(Duration(seconds: run));
+    _stopped = false;
+    _addNotification('$actuatorId on', 'Simulated: on for up to $run s.',
+        isInfo: true);
+    notifyListeners();
+  }
 
   /// Simulated refill: the tank rises each tick until it reaches 90 % or the
   /// time is up.
@@ -56,6 +97,7 @@ class SimulatedIrrigationService extends IrrigationService {
     if (_refillUntil != null) return;
     final run = durationS.clamp(1, IrrigationService.maxRefillSeconds);
     _refillUntil = DateTime.now().add(Duration(seconds: run));
+    _stopped = false;
     _addNotification('Refilling tank', 'P2 started for up to $run s.',
         isInfo: true);
     notifyListeners();
@@ -83,6 +125,10 @@ class SimulatedIrrigationService extends IrrigationService {
 
   void _tick() {
     bool changed = _tickRefill();
+    final now = DateTime.now();
+    final before = _manualUntil.length;
+    _manualUntil.removeWhere((_, until) => !now.isBefore(until));
+    if (_manualUntil.length != before) changed = true;
     for (int i = 0; i < _zones.length; i++) {
       final z = _zones[i];
       double newMoisture = z.moisture;
@@ -155,6 +201,34 @@ class SimulatedIrrigationService extends IrrigationService {
     if (idx == -1) return;
     _zones[idx] = _zones[idx].copyWith(threshold: value);
     notifyListeners();
+  }
+
+  /// Simulated "high" per zone (the simulation itself stops at low + 20).
+  final Map<String, double> _highs = {};
+
+  @override
+  Future<ThresholdsResult> loadThresholds(String zoneId) async {
+    final idx = _zones.indexWhere((z) => z.id == zoneId);
+    if (idx == -1) return const ThresholdsResult.failed('Unknown zone');
+    final z = _zones[idx];
+    return ThresholdsResult.ok(ZoneThresholds(
+        zoneId: z.id,
+        name: z.name,
+        low: z.threshold,
+        high: _highs[z.id] ?? (z.threshold + 20).clamp(0, 100).toDouble()));
+  }
+
+  @override
+  Future<ThresholdsResult> saveThresholds(
+      String zoneId, double low, double high) async {
+    final bad = ZoneThresholds.validate(low, high);
+    if (bad != null) return ThresholdsResult.failed(bad);
+    if (!_zones.any((z) => z.id == zoneId)) {
+      return const ThresholdsResult.failed('Unknown zone');
+    }
+    _highs[zoneId] = high;
+    setThreshold(zoneId, low);
+    return loadThresholds(zoneId);
   }
 
   @override

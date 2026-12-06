@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../services/irrigation/irrigation_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/status_banner.dart';
 import '../widgets/water_tank.dart';
 
 /// Water tank: level and a manual refill (P2, the well pump).
@@ -11,6 +12,9 @@ import '../widgets/water_tank.dart';
 /// [IrrigationService.maxRefillSeconds]). The Pi decides: "Refilling…" means
 /// P2 started, not that the tank is full; it may stop early (tank full) or
 /// refuse (e.g. during a zone run) - that is shown as a warning.
+///
+/// While "Refilling…" is shown, "Stop refill" sends `stop_all` (the API has no
+/// refill-only stop, so it stops everything) and shows the Pi's answer.
 class TankScreen extends StatefulWidget {
   const TankScreen({Key? key}) : super(key: key);
 
@@ -28,6 +32,7 @@ class _TankScreenState extends State<TankScreen> {
     final svc = context.watch<IrrigationService>();
     final level = svc.systemStatus.waterTankLevel;
     final refill = svc.refillStatus;
+    final stop = svc.stopStatus;
 
     return Scaffold(
       backgroundColor: AppTheme.sand,
@@ -40,25 +45,27 @@ class _TankScreenState extends State<TankScreen> {
         Center(child: WaterTank(level: level, height: 160, width: 70)),
         const SizedBox(height: 24),
         if (refill.label != null)
-          Container(
-            key: const Key('refill-status'),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            margin: const EdgeInsets.only(bottom: 16),
-            decoration: BoxDecoration(
-              color: (refill.warning ? AppTheme.amber : AppTheme.water)
-                  .withAlpha(38),
-              borderRadius: BorderRadius.circular(10),
+          StatusBanner(
+              key: const Key('refill-status'),
+              label: refill.label!,
+              warning: refill.warning),
+        // Stop refill: only while the Pi is refilling. stop_all stops
+        // everything (there is no refill-only stop).
+        if (refill.running)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 16),
+            child: OutlinedButton.icon(
+              key: const Key('stop-refill-button'),
+              onPressed: stop.busy ? null : svc.stopAll,
+              icon: const Icon(Icons.stop_circle_outlined),
+              label: Text(stop.busy ? 'Stopping…' : 'Stop refill'),
             ),
-            child: Row(children: [
-              Icon(
-                  refill.warning
-                      ? Icons.warning_amber_rounded
-                      : Icons.water_drop_outlined,
-                  color: refill.warning ? AppTheme.amber : AppTheme.water),
-              const SizedBox(width: 8),
-              Expanded(child: Text(refill.label!)),
-            ]),
           ),
+        if (stop.label != null && !stop.busy)
+          StatusBanner(
+              key: const Key('stop-status'),
+              label: stop.label!,
+              warning: stop.warning),
         const Text('Refill duration',
             style: TextStyle(fontWeight: FontWeight.w600, color: AppTheme.soil)),
         const SizedBox(height: 8),

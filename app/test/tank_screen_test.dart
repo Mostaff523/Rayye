@@ -5,18 +5,31 @@ import 'package:rayye/models/plant_zone.dart';
 import 'package:rayye/screens/tank_screen.dart';
 import 'package:rayye/services/irrigation/irrigation_service.dart';
 
-/// Records refill requests; the refill status is set by the test.
+/// Records refill and stop requests; the statuses are set by the test.
 class _FakeService extends IrrigationService {
   final requested = <int>[];
+  int stops = 0;
   TankRefillStatus status = TankRefillStatus.idle;
+  CommandStatus stop = CommandStatus.idle;
 
   void set(TankRefillStatus s) {
     status = s;
     notifyListeners();
   }
 
+  void setStop(CommandStatus s) {
+    stop = s;
+    notifyListeners();
+  }
+
   @override
   TankRefillStatus get refillStatus => status;
+
+  @override
+  CommandStatus get stopStatus => stop;
+
+  @override
+  Future<void> stopAll() async => stops++;
 
   @override
   Future<void> refillTank({int durationS = 60}) async =>
@@ -73,6 +86,68 @@ void main() {
     await tester.tap(find.byKey(const Key('refill-button')));
     await tester.pump();
     expect(svc.requested, [300]);
+  });
+
+  const refilling =
+      TankRefillStatus(label: 'Refilling…', busy: true, running: true);
+
+  testWidgets('Stop refill is hidden unless the tank shows "Refilling…"',
+      (tester) async {
+    await show(tester);
+    expect(find.byKey(const Key('stop-refill-button')), findsNothing);
+    svc.set(const TankRefillStatus(label: 'Queued…', busy: true));
+    await tester.pump();
+    expect(find.byKey(const Key('stop-refill-button')), findsNothing);
+    svc.set(refilling);
+    await tester.pump();
+    expect(find.byKey(const Key('stop-refill-button')), findsOneWidget);
+    expect(find.text('Stop refill'), findsOneWidget);
+  });
+
+  testWidgets('Stop refill sends stop_all once and is disabled meanwhile',
+      (tester) async {
+    await show(tester);
+    svc.set(refilling);
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('stop-refill-button')));
+    await tester.pump();
+    expect(svc.stops, 1);
+
+    svc.setStop(const CommandStatus(label: 'Stopping…', busy: true));
+    await tester.pump();
+    expect(find.text('Stopping…'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('stop-refill-button')));
+    await tester.pump();
+    expect(svc.stops, 1); // button disabled while the stop is in flight
+  });
+
+  testWidgets('a successful stop shows a success banner, button gone',
+      (tester) async {
+    await show(tester);
+    svc.set(refilling);
+    await tester.pump();
+    svc.set(TankRefillStatus.idle);
+    svc.setStop(const CommandStatus(label: 'Stopped: the Pi switched everything off.'));
+    await tester.pump();
+    expect(find.byKey(const Key('stop-refill-button')), findsNothing);
+    expect(find.text('Stopped: the Pi switched everything off.'),
+        findsOneWidget);
+    expect(find.byIcon(Icons.warning_amber_rounded), findsNothing);
+  });
+
+  testWidgets('a failed stop shows a warning and Refilling… keeps its button',
+      (tester) async {
+    await show(tester);
+    svc.set(refilling);
+    svc.setStop(const CommandStatus(
+        label: 'Stop rejected: busy', warning: true));
+    await tester.pump();
+    expect(find.text('Stop rejected: busy'), findsOneWidget);
+    expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+    expect(find.byKey(const Key('stop-refill-button')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('stop-refill-button')));
+    await tester.pump();
+    expect(svc.stops, 1); // can try again
   });
 
   testWidgets('"Refilling…" is shown and disables the button',
