@@ -309,14 +309,20 @@ def t_auto_refill(folder):
 
 
 def t_refill_cap(folder):
-    # Dry well: P2 runs 300 s, stops (warning event), rests 600 s.
-    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=WET)
+    # Dry well: P2 runs 300 s, stops (warning event), rests 600 s, then the automatic refill
+    # starts again (the tank is still <= 25 %). speed=1 keeps the soil wet: no zone run interferes.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=WET,
+                                          speed=1.0)
     world.refill_lpm = 0.0
-    run(c, clock, 700, world=world)
+    run(c, clock, 1000, world=world)
     p2 = [(t, x) for t, x in sets(mega) if x.startswith("P2")]
-    assert [x for _, x in p2] == ["P2 1", "P2 0"], p2
-    assert 299 <= p2[1][0] - p2[0][0] <= 302, p2
-    assert any("max refill time 300 s" in e for e in events(storage))
+    assert [x for _, x in p2][:3] == ["P2 1", "P2 0", "P2 1"], p2
+    assert 299 <= p2[1][0] - p2[0][0] <= 302, f"300 s cap: {p2}"
+    assert 599 <= p2[2][0] - p2[1][0] <= 602, f"600 s rest, then the next refill: {p2}"
+    ev = events(storage)
+    assert any("max refill time 300 s" in e and "resting 600 s" in e for e in ev), ev
+    assert sum("P2 refill ON (water tank 20% <= 25%)" in e for e in ev) == 2, ev
+    assert overlaps(mega) == [] and "P1 1" not in names(mega)
 
 
 def t_refill_no_overlap(folder):
@@ -511,6 +517,246 @@ def t_stop_all_holds_auto_refill(folder):
     assert ons_at[0] < 5 and 300 <= ons_at[1] < 305, p2
     assert ons_at[2] >= 604, f"auto refill resumed only after the 600 s hold: {p2}"
     assert any("P2 refill OFF: cloud stop_all" in e for e in events(storage)), events(storage)
+
+
+# --------------------------------------------------------------------------- MV1 (Tuya)
+# FAKE values only - the real id / local key live in devices.json on the Pi.
+FAKE_ID, FAKE_KEY = "fakeDevId0123456789", "fakeLocalKey!0123"
+
+
+class FakeTuyaDevice:
+    """Stands in for tinytuya.OutletDevice. mode: ok | slow (dps follows after 3 reads) |
+    stuck (never moves) | offline (tinytuya error dicts) | raise (exceptions quoting the secrets)."""
+    instances = []
+
+    def __init__(self, dev_id, address=None, local_key="", version=3.1, **kwargs):
+        self.args = {"id": dev_id, "address": address, "key": local_key, "version": version, **kwargs}
+        self.mode, self.dps, self.target, self.reads, self.sets = "ok", {"1": True}, None, 0, []
+        FakeTuyaDevice.instances.append(self)
+
+    def set_socketTimeout(self, s):
+        self.args["socket_timeout"] = s
+
+    def set_socketRetryLimit(self, n):
+        self.args["retry_limit"] = n
+
+    def set_value(self, index, value, nowait=False):
+        self.sets.append((index, value))
+        if self.mode == "raise":
+            raise OSError(f"socket to {self.args['id']} failed, key {self.args['key']}")
+        if self.mode == "offline":
+            return {"Error": "Network Error: Device Unreachable", "Err": "905", "Payload": None}
+        if self.mode == "ok":
+            self.dps[index] = value
+        elif self.mode == "slow":
+            self.target, self.reads = (index, value), 0
+        return {"dps": dict(self.dps)}
+
+    def status(self, nowait=False):
+        if self.mode == "raise":
+            raise OSError(f"status {self.args['id']}/{self.args['key']}")
+        if self.mode == "offline":
+            return {"Error": "Network Error: Device Unreachable", "Err": "905", "Payload": None}
+        self.reads += 1
+        if self.mode == "slow" and self.target and self.reads >= 3:
+            self.dps[self.target[0]] = self.target[1]
+        return {"devId": self.args["id"], "dps": dict(self.dps)}
+
+
+FAKE_TINYTUYA = SimpleNamespace(OutletDevice=FakeTuyaDevice)
+
+
+class VirtualTime:
+    """Driver-local time: its polling sleeps must not move the controller's FakeClock
+    (in production the driver runs in MV1Control's worker thread)."""
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def devices_file(folder, devices, filename="devices.json"):
+    import json
+    path = Path(folder) / filename
+    path.write_text(json.dumps(devices), encoding="utf-8")
+    return path
+
+
+class LogCapture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+    def __enter__(self):
+        self._levels = {n: logging.getLogger(n).level for n in ("rayye.mv1", "rayye.main")}
+        for n in self._levels:
+            logging.getLogger(n).setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        self._handlers, root.handlers = root.handlers, [self]   # capture only, print nothing
+        return self
+
+    def __exit__(self, *exc):
+        logging.getLogger().handlers = self._handlers
+        for n, level in self._levels.items():
+            logging.getLogger(n).setLevel(level)
+
+
+def no_secrets(*texts):
+    for text in texts:
+        assert FAKE_ID not in str(text) and FAKE_KEY not in str(text), f"secret leaked: {text}"
+
+
+def tuya_valve(folder, mode="ok", **kwargs):
+    from edge.mv1_tuya import make_mv1
+    vt = VirtualTime()
+    path = devices_file(folder, [{"name": "Garden valve", "id": FAKE_ID, "key": FAKE_KEY,
+                                  "ip": "192.168.1.50", "version": "3.4"}])
+    valve = make_mv1("tuya", devices_path=path, tinytuya_module=FAKE_TINYTUYA,
+                     sleep=vt.sleep, monotonic=vt.now, **kwargs)
+    FakeTuyaDevice.instances[-1].mode = mode
+    return valve, FakeTuyaDevice.instances[-1], vt
+
+
+def t_mv1_tuya_driver(folder):
+    from edge.mv1_tuya import MV1ConfigError, MV1Error, load_tuya_device
+    with LogCapture() as logs:
+        # devices.json: one device -> picked; ip / version taken from it; socket limits set.
+        valve, dev, vt = tuya_valve(folder)
+        assert dev.args["id"] == FAKE_ID and dev.args["key"] == FAKE_KEY and dev.args["address"] == "192.168.1.50"
+        assert dev.args["version"] == 3.4 and dev.args["retry_limit"] == 1 and dev.args["connection_retry_limit"] == 1
+        assert valve.state == "unknown" and not valve.simulated, "never assume a position"
+        assert valve.read_state() == "open", "state read: dps 1 True = open"
+        assert valve.close() and valve.state == "closed" and dev.sets[-1] == ("1", False)
+        assert valve.open() and valve.state == "open" and dev.sets[-1] == ("1", True)
+        # Slow valve: confirmed once the data point follows (polls, no failure).
+        dev.mode = "slow"
+        assert valve.close() and valve.state == "closed" and vt.t >= 2.0
+        # Stuck valve: no confirmation within the travel timeout -> MV1Error, state unknown,
+        # the set command was re-sent while waiting.
+        dev.mode, vt.t, n_sets = "stuck", 0.0, len(dev.sets)
+        try:
+            valve.open()
+            raise AssertionError("expected MV1Error")
+        except MV1Error as error:
+            assert "not confirmed 'open' within 15 s" in str(error) and "still False" in str(error), error
+            stuck_msg = str(error)
+        assert valve.state == "unknown" and 15.0 <= vt.t <= 16.5, vt.t
+        assert len(dev.sets) - n_sets >= 3, "re-sent every 5 s"
+        # Offline: tinytuya error dict -> MV1Error with the error text + code; read -> unknown.
+        dev.mode = "offline"
+        try:
+            valve.close()
+            raise AssertionError("expected MV1Error")
+        except MV1Error as error:
+            assert "Device Unreachable (Err 905)" in str(error), error
+            offline_msg = str(error)
+        assert valve.read_state() == "unknown"
+        # Exceptions that quote the id / key are redacted.
+        dev.mode = "raise"
+        try:
+            valve.open()
+            raise AssertionError("expected MV1Error")
+        except MV1Error as error:
+            assert "OSError" in str(error) and "***" in str(error), error
+            raise_msg = str(error)
+        no_secrets(stuck_msg, offline_msg, raise_msg, repr(valve), valve.status(), *logs.lines)
+        # Several devices: --mv1-name picks one (case-insensitive); otherwise a clear error.
+        two = devices_file(folder, [{"name": "Lamp", "id": "x1", "key": "k1"},
+                                    {"name": "MV1 valve", "id": FAKE_ID, "key": FAKE_KEY}], "two.json")
+        assert load_tuya_device(two, name="mv1 VALVE")["id"] == FAKE_ID
+        assert load_tuya_device(two, name="mv1 VALVE")["ip"] == "" and \
+            load_tuya_device(two, name="mv1 VALVE")["version"] == 3.3
+        errors = []
+        for path, name in ((two, None), (two, "Pump"), (Path(folder) / "missing.json", None),
+                           (devices_file(folder, [{"name": "MV1", "id": FAKE_ID}], "nokey.json"), None)):
+            try:
+                load_tuya_device(path, name=name)
+                raise AssertionError("expected MV1ConfigError")
+            except MV1ConfigError as error:
+                errors.append(str(error))
+        assert "holds 2 devices" in errors[0] and "0 devices named 'Pump'" in errors[1], errors
+        assert "not found" in errors[2] and "no id or no local key" in errors[3], errors
+        no_secrets(*errors)
+        # No ip in devices.json -> tinytuya auto-discovery; RAYYE_MV1_IP override wins.
+        valve2, dev2, _ = tuya_valve(folder, address="10.0.0.9")
+        assert dev2.args["address"] == "10.0.0.9"
+
+
+def t_mv1_tuya_run_and_failure(folder):
+    # Real driver (fake tinytuya) behind MV1Control: a normal run opens it before P1 and
+    # closes it after the valves; a valve that never confirms 'open' -> MV1 failure lockout,
+    # P1 never ON. No id / key in events, logs or the status line.
+    dry = {"SM1A": 20, "SM1B": 20, "SM2A": 60, "SM2B": 60}
+    with LogCapture() as logs:
+        valve, dev, _ = tuya_valve(folder)
+        dev.dps["1"] = False
+        clock, c, mega, world, storage = make(folder, valve=valve, moisture=dry)
+        run(c, clock, 120, world=world)
+        assert "P1 1" in names(mega) and c.lockout is None, (names(mega), c.lockout)
+        # unknown at start -> closed while idle; open for the run; closed after it (+ at shutdown)
+        assert dev.sets[:3] == [("1", False), ("1", True), ("1", False)], dev.sets
+        assert valve.state == "closed"
+        ok_lines = events(storage) + [c.status_line()]
+
+        valve, dev, _ = tuya_valve(folder, mode="stuck")
+        dev.dps["1"] = False
+        clock, c, mega, world, storage = make(folder, name="t2", valve=valve, moisture=dry)
+        run(c, clock, 30, world=world)
+        assert c.lockout and "MV1 did not reach 'open'" in c.lockout and "not confirmed" in c.lockout, c.lockout
+        assert "P1 1" not in names(mega), names(mega)
+        assert any("LOCKOUT: MV1" in e for e in events(storage)), events(storage)
+        no_secrets(*ok_lines, *events(storage), c.status_line(), *logs.lines)
+
+
+def t_main_mv1_select(folder):
+    # main(): --mv1 tuya with devices.json -> real driver (fake tinytuya), id/key never printed;
+    # missing devices.json -> exit 2 (config error, systemd does not retry); default stays sim.
+    import contextlib
+    import io
+    import sys
+    import edge.main as m
+    path = devices_file(folder, [{"name": "MV1", "id": FAKE_ID, "key": FAKE_KEY, "ip": "192.168.1.50"}])
+    real = sys.modules.get("tinytuya")
+    sys.modules["tinytuya"] = FAKE_TINYTUYA
+    try:
+        with LogCapture() as logs:
+            c, mega, out, warnings = run_main_dry(folder, ["--mega-sim", "unused", "--mv1", "tuya",
+                                                           "--tuya-devices", str(path)])
+        assert not c.mv1.valve.simulated and c.s.mv1_driver == "tuya"
+        assert "MV1: tuya (real)" in out, out
+        assert any("MV1 (tuya) state at start: open" in e for e in events(Storage(Path(folder) / "dry.db")))
+        assert "P1 1" in names(mega) and c.mv1.state == "closed", "run happened, MV1 closed at shutdown"
+        no_secrets(out, *warnings, *logs.lines, *events(Storage(Path(folder) / "dry.db")))
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                m.main(["--mv1", "tuya", "--tuya-devices", str(Path(folder) / "nope.json"),
+                        "--db", str(Path(folder) / "x.db"), "--duration", "0"])
+            raise AssertionError("expected exit 2")
+        except SystemExit as exit_:
+            assert exit_.code == 2 and "Tuya devices file not found" in err.getvalue(), err.getvalue()
+    finally:
+        if real is None:
+            sys.modules.pop("tinytuya", None)
+        else:
+            sys.modules["tinytuya"] = real
+    c, mega, out, warnings = run_main_dry(folder, ["--mega-sim", "unused"])
+    assert c.mv1.valve.simulated and "MV1: simulated" in out
+
+
+def t_status_line_after_shutdown(folder):
+    # Link not up yet -> LINK DOWN; after a normal shutdown -> STOPPED, not LINK DOWN.
+    clock, c, mega, world, storage = make(folder, moisture=WET)
+    assert "LINK DOWN" in c.status_line()
+    run(c, clock, 5, world=world)
+    assert "STOPPED" in c.status_line() and "LINK DOWN" not in c.status_line(), c.status_line()
 
 
 def t_lockout_persists(folder):
@@ -838,7 +1084,7 @@ TESTS = [
     ("Tank-empty hook can be replaced", t_tank_hook_override),
     ("P2 refill hook: 50 % tank left alone, hook replaceable", t_refill_hook),
     ("P2 auto refill: <= 25 % -> 90 %, --no-refill", t_auto_refill),
-    ("P2 auto refill: 300 s cap on a dry well, then rest", t_refill_cap),
+    ("P2 auto refill: 300 s cap on a dry well, 600 s rest, then again", t_refill_cap),
     ("P2 auto refill never overlaps a zone run (configurable)", t_refill_no_overlap),
     ("Cloud water_zone stops a running refill first", t_refill_stopped_by_command),
     ("refill_tank: ACK done = started, P2 off after duration_s", t_manual_refill_duration),
@@ -865,6 +1111,10 @@ TESTS = [
     ("NAK BUSY mid-run -> no lockout, restore after STOPPING=0", t_busy_handled),
     ("Run end stops P1 and P2, then 1 s, then valves", t_pi_stop_order_with_refill),
     ("MegaLink timeout -> LinkDown", t_link_unit),
+    ("MV1 Tuya driver (fake tinytuya): devices.json, confirm, timeout, errors, no secrets", t_mv1_tuya_driver),
+    ("MV1 Tuya driver in a run: opens before P1; no confirmation -> MV1 lockout", t_mv1_tuya_run_and_failure),
+    ("main() --mv1 tuya / sim selection; missing devices.json -> exit 2", t_main_mv1_select),
+    ("Status line after a normal shutdown says STOPPED, not LINK DOWN", t_status_line_after_shutdown),
 ]
 
 

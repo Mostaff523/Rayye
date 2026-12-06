@@ -8,7 +8,7 @@
 
 `edge/edge/service.py` turns the env file into the `edge.main` command line, reads the alpha
 token from `~/rayye/.alpha_token` itself (never in a unit file or a command), forces
-`SIMULATION_MODE=true` (real MV1 driver not written yet – MV1 stays simulated) and refuses
+`SIMULATION_MODE=true` (MV1 stays simulated unless `RAYYE_MV1=tuya`, see below) and refuses
 `RAYYE_CLOUD=production` until production runs API v0.4 and knows `rayyeport`.
 
 > **Lockouts survive restarts:** with a real Mega port a stored lockout (no flow, interlock
@@ -16,7 +16,10 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
 > `LOCKED OUT (kept from an earlier run)` and nothing waters until the cloud `reset_lockout`
 > command or, by hand, `sudo systemctl stop rayye-edge` then one run with `--reset-lockout`
 > (step 6 command + `RAYYE_ARGS=--reset-lockout` for that run only), then `start` again.
-> MV1 is still simulated: run with no water in the pipes (bench / soak test).
+> **MV1 is simulated by default.** `RAYYE_MV1=tuya` in `edge.service.env` drives the real Tuya
+> valve: id + local key come from `~/rayye/devices.json` (tinytuya wizard, Pi only, never copied
+> into the repo or printed). Until the real valve has been tested by hand, run with no water in
+> the pipes (bench / soak test).
 > **No-flow (dry-pump) check is ON** with a real Mega port: on a dry bench the first pump run
 > locks out ("no flow"). For a dry bench / soak test add `--bench` to `RAYYE_ARGS`, and
 > **remove it before any water goes in**.
@@ -30,11 +33,11 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
    ```
    scp -r edge/edge edge/tests edge/deploy edge/requirements.txt mostaff523@<pi-ip>:~/rayye/
    ```
-2. **Install the Python packages** into the venv: `requirements.txt` now has `bleak` (BLE);
-   `pyserial` is needed for the real Mega and is not in it yet.
+2. **Install the Python packages** into the venv. `requirements.txt` has everything the
+   service needs: `pyserial` (real Mega), `bleak` (BLE sensors) and `tinytuya` (real MV1).
    ```
    cd ~/rayye && source .venv/bin/activate
-   pip install -r requirements.txt pyserial
+   pip install -r requirements.txt
    ```
 3. **Check the user's groups** – the service runs as `mostaff523` with its normal groups:
    `dialout` opens `/dev/ttyACM0`, `bluetooth` lets BlueZ scan.

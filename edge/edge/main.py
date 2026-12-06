@@ -32,6 +32,9 @@ Run in simulation (no hardware):
 Real Mega with simulated sensors + MV1:
     python -m edge.main --port COM5            # no-flow (dry-pump) check ON
     python -m edge.main --port COM5 --bench    # DRY bench test only (LEDs / no water): check OFF
+Real Tuya MV1 (tinytuya; id + local key read at run time from devices.json on the Pi, never logged):
+    python -m edge.main --mv1 tuya [--tuya-devices ~/rayye/devices.json] [--mv1-name "MV1"]
+    (or RAYYE_MV1=tuya, RAYYE_TUYA_DEVICES, RAYYE_MV1_NAME, RAYYE_MV1_IP, RAYYE_MV1_DPS; default: simulated)
 ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
     python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json]
 P2 auto refill (water tank <= 25 % -> 90 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
@@ -42,6 +45,7 @@ with a real Mega it persists across restarts until --reset-lockout / the cloud r
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import queue
@@ -57,7 +61,7 @@ from edge.interlocks import (MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, check_switch
                              violations)
 from edge.mega_link import (OUTPUTS, PUMPS, LinkDown, MegaLink, ProcessTransport,
                             ProtocolMismatch, RealClock, SerialTransport)
-from edge.mv1_tuya import MV1Valve
+from edge.mv1_tuya import MV1_DRIVERS, MV1ConfigError, MV1Valve, make_mv1
 from edge.storage import Storage
 from edge.tank_rules import RefillLogic, RefillRule
 
@@ -102,6 +106,7 @@ class Settings:
     pulses_per_litre: float = 450.0  # TBD for the real meter
     status_stopping_s: float = 0.25  # STATUS poll while the Mega runs a safe shutdown
     mv1_timeout_s: float = 30.0
+    mv1_driver: str = "sim"        # "sim" (simulated, default) or "tuya" (real valve, --mv1 tuya)
     status_idle_s: float = 10.0
     status_running_s: float = 1.0
     reconnect_s: float = 5.0
@@ -236,6 +241,7 @@ class Controller:
         self._pump_on_since = None
         self._reboots = []
         self._stop = threading.Event()
+        self._shut_down = False        # shutdown() ran: the link is closed on purpose
         self.started_at = clock.now()
 
         # Cloud commands (docs/ARCHITECTURE.md "Cloud API v0.4"): the poller thread queues them,
@@ -353,6 +359,7 @@ class Controller:
                 pass
         self.mv1.close_blocking()             # pumps are OFF by now
         self.link.close()
+        self._shut_down = True
         self.flow_lpm = 0.0
         self.event("info", "Controller stopped (outputs OFF, MV1 closed)")
 
@@ -976,7 +983,9 @@ class Controller:
         outs = "".join(str(int(self.link.state[n])) for n in OUTPUTS)
         phase = self.phase + (f" Z{self.zone}/{self.source}" if self.zone else "")
         extra = f" | LOCKOUT: {self.lockout}" if self.lockout else ""
-        if not self.link.ready:
+        if self._shut_down:
+            extra += " | STOPPED"          # normal shutdown closed the port: not a fault
+        elif not self.link.ready:
             extra += " | LINK DOWN"
         elif self.link.stopping:
             extra += " | MEGA STOPPING"
@@ -1040,13 +1049,14 @@ class ScenarioHook:
 
 def build_simulation(clock, settings, storage, speed=30.0, mega_proto="2", mega_max_on_s=None,
                      moisture=None, tanks=None, mv1_travel_s=0.5, mv1_async=True,
-                     mega_transport=None, wallclock=time.localtime):
-    """Controller wired to SimulatedMega (or another transport) + World + simulated MV1."""
+                     mega_transport=None, wallclock=time.localtime, valve=None):
+    """Controller wired to SimulatedMega (or another transport) + World + MV1 (simulated
+    unless a real driver is passed as `valve`)."""
     from edge.mega_sim import SimulatedMega, World
 
     sim_mega = SimulatedMega(clock, proto=mega_proto, pulses_per_litre=settings.pulses_per_litre,
                              **({"max_on_s": mega_max_on_s} if mega_max_on_s else {}))
-    valve = MV1Valve(travel_s=mv1_travel_s)
+    valve = valve or MV1Valve(travel_s=mv1_travel_s)
     world = World(clock, sim_mega, valve,
                   sensor_valves={s: z.valve for z in settings.zones for s in z.sensors},
                   speed=speed, seed=1, tanks=tanks,
@@ -1057,7 +1067,7 @@ def build_simulation(clock, settings, storage, speed=30.0, mega_proto="2", mega_
         world.outputs = lambda: link.state   # water follows what the other Mega reports
     mv1 = MV1Control(valve, clock, run_async=mv1_async)
     controller = Controller(link, mv1, world.read_sensors, storage, clock=clock,
-                            settings=settings, simulated=True, wallclock=wallclock)
+                            settings=settings, simulated=valve.simulated, wallclock=wallclock)
     return controller, sim_mega, world
 
 
@@ -1087,16 +1097,25 @@ def main(argv=None):
     parser.add_argument("--ble-adapter", help="with --sensors ble: BLE adapter, e.g. hci0")
     parser.add_argument("--no-refill", action="store_true",
                         help="turn off the automatic P2 refill (<= 25 %% -> 90 %%, max 300 s, not during a zone run)")
+    parser.add_argument("--mv1", choices=MV1_DRIVERS, default=os.getenv("RAYYE_MV1", "sim").strip().lower() or "sim",
+                        help="MV1 driver: sim (default) or tuya (real valve over local Wi-Fi, needs tinytuya)")
+    parser.add_argument("--tuya-devices", default=os.getenv("RAYYE_TUYA_DEVICES", "").strip()
+                        or str(BASE_DIR / "devices.json"),
+                        help="with --mv1 tuya: tinytuya wizard devices.json on the Pi (id + local key; never in the repo)")
+    parser.add_argument("--mv1-name", default=os.getenv("RAYYE_MV1_NAME", "").strip() or None,
+                        help="with --mv1 tuya: device name in devices.json (needed if it lists more than one)")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
     args = parser.parse_args(argv)
+    if args.mv1 not in MV1_DRIVERS:       # a bad RAYYE_MV1 bypasses argparse's choices
+        parser.error(f"RAYYE_MV1 / --mv1 must be one of {', '.join(MV1_DRIVERS)}, not {args.mv1!r}")
     ble_setup = _ble_setup(parser, args) if args.sensors == "ble" else None
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
 
     if not Config.SIMULATION_MODE:
-        print("SIMULATION_MODE=false, but real sensor input (ESP32 over BLE) and the real MV1 "
-              "driver are not written yet. Run with SIMULATION_MODE=true.", file=sys.stderr)
+        print("SIMULATION_MODE=false is not supported yet. Run with SIMULATION_MODE=true and pick the "
+              "real parts with --port, --sensors ble and --mv1 tuya.", file=sys.stderr)
         return 2
 
     clock = RealClock
@@ -1113,6 +1132,14 @@ def main(argv=None):
         # The C++ simulator has no idea about our simulated water: FLOW stays 0.
         no_flow_off = "--mega-sim has no flow model"
     settings.flow_check = no_flow_off is None
+    settings.mv1_driver = args.mv1
+    try:
+        valve = None if args.mv1 == "sim" else make_mv1(
+            args.mv1, devices_path=args.tuya_devices, name=args.mv1_name,
+            address=os.getenv("RAYYE_MV1_IP", "").strip() or None,
+            dps=os.getenv("RAYYE_MV1_DPS", "").strip() or "1")
+    except MV1ConfigError as error:
+        parser.error(str(error))           # exit 2: config error, systemd does not retry
     db = Path(args.db) if args.db else BASE_DIR / "data" / "sim.db"
     storage = Storage(db)
 
@@ -1125,7 +1152,9 @@ def main(argv=None):
     if args.no_refill:
         settings.refill = replace(settings.refill, enabled=False)
     controller, sim_mega, world = build_simulation(clock, settings, storage, speed=args.speed,
-                                                   mega_transport=transport)
+                                                   mega_transport=transport, valve=valve)
+    if valve is not None:
+        controller.event("info", f"MV1 (tuya) state at start: {valve.read_state()} - closing it while idle")
     scanner = None
     if ble_setup:
         from edge.ble_sensors import BleakNodeScanner, install
@@ -1146,7 +1175,8 @@ def main(argv=None):
     mega_desc = args.port or args.mega_sim or "Python SimulatedMega"
     sensors_desc = (f"BLE {','.join(ble_setup[1])} (rest simulated x{args.speed:g})" if ble_setup
                     else f"simulated x{args.speed:g}")
-    print(f"Rayye edge controller | SIMULATION_MODE | Mega: {mega_desc} | MV1: simulated | "
+    mv1_desc = "simulated" if controller.mv1.valve.simulated else f"{args.mv1} (real)"
+    print(f"Rayye edge controller | SIMULATION_MODE | Mega: {mega_desc} | MV1: {mv1_desc} | "
           f"sensors: {sensors_desc} | source: {args.source} | scenario: {args.scenario} | log: {db}")
     if ble_setup:
         r = ble_setup[0].tank_rule

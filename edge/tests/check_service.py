@@ -128,7 +128,8 @@ def t_unit_files(base):
         if line.strip() and not line.lstrip().startswith("#"):
             key, _, value = line.partition("=")
             env[key.strip()] = value.strip()
-    assert set(env) == {"RAYYE_PORT", "RAYYE_CLOUD", "RAYYE_ARGS", "RAYYE_DB", "RAYYE_STATUS_S"}, env
+    assert set(env) == {"RAYYE_PORT", "RAYYE_CLOUD", "RAYYE_ARGS", "RAYYE_MV1", "RAYYE_DB", "RAYYE_STATUS_S"}, env
+    assert env["RAYYE_MV1"] == "sim", "real MV1 is opt-in"
     argv, updates, _ = build(env, base)
     assert argv[:2] == ["--port", "/dev/ttyACM0"] and "API_TOKEN" not in updates
 

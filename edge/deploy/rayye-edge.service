@@ -23,9 +23,10 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/home/mostaff523/rayye/.venv/bin/python -m edge.service
 
 # Ctrl+C equivalent: edge.main catches SIGTERM and runs the safe shutdown
-# (P1/P2 OFF -> 1 s -> valves OFF -> MV1 closed). Allow time for a real MV1 to travel.
+# (P1/P2 OFF -> 1 s -> valves OFF -> MV1 closed). Allow time for a real MV1 to travel:
+# a Tuya move in progress (<= ~18 s) + the closing move (<= ~18 s) + ALLOFF run-down.
 KillSignal=SIGTERM
-TimeoutStopSec=45
+TimeoutStopSec=60
 Restart=on-failure
 RestartSec=10
 # Exit code 2 = config error (edge.service / edge.main): restarting will not fix it.

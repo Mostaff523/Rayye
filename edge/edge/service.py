@@ -10,9 +10,12 @@ unit file never holds a token and needs no shell script:
     RAYYE_DB=data/edge.db     SQLite log (relative to ~/rayye)
     RAYYE_STATUS_S=60         status line in the journal every N s (edge.main default is 2 s)
     RAYYE_ALPHA_URL           override the alpha URL (default http://127.0.0.1:8001)
+    RAYYE_MV1=sim             sim | tuya - read by edge.main itself (with RAYYE_TUYA_DEVICES,
+                              RAYYE_MV1_NAME, RAYYE_MV1_IP, RAYYE_MV1_DPS); the Tuya id + key
+                              stay in devices.json and never reach a command line
 
-SIMULATION_MODE is forced to true: edge.main refuses to start otherwise until the real MV1
-driver exists (sensors stay simulated unless RAYYE_ARGS has --sensors ble).
+SIMULATION_MODE is forced to true: edge.main refuses SIMULATION_MODE=false for now; the real
+parts are chosen one by one (--port, --sensors ble in RAYYE_ARGS, RAYYE_MV1=tuya).
 """
 
 import functools
