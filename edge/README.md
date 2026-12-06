@@ -32,7 +32,7 @@ python -m edge.main --port COM5                   # real Mega, simulated sensors
 python -m edge.main --port COM5 --bench           # DRY bench test (LEDs / no water): no-flow check OFF
 python -m edge.main --mv1 tuya                    # real Tuya MV1 (id + local key from ~/rayye/devices.json)
 python -m tests.check_main                        # offline checks, virtual time
-python -m tests.check_cloud                       # 24 offline checks: command poller + telemetry uploader
+python -m tests.check_cloud                       # offline checks: command poller, telemetry uploader, config poller
 ```
 Events and telemetry go to `data/sim.db`. A lockout is cleared with `--reset-lockout`
 (simulation runs clear it automatically). `pip install -r requirements.txt` installs pyserial

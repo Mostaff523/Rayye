@@ -12,9 +12,9 @@ _Last updated: 2026-12-06 (backend alpha.6 in the repo, not deployed; verified 2
   `backend/tools/issue_device_token.py issue|revoke|list` (token only to a new 0600 file; copied into the image), bound to
   their own `{device_id}`, refused on app routes and `POST /devices`; shared `RAYYE_API_TOKEN` unchanged. 103/103 pytest
   (79 + 24). Deploy + rollback guide for alpha and production: RUNBOOK "Deploy backend 0.4.0-alpha.6". Contract: ARCHITECTURE.
-  **Edge follow-ups (not done):** read `GET /devices/{id}/config` and use `low` as `dry_pct`; `edge.service` reads only
-  `.alpha_token` and refuses production -> needs a `.device_token` / production path; legacy `edge/sync.py` (`/setup`,
-  `/zones`, `/devices`) and any Pi diagnostic that calls app routes get 401 with a per-device token. **App follow-ups:**
+  **Edge follow-ups: done in the repo 2026-12-06 (offline tests only), see "Edge cloud config + device token" below.**
+  Legacy `edge/sync.py` (`/setup`, `/zones`, `/devices`) is not used by edge.main or the service (only the manual
+  `tests/check_sync.py`); it and `tests/check_api.py` would get 401 with a per-device token. **App follow-ups:**
   alerts screen + thresholds screen against these routes.
 - **Backend (deployed state):** alpha runs v0.4.0-alpha.5 – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
   "Cloud API v0.4"): actuator registry SV1–SV4/P1/P2/MV1 (state = what the Pi reports), command queue
@@ -74,6 +74,22 @@ _Last updated: 2026-12-06 (backend alpha.6 in the repo, not deployed; verified 2
     a new refill (P2 on, 300 s, off, 600 s, on again).
   - Status line after a normal shutdown prints `STOPPED` instead of `LINK DOWN`.
   - check_main 45/45, check_cloud 25/25, check_ble 18/18, check_service 6/6 (2026-12-06).
+- **Edge cloud config + device token (2026-12-06, uncommitted, offline tests only):**
+  - `ConfigPoller` in `edge/edge/cloud.py` (+ `APIClient.get_config`): `GET /devices/{id}/config` at start, then every 60 s
+    on its own thread. Acts only when `version` changes. Per zone `low` -> start an AUTOMATIC run below it (was the global
+    `dry_pct`), `high` -> stop the automatic run at/above it (was `wet_pct`); `null` = built-in 30 / 45. Changes nothing else:
+    commanded runs, max run time, soak, tank, rain, no-flow, interlocks, lockouts untouched.
+  - Validation: numbers only (no bool / string / NaN), 0-100, high >= low + 5 (after filling nulls), int zone ids, no
+    duplicates, version present. Any bad value rejects the whole config; the last good one stays (event + log once per
+    bad version). Zones the Pi does not have are ignored. Last good config in the edge SQLite (`settings.cloud_config`),
+    loaded at start (re-validated) -> a restart without cloud keeps it; cloud down / no config ever -> built-in values,
+    watering never blocked. Startup line prints the active thresholds.
+  - `edge.service`: token from `~/rayye/.device_token` if it exists, else `~/rayye/.alpha_token` (only the file NAME is
+    printed). `RAYYE_CLOUD=production` only with `.device_token` + `RAYYE_PROD_URL` (https); otherwise exit 2. Default
+    (`RAYYE_CLOUD=off`) unchanged. Deploy README: `.device_token` (chmod 600) + production step 13. One `.device_token`
+    per cloud (alpha and production tokens differ).
+  - check_main 45/45, check_cloud 31/31, check_ble 18/18, check_service 8/8 (2026-12-06). Not yet run against alpha.6
+    or on the Pi.
 - **Lockouts persist (2026-12-02):** edge.main clears a stored lockout at start only for a simulated run
   (SIMULATION_MODE=true and no `--port`); with a real Mega or SIMULATION_MODE=false it survives crash-restarts /
   reboots until the cloud `reset_lockout` or `--reset-lockout` (journal: `LOCKED OUT (kept from an earlier run)`).
@@ -108,7 +124,8 @@ _Last updated: 2026-12-06 (backend alpha.6 in the repo, not deployed; verified 2
   payload builder). Not yet run against real nodes or with bleak on the Pi.
 - **Edge systemd unit (2026-12-02, `edge/deploy/`):** `rayye-edge.service` runs `python -m edge.service` (launcher:
   settings from `~/rayye/edge.service.env` – RAYYE_PORT (/dev/ttyACM0, by-id path or `sim`), RAYYE_CLOUD off|alpha
-  (token read from `.alpha_token`, production refused), RAYYE_ARGS e.g. `--sensors ble`; forces SIMULATION_MODE=true;
+  (token from `.device_token`, else `.alpha_token`; production only with `.device_token` + https `RAYYE_PROD_URL`),
+  RAYYE_ARGS e.g. `--sensors ble`; forces SIMULATION_MODE=true;
   status line every 60 s). SIGTERM -> safe shutdown; Restart=on-failure (10 s, max 5 in 10 min); exit 2 = config error,
   not retried. `rayye-alpha-tunnel.service` replaces the tmux tunnel. Install guide `edge/deploy/README.md`.
   `python -m tests.check_service` 6/6; SIGTERM path checked on Linux (WSL), `systemd-analyze verify` clean.
@@ -127,7 +144,7 @@ _Last updated: 2026-12-06 (backend alpha.6 in the repo, not deployed; verified 2
   ACK `rejected` ("P1 only runs inside a zone run"). Token helper: `backend/tools/get_firebase_id_token.py` (ID token -> `%USERPROFILE%\.rayye\firebase_id_token`,
   valid ~1 h); `backend/tools/queue_water_zone.py` queues one 60 s zone-1 `water_zone` through a tunnel to alpha.
   NOT yet verified: real Pi, Flutter app using the API, `reset_lockout`, `set_actuator` interlock refusals (e.g. SV1+SV2),
-  `stop_all` on a commanded run. `python -m tests.check_cloud` 24/24 pass (fake API client).
+  `stop_all` on a commanded run. `python -m tests.check_cloud` 31/31 pass (fake API client; incl. the config poller).
   - Commands: the poller thread hands each command to the control thread (`Controller.submit_command`);
     the id is stored in the edge SQLite (`commands` table) BEFORE it runs. A command that returns un-ACKed is only
     re-ACKed with its stored result; one found started-without-result (Pi died mid-command) is ACKed `failed`, never re-run.
@@ -230,4 +247,4 @@ _Last updated: 2026-12-06 (backend alpha.6 in the repo, not deployed; verified 2
 - Pi shell history may still contain the alpha token – clear it.
 - `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
 - Pi `.env` points at production; alpha runs use command-line overrides only (the systemd launcher refuses
-  `RAYYE_CLOUD=production` and reads the alpha token from `.alpha_token`).
+  `RAYYE_CLOUD=production` unless `.device_token` + `RAYYE_PROD_URL` are set, and never sends the shared token there).

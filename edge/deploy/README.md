@@ -6,10 +6,19 @@
 | `rayye-alpha-tunnel.service` | SSH tunnel to the alpha API on 127.0.0.1:8001 (replaces the tmux tunnel) – only for `RAYYE_CLOUD=alpha` |
 | `edge.service.env.example` | settings: Mega port, cloud off/alpha, extra flags (`--sensors ble` …) – copy to `~/rayye/edge.service.env` |
 
-`edge/edge/service.py` turns the env file into the `edge.main` command line, reads the alpha
-token from `~/rayye/.alpha_token` itself (never in a unit file or a command), forces
-`SIMULATION_MODE=true` (MV1 stays simulated unless `RAYYE_MV1=tuya`, see below) and refuses
-`RAYYE_CLOUD=production` until production runs API v0.4 and knows `rayyeport`.
+`edge/edge/service.py` turns the env file into the `edge.main` command line, reads the cloud
+token itself (never in a unit file, a command or the journal – the journal only names the file):
+`~/rayye/.device_token` (this Pi's own per-device token) when that file exists, else
+`~/rayye/.alpha_token` (shared token, alpha only). It forces `SIMULATION_MODE=true` (MV1 stays
+simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=production` unless
+`~/rayye/.device_token` exists **and** `RAYYE_PROD_URL` is set to an https URL (step 13).
+
+> **Watering thresholds from the app:** with a cloud on, the edge reads `GET /devices/{id}/config`
+> at start and every 60 s. Per zone, `low` = start an automatic run below this moisture %, `high` =
+> stop it at/above this %. A bad config is rejected (journal + event) and the last good one stays;
+> the last good one is kept in `data/edge.db`, so a restart without the cloud uses it (no config
+> ever = built-in 30/45 %). Thresholds never change the safety rules (interlocks, no-flow, tank
+> rules, max run time, lockouts) and commanded runs ignore them.
 
 > **Lockouts survive restarts:** with a real Mega port a stored lockout (no flow, interlock
 > breach, Mega reboot loop…) is kept across a crash-restart or a reboot – the journal shows
@@ -91,8 +100,30 @@ token from `~/rayye/.alpha_token` itself (never in a unit file or a command), fo
     curl -s http://127.0.0.1:8001/health
     sudo systemctl restart rayye-edge
     ```
+    **Per-device token (alpha.6):** this Pi's own token replaces the shared one without touching
+    `.alpha_token`. Issue it on the VM (docs/RUNBOOK.md, "Deploy backend 0.4.0-alpha.6", B6) and copy
+    it via the laptop as `~/rayye/.device_token.new` (the token never goes into a command), then on the Pi:
+    ```
+    cd ~/rayye && chmod 600 .device_token.new && mv .device_token.new .device_token
+    ls -l .device_token          # -rw------- mostaff523 ...
+    sudo systemctl restart rayye-edge
+    journalctl -u rayye-edge -n 5   # first line ends "| token file: .device_token | ..."
+    ```
+    A 401 on the heartbeat = wrong file contents, a 403 = token of another device: `rm .device_token`
+    and restart – the shared `.alpha_token` is used again. **One `.device_token` per cloud:** the alpha
+    token and the production token are different; replace the file when switching `RAYYE_CLOUD`.
 12. **Start on boot** – once steps 8–10 behave (a stored lockout is kept across reboots):
     `sudo systemctl enable rayye-edge`.
+13. **Production (only after production runs 0.4.0-alpha.6 and has issued this Pi's token, RUNBOOK C7):**
+    put the production token in `~/rayye/.device_token` (same `chmod 600` steps as above), then in
+    `edge.service.env` set
+    ```
+    RAYYE_CLOUD=production
+    RAYYE_PROD_URL=https://rayye-api.italynorth.cloudapp.azure.com
+    ```
+    and `sudo systemctl restart rayye-edge`. Without `.device_token`, or without an https
+    `RAYYE_PROD_URL`, the service exits with code 2 and is not retried; the shared token is never
+    sent to production. No tunnel is needed for production.
 
 ## Everyday commands
 | Do | Command |

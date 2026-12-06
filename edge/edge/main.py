@@ -56,6 +56,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from edge.cloud import CONFIG_KEY, ConfigError, check_pair
 from edge.config import Config
 from edge.interlocks import (MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, check_switch_on,
                              violations)
@@ -231,6 +232,13 @@ class Controller:
         self._refill_stop = None       # one-shot reason to stop the running refill (stop_all)
         self._refill_hold_until = float("-inf")   # stop_all: no AUTOMATIC refill before this
 
+        # Watering thresholds from the cloud (edge.cloud.ConfigPoller): zone -> (dry %, wet %).
+        # Zones not listed use Settings.dry_pct / wet_pct. Loaded from SQLite so a restart without
+        # the cloud keeps the last good config. They only move the automatic start / stop points.
+        self.thresholds = {}
+        self.thresholds_version = None
+        self._load_thresholds()
+
         self.mismatch = None
         self.lockout = storage.get_setting("controller_lockout", None)
         self._next_connect = clock.now()
@@ -273,6 +281,40 @@ class Controller:
                 self.link.command("ALLOFF")   # Mega safe shutdown: pumps now, valves 1 s later
             except LinkDown:
                 pass
+
+    # ---------------------------------------------------- watering thresholds
+    def _load_thresholds(self):
+        stored = self.storage.get_setting(CONFIG_KEY, None)
+        if stored is None:
+            return
+        try:
+            zones = stored["zones"]
+            clean = {}
+            for name, (low, high) in zones.items():
+                check_pair(name, low, high)
+                if name in self.zones:
+                    clean[name] = (float(low), float(high))
+            self.apply_thresholds(clean, stored.get("version"))
+            log.info("Watering thresholds from the stored cloud config %s: %s",
+                     self.thresholds_version, self.thresholds_desc())
+        except (ConfigError, AttributeError, KeyError, TypeError, ValueError) as error:
+            self.event("warning", f"Stored cloud config ignored ({error}) - using the built-in thresholds")
+
+    def apply_thresholds(self, zones, version=None):
+        """zones: {"1": (low, high)} already validated. One assignment: safe to call from the
+        config poller thread while the control thread reads self.thresholds."""
+        self.thresholds = {name: (float(low), float(high)) for name, (low, high) in zones.items()}
+        self.thresholds_version = version
+
+    def dry_pct(self, zone):
+        return self.thresholds.get(zone, (self.s.dry_pct, self.s.wet_pct))[0]
+
+    def wet_pct(self, zone):
+        return self.thresholds.get(zone, (self.s.dry_pct, self.s.wet_pct))[1]
+
+    def thresholds_desc(self):
+        return ", ".join(f"Z{z} {self.dry_pct(z):g}/{self.wet_pct(z):g}" + ("" if z in self.thresholds else " (built-in)")
+                         for z in self.zones)
 
     def reset_lockout(self):
         if self.lockout:
@@ -833,7 +875,7 @@ class Controller:
                 m = self._moisture(z)
                 if m is None:
                     continue
-                if m < self.s.dry_pct and now - self.last_run_end.get(z.name, float("-inf")) >= self.s.soak_s:
+                if m < self.dry_pct(z.name) and now - self.last_run_end.get(z.name, float("-inf")) >= self.s.soak_s:
                     candidates.append((m, z.name))
             if candidates:
                 self._start_run(min(candidates)[1], now)
@@ -865,8 +907,8 @@ class Controller:
                 self._stop_run(f"commanded duration reached ({self.manual_s:.0f} s)")
             elif not self.manual_s and m is None:
                 self._stop_run(f"zone {z.name} soil sensors not reporting")
-            elif not self.manual_s and m >= self.s.wet_pct:
-                self._stop_run(f"wet ({m:.1f}% >= {self.s.wet_pct:.0f}%)")
+            elif not self.manual_s and m >= self.wet_pct(z.name):
+                self._stop_run(f"wet ({m:.1f}% >= {self.wet_pct(z.name):g}%)")
             elif not self.manual_s and now - self.run_started >= self.s.max_run_s:
                 self._stop_run(f"max run time {self.s.max_run_s / 60:.0f} min reached")
             elif self._no_flow(now):
@@ -908,7 +950,7 @@ class Controller:
         self.phase, self.phase_since = "opening", now
         self.stop_reason = None
         why = (f"cloud command, {manual_s:.0f} s" if manual_s
-               else f"dry ({self._moisture(z)}% < {self.s.dry_pct:.0f}%)")
+               else f"dry ({self._moisture(z)}% < {self.dry_pct(zone_name):g}%)")
         self.event("info", f"Zone {zone_name}: {why} - "
                            f"opening {SOURCE_VALVES[self.source]} ({self.source} tank) + MV1 + {z.valve}")
         self.mv1.request("open")
@@ -1186,6 +1228,9 @@ def main(argv=None):
     print("P2 auto refill: " + (f"ON at <= {f.start_at_pct:g}% -> {f.stop_at_pct:g}%, max {f.max_run_s:g} s per refill"
                                  + ("" if f.allow_during_zone_run else ", not during a zone run")
                                  if f.enabled else "OFF (--no-refill)"))
+    print(f"Watering thresholds (start below / stop at, %): {controller.thresholds_desc()}"
+          + (f" | cloud config {controller.thresholds_version}" if controller.thresholds_version else "")
+          + (" | updated from GET /devices/{id}/config every 60 s" if args.cloud and Config.API_BASE_URL else ""))
     print("No-flow (dry-pump) check: "
           + (f"OFF ({no_flow_off})" if no_flow_off else
              f"ON (< {settings.min_flow_lpm:g} L/min, {settings.flow_grace_s:g} s after pump start -> lockout)"))
@@ -1203,7 +1248,7 @@ def main(argv=None):
         _start_heartbeat_thread(controller)
         if Config.API_BASE_URL:
             from edge.cloud import start_cloud_threads
-            start_cloud_threads(controller)      # command poller (5 s) + telemetry uploader (10 s)
+            start_cloud_threads(controller)      # commands (5 s) + telemetry (10 s) + config (start, 60 s)
 
     try:
         controller.run(duration=args.duration, hook=hook)

@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from edge.cloud import CommandPoller, TelemetryUploader
+from edge.cloud import CONFIG_KEY, CommandPoller, ConfigPoller, TelemetryUploader
 from edge.main import Settings
 from edge.storage import Storage
 from tests.check_main import events, make, names, run, sets
@@ -37,6 +37,15 @@ class FakeCloud:
         self.batches = []           # list of record lists, every POST received
         self.batch_reply = None     # callable(records) -> reply dict; default: accept all
         self.seen_ids = set()
+        self.config = None          # GET /devices/{id}/config body (None = 404)
+        self.config_status = 200
+        self.config_gets = 0
+
+    def get_config(self):
+        self.config_gets += 1
+        if self.config_status != 200 or self.config is None:
+            return reply(self.config_status if self.config_status != 200 else 404)
+        return reply(200, self.config)
 
     def get_commands(self):
         if self.get_status != 200:
@@ -164,6 +173,161 @@ def t_submit_threaded(folder):
         c.tick()
         t.join(0.01)
     assert out == [("done", "no lockout was set")], out
+
+
+# ------------------------------------------------------------------ config (watering thresholds)
+def config(version, *zones):
+    """zones: (zone_id, low, high) - as GET /devices/{id}/config returns them."""
+    return {"device_id": "rayyeport", "version": version, "server_time": 0,
+            "zones": [{"zone_id": z, "name": f"Zone {z}", "mode": "manual", "low": lo, "high": hi, "updated_at": None}
+                      for z, lo, hi in zones]}
+
+
+def config_events(storage):
+    return [e for e in events(storage) if "Cloud config" in e or "cloud config" in e]
+
+
+def t_config_accepted_and_unchanged(folder):
+    # low -> automatic start (dry_pct), high -> automatic stop (wet_pct), per zone; null = built-in.
+    clock, c, mega, world, storage = make(folder, moisture={k: 80.0 for k in ("SM1A", "SM1B", "SM2A", "SM2B")})
+    cloud = FakeCloud()
+    poller = ConfigPoller(cloud, storage, c)
+    assert c.thresholds_desc() == "Z1 30/45 (built-in), Z2 30/45 (built-in)"
+    cloud.config = config("aaaa000011112222", (1, 25, 60), (2, None, None), (9, 10, 20))
+    assert poller.poll_once() == "accepted"
+    assert c.dry_pct("1") == 25 and c.wet_pct("1") == 60, c.thresholds
+    assert c.dry_pct("2") == 30 and c.wet_pct("2") == 45, "null = the Pi's own default"
+    stored = storage.get_setting(CONFIG_KEY)
+    assert stored == {"version": "aaaa000011112222", "zones": {"1": [25.0, 60.0], "2": [30.0, 45.0]}}, stored
+    ev = config_events(storage)
+    assert len(ev) == 1 and "accepted" in ev[0] and "Z1 30/45 (built-in)" in ev[0] and "-> Z1 25/60" in ev[0], ev
+    assert "zones not on this Pi ignored: 9" in ev[0], ev
+    # Same version again: nothing happens (no store, no event), even if the body differs.
+    cloud.config = config("aaaa000011112222", (1, 40, 50))
+    assert poller.poll_once() == "unchanged" and c.dry_pct("1") == 25 and len(config_events(storage)) == 1
+    # A new poller (restart) starts from the stored version: still unchanged.
+    assert ConfigPoller(cloud, storage, c).poll_once() == "unchanged"
+    # New version -> applied.
+    cloud.config = config("bbbb000011112222", (1, 35, 70), (2, 20, 50))
+    assert poller.poll_once() == "accepted" and c.thresholds_desc() == "Z1 35/70, Z2 20/50", c.thresholds_desc()
+
+
+def t_config_rejected_keeps_last_good(folder):
+    clock, c, mega, world, storage = make(folder)
+    cloud = FakeCloud()
+    poller = ConfigPoller(cloud, storage, c)
+    cloud.config = config("good000000000001", (1, 25, 60), (2, 30, 50))
+    assert poller.poll_once() == "accepted"
+    good = c.thresholds_desc()
+    bad = [
+        config("bad0000000000001", (1, 40, 43)),                 # gap < 5
+        config("bad0000000000002", (1, -1, 50)),                 # < 0
+        config("bad0000000000003", (1, 30, 100.5)),              # > 100
+        config("bad0000000000004", (1, "30", 50)),               # string
+        config("bad0000000000005", (1, True, 50)),               # bool is not a number
+        config("bad0000000000006", (1, float("nan"), 50)),       # NaN
+        config("bad0000000000007", (1, 25, 60), (1, 20, 60)),    # zone twice
+        config("bad0000000000008", (2, 50, None)),               # 50 / built-in 45: high not above low
+        config("bad0000000000009", ("1", 25, 60)),               # zone_id not an int
+        dict(config("x", (1, 25, 60)), version=""),              # no version
+        dict(config("bad000000000000a"), zones="nope"),          # zones not a list
+        ["not", "an", "object"],
+    ]
+    for body in bad:
+        cloud.config = body
+        assert poller.poll_once() == "rejected", body
+        assert c.thresholds_desc() == good, (body, c.thresholds_desc())
+    assert storage.get_setting(CONFIG_KEY)["version"] == "good000000000001"
+    ev = config_events(storage)
+    assert sum("rejected" in e for e in ev) == len(bad) and all(good in e for e in ev if "rejected" in e), ev
+    assert any("at least 5 above low 40" in e for e in ev) and any("outside 0-100" in e for e in ev), ev
+    # The same bad version polled again (every 60 s): not re-parsed, not re-logged.
+    cloud.config = bad[0]
+    assert poller.poll_once() == "rejected"
+    n = len(config_events(storage))
+    assert poller.poll_once() == "unchanged" and poller.poll_once() == "unchanged"
+    assert len(config_events(storage)) == n
+    cloud.config = bad[-1]                    # no version at all: re-parsed, but logged once
+    poller.poll_once(), poller.poll_once()
+    assert len(config_events(storage)) == n + 1
+    # A fixed config with a new version is accepted.
+    cloud.config = config("good000000000002", (1, 40, 45))
+    assert poller.poll_once() == "accepted" and c.dry_pct("1") == 40 and c.wet_pct("1") == 45
+
+
+def t_config_cloud_down(folder):
+    # Unreachable cloud: thresholds stay (stored or built-in), nothing logged as a change,
+    # and automatic watering still runs on the built-in defaults.
+    clock, c, mega, world, storage = make(folder, moisture={"SM1A": 20, "SM1B": 20, "SM2A": 60, "SM2B": 60})
+    cloud = FakeCloud()
+    cloud.config_status = 503
+    poller = ConfigPoller(cloud, storage, c)
+
+    def hook(ctl):
+        assert poller.poll_once() == "unreachable"
+    run(c, clock, 60, world=world, hook=hook)
+    assert cloud.config_gets > 10 and config_events(storage) == []
+    assert c.thresholds == {} and "P1 1" in names(mega), "cloud down never blocks watering"
+    assert storage.get_setting(CONFIG_KEY) is None
+    # With a stored config, a later outage keeps it.
+    clock, c, mega, world, storage = make(folder, name="t2")
+    cloud = FakeCloud()
+    poller = ConfigPoller(cloud, storage, c)
+    cloud.config = config("cccc000011112222", (1, 22, 33))
+    assert poller.poll_once() == "accepted"
+    cloud.config_status = 503
+    assert poller.poll_once() == "unreachable" and c.dry_pct("1") == 22 and c.wet_pct("1") == 33
+
+
+def t_config_restart_uses_stored(folder):
+    # Restart without the cloud: the controller loads the last good config from SQLite.
+    clock, c, mega, world, storage = make(folder, name="edge")
+    cloud = FakeCloud()
+    cloud.config = config("dddd000011112222", (1, 35, 70))
+    assert ConfigPoller(cloud, storage, c).poll_once() == "accepted"
+    clock, c2, mega, world, storage = make(folder, name="edge")          # same edge.db, no cloud
+    assert c2.dry_pct("1") == 35 and c2.wet_pct("1") == 70 and c2.thresholds_version == "dddd000011112222"
+    assert c2.dry_pct("2") == 30, "zone 2 not in the config: built-in"
+    # A damaged stored copy is ignored (warning), built-in values used.
+    storage.set_setting(CONFIG_KEY, {"version": "x", "zones": {"1": [50, 52]}})
+    clock, c3, mega, world, storage = make(folder, name="edge")
+    assert c3.thresholds == {} and any("Stored cloud config ignored" in e for e in events(storage))
+
+
+def t_config_moves_start_and_stop(folder):
+    # Zone 1 at ~35 %: built-in 30 % does not start it; cloud low 40 / high 50 starts it and
+    # stops it at 50 % (not the built-in 45 %). high 100: the Pi's max run time still stops it.
+    moist = {"SM1A": 35, "SM1B": 35, "SM2A": 80, "SM2B": 80}
+    clock, c, mega, world, storage = make(folder, moisture=dict(moist))
+    run(c, clock, 30, world=world)
+    assert "P1 1" not in names(mega), "35 % is not dry for the built-in 30 %"
+    clock, c, mega, world, storage = make(folder, name="t2", moisture=dict(moist))
+    c.apply_thresholds({"1": (40, 50)}, "eeee")
+    run(c, clock, 200, world=world)
+    ev = events(storage)
+    assert any("Zone 1: dry (" in e and "< 40%" in e for e in ev), ev
+    assert any("Zone 1: stopping - wet (" in e and ">= 50%" in e for e in ev), ev
+    clock, c, mega, world, storage = make(folder, name="t3", moisture=dict(moist),
+                                          settings=Settings(print_s=1e9, max_run_s=60))
+    c.apply_thresholds({"1": (40, 100)}, "ffff")
+    world.tank_litres["water"] = 5000.0       # the tank must outlast the 60 s run
+    run(c, clock, 120, world=world)
+    assert any("max run time 1 min reached" in e for e in events(storage)), events(storage)
+
+
+def t_config_thread_reads_at_start(folder):
+    # start_cloud_threads: the config is read at once (not after the first 60 s), on its own thread.
+    import time
+    from edge.cloud import start_cloud_threads
+    clock, c, mega, world, storage = make(folder)
+    cloud = FakeCloud()
+    cloud.config = config("1234123412341234", (1, 33, 66))
+    start_cloud_threads(c, client=cloud, command_interval=60, upload_interval=60, config_interval=60)
+    deadline = time.monotonic() + 5
+    while c.thresholds_version is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    c.stop()
+    assert cloud.config_gets == 1 and c.dry_pct("1") == 33 and c.wet_pct("1") == 66, (cloud.config_gets, c.thresholds)
 
 
 # ------------------------------------------------------------------ commands on the controller
@@ -518,6 +682,12 @@ TESTS = [
     ("Upload: 422 isolates the poison record", t_upload_422_isolates_bad_record),
     ("Outbox prune keeps pending rows", t_outbox_prune),
     ("End to end with a flaky cloud: every record exactly once", t_end_to_end),
+    ("Config: accepted (low/high per zone, null = built-in), same version = no action", t_config_accepted_and_unchanged),
+    ("Config: bad values rejected, last good kept, logged once", t_config_rejected_keeps_last_good),
+    ("Config: cloud down -> stored / built-in values, watering continues", t_config_cloud_down),
+    ("Config: restart without cloud uses the stored config", t_config_restart_uses_stored),
+    ("Config: low/high move the automatic start/stop; max run time still applies", t_config_moves_start_and_stop),
+    ("Config thread: first read at start, then every 60 s", t_config_thread_reads_at_start),
 ]
 
 

@@ -4,8 +4,13 @@ Turns the settings in ~/rayye/edge.service.env into an `edge.main` command line,
 unit file never holds a token and needs no shell script:
 
     RAYYE_PORT=/dev/ttyACM0   real Mega serial port ("sim" = Python simulated Mega)
-    RAYYE_CLOUD=off           off | alpha  (alpha = http://127.0.0.1:8001 through the SSH tunnel,
-                              token read from ~/rayye/.alpha_token; production is refused for now)
+    RAYYE_CLOUD=off           off | alpha | production
+                              alpha = http://127.0.0.1:8001 through the SSH tunnel
+                              production = RAYYE_PROD_URL (https only) and ONLY with ~/rayye/.device_token
+    RAYYE_PROD_URL            production base URL (docs/RUNBOOK.md), required for RAYYE_CLOUD=production
+
+Token (never printed, never on a command line): ~/rayye/.device_token (this Pi's own per-device
+token, alpha.6) when that file exists, else ~/rayye/.alpha_token (shared token, alpha only).
     RAYYE_ARGS=               extra edge.main flags, e.g. --sensors ble --ble tanks
     RAYYE_DB=data/edge.db     SQLite log (relative to ~/rayye)
     RAYYE_STATUS_S=60         status line in the journal every N s (edge.main default is 2 s)
@@ -26,6 +31,8 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ALPHA_URL = "http://127.0.0.1:8001"
+DEVICE_TOKEN_FILE = ".device_token"
+ALPHA_TOKEN_FILE = ".alpha_token"
 # Flags the service sets itself, or that only make sense in a test run.
 RESERVED_FLAGS = ("--port", "--db", "--cloud", "--duration", "--scenario", "--mega-sim")
 
@@ -50,21 +57,27 @@ def build(env, base_dir=BASE_DIR):
 
     cloud = env.get("RAYYE_CLOUD", "off").strip().lower()
     if cloud == "alpha":
-        token_file = Path(base_dir) / ".alpha_token"
-        try:
-            token = token_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            token = ""
-        if not token:
-            raise ServiceConfigError(f"RAYYE_CLOUD=alpha but {token_file} is missing or empty")
+        token_file = token_path(base_dir)
         updates["API_BASE_URL"] = env.get("RAYYE_ALPHA_URL", "").strip() or ALPHA_URL
-        updates["API_TOKEN"] = token
+        updates["API_TOKEN"] = _read_token(token_file, cloud)
         argv.append("--cloud")
     elif cloud == "production":
-        raise ServiceConfigError("RAYYE_CLOUD=production is not ready: production runs API 0.3.2 and "
-                                 "rayyeport is not registered there (docs/STATUS.md) - use alpha or off")
+        # Only with this Pi's own token: the shared token must never go to production from here.
+        token_file = Path(base_dir) / DEVICE_TOKEN_FILE
+        if not token_file.exists():
+            raise ServiceConfigError(f"RAYYE_CLOUD=production needs this Pi's own token in {token_file} "
+                                     f"(issue_device_token.py on production, docs/RUNBOOK.md) - use alpha or off")
+        url = env.get("RAYYE_PROD_URL", "").strip().rstrip("/")
+        if not url:
+            raise ServiceConfigError("RAYYE_CLOUD=production needs RAYYE_PROD_URL (the production base URL "
+                                     "from docs/RUNBOOK.md)")
+        if not url.startswith("https://"):
+            raise ServiceConfigError("RAYYE_PROD_URL must be an https:// URL (the token must not travel in clear text)")
+        updates["API_BASE_URL"] = url
+        updates["API_TOKEN"] = _read_token(token_file, cloud)
+        argv.append("--cloud")
     elif cloud != "off":
-        raise ServiceConfigError(f"RAYYE_CLOUD must be off or alpha, not {cloud!r}")
+        raise ServiceConfigError(f"RAYYE_CLOUD must be off, alpha or production, not {cloud!r}")
 
     try:
         extra = shlex.split(env.get("RAYYE_ARGS", ""))
@@ -82,6 +95,24 @@ def build(env, base_dir=BASE_DIR):
     return argv, updates, max(1.0, status_s)
 
 
+def token_path(base_dir=BASE_DIR):
+    """~/rayye/.device_token if it exists, else ~/rayye/.alpha_token."""
+    device = Path(base_dir) / DEVICE_TOKEN_FILE
+    return device if device.exists() else Path(base_dir) / ALPHA_TOKEN_FILE
+
+
+def _read_token(token_file, cloud):
+    try:
+        token = token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        token = ""
+    if not token:
+        raise ServiceConfigError(f"RAYYE_CLOUD={cloud} but {token_file} is missing or empty")
+    if any(c.isspace() for c in token):
+        raise ServiceConfigError(f"{token_file} must hold exactly one token (no spaces or extra lines)")
+    return token
+
+
 def main():
     try:
         argv, updates, status_s = build(os.environ)
@@ -92,8 +123,12 @@ def main():
     import edge.main as edge_main
     # Quieter journal: edge.main builds Settings() itself, so default its status interval here.
     edge_main.Settings = functools.partial(edge_main.Settings, print_s=status_s)
+    token_note = ""
+    if "API_TOKEN" in updates:      # the file name only, never its contents
+        production = os.environ.get("RAYYE_CLOUD", "").strip().lower() == "production"
+        token_note = f" | token file: {DEVICE_TOKEN_FILE if production else token_path(BASE_DIR).name}"
     print("rayye-edge: python -m edge.main " + " ".join(shlex.quote(a) for a in argv)
-          + f" | cloud: {updates.get('API_BASE_URL', 'off')} | status every {status_s:g} s", flush=True)
+          + f" | cloud: {updates.get('API_BASE_URL', 'off')}{token_note} | status every {status_s:g} s", flush=True)
     return edge_main.main(argv)
 
 

@@ -95,6 +95,10 @@ class APIClient:
             "POST", f"/devices/{Config.DEVICE_ID}/commands/{command_id}/ack",
             json={"result": result, "detail": (detail or "")[:500]})
 
+    def get_config(self):
+        """Watering thresholds for this Pi (device route, alpha.6)."""
+        return self.request("GET", f"/devices/{Config.DEVICE_ID}/config")
+
     def post_telemetry_batch(self, records):
         return self.request(
             "POST", f"/devices/{Config.DEVICE_ID}/telemetry/batch", json={"records": records})

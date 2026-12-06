@@ -51,8 +51,49 @@ def t_cloud(base):
     assert FAKE_TOKEN not in " ".join(argv), "token never on the command line"
     _, updates, _ = build({"RAYYE_CLOUD": "alpha", "RAYYE_ALPHA_URL": "http://127.0.0.1:9001"}, base)
     assert updates["API_BASE_URL"] == "http://127.0.0.1:9001"
-    fails({"RAYYE_CLOUD": "production"}, base, "not ready")
-    fails({"RAYYE_CLOUD": "yes"}, base, "must be off or alpha")
+    fails({"RAYYE_CLOUD": "production"}, base, "needs this Pi's own token")
+    fails({"RAYYE_CLOUD": "yes"}, base, "must be off, alpha or production")
+
+
+FAKE_DEVICE_TOKEN = "rdt_fake-device-token-not-real"
+PROD_URL = "https://rayye-api.italynorth.cloudapp.azure.com"     # docs/RUNBOOK.md
+
+
+def t_device_token_preferred(base):
+    # .device_token (this Pi's own token) wins over .alpha_token when it exists; the shared
+    # alpha token keeps working without it. Neither is ever on the command line.
+    (base / ".alpha_token").write_text(FAKE_TOKEN + "\n")
+    _, updates, _ = build({"RAYYE_CLOUD": "alpha"}, base)
+    assert updates["API_TOKEN"] == FAKE_TOKEN and service.token_path(base).name == ".alpha_token"
+    (base / ".device_token").write_text(FAKE_DEVICE_TOKEN + "\n")
+    argv, updates, _ = build({"RAYYE_CLOUD": "alpha"}, base)
+    assert updates["API_TOKEN"] == FAKE_DEVICE_TOKEN and service.token_path(base).name == ".device_token"
+    assert FAKE_DEVICE_TOKEN not in " ".join(argv) and FAKE_TOKEN not in " ".join(argv)
+    (base / ".device_token").write_text("\n")
+    fails({"RAYYE_CLOUD": "alpha"}, base, ".device_token is missing or empty")   # no silent fallback
+    (base / ".device_token").write_text("two tokens\n")
+    fails({"RAYYE_CLOUD": "alpha"}, base, "exactly one token")
+    (base / ".device_token").unlink()
+    # Default behaviour unchanged: no RAYYE_CLOUD -> no cloud, no token read.
+    _, updates, _ = build({}, base)
+    assert updates == {"SIMULATION_MODE": "true"}, updates
+
+
+def t_production_gate(base):
+    # Production only with .device_token AND RAYYE_CLOUD=production AND an https RAYYE_PROD_URL.
+    (base / ".alpha_token").write_text(FAKE_TOKEN + "\n")
+    env = {"RAYYE_CLOUD": "production", "RAYYE_PROD_URL": PROD_URL}
+    fails(env, base, "needs this Pi's own token")                    # shared alpha token never used
+    (base / ".device_token").write_text(FAKE_DEVICE_TOKEN + "\n")
+    fails({"RAYYE_CLOUD": "production"}, base, "needs RAYYE_PROD_URL")
+    fails({"RAYYE_CLOUD": "production", "RAYYE_PROD_URL": "http://rayye-api.italynorth.cloudapp.azure.com"},
+          base, "must be an https:// URL")
+    argv, updates, _ = build(dict(env, RAYYE_PROD_URL=PROD_URL + "/"), base)
+    assert updates["API_BASE_URL"] == PROD_URL and updates["API_TOKEN"] == FAKE_DEVICE_TOKEN
+    assert argv[-1] == "--cloud" and FAKE_DEVICE_TOKEN not in " ".join(argv)
+    # The URL alone never switches production on.
+    _, updates, _ = build({"RAYYE_PROD_URL": PROD_URL}, base)
+    assert "API_BASE_URL" not in updates
 
 
 def t_bench_flag(base):
@@ -94,6 +135,20 @@ def t_main_wiring(base):
         with contextlib.redirect_stderr(err):
             assert service.main() == 2
         assert "config error" in err.getvalue()
+        # Startup line names the token FILE, never the token.
+        real_base = service.BASE_DIR
+        service.BASE_DIR = base
+        (base / ".alpha_token").write_text(FAKE_TOKEN + "\n")
+        os.environ.update({"RAYYE_CLOUD": "alpha"})
+        out = io.StringIO()
+        real_build = service.build
+        service.build = lambda env: real_build(env, base)
+        try:
+            with contextlib.redirect_stdout(out):
+                assert service.main() == 0
+        finally:
+            service.build, service.BASE_DIR = real_build, real_base
+        assert "token file: .alpha_token" in out.getvalue() and FAKE_TOKEN not in out.getvalue(), out.getvalue()
     finally:
         edge_main.main, edge_main.Settings = real_main, real_settings
         os.environ.clear()
@@ -137,6 +192,8 @@ def t_unit_files(base):
 TESTS = [
     ("Defaults, sim port, extra flags", t_defaults),
     ("Cloud: alpha token from file, production refused", t_cloud),
+    ("Token file: .device_token preferred, .alpha_token fallback, never printed", t_device_token_preferred),
+    ("Production only with .device_token + RAYYE_CLOUD=production + https URL", t_production_gate),
     ("--bench only via RAYYE_ARGS (off by default)", t_bench_flag),
     ("Bad settings -> config error (exit 2, no restart)", t_bad_settings),
     ("main(): env before edge.main, SIMULATION_MODE forced, quiet status", t_main_wiring),
