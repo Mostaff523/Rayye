@@ -1,6 +1,7 @@
 # Rayye – 3-week plan (2026-11-29 → ~2026-12-20)
 
-Funder check-in every **Thursday**. _Ticked 2026-12-03 09:40._ Fallbacks are listed at the bottom.
+Funder check-in every **Thursday**. _Ticked 2026-12-10._ Fallbacks are listed at the bottom.
+Funder (QUATTRONIX): technical support only, no equipment; they attend the delivery. **The 20 Dec date is not confirmed - ask for a firm date.**
 
 ## Week 1 – by Thu 2026-12-03
 - [x] Alpha backend deployed in isolation, Pi heartbeat through tunnel
@@ -13,7 +14,7 @@ Funder check-in every **Thursday**. _Ticked 2026-12-03 09:40._ Fallbacks are lis
 - [x] Mega bench test on the real board (2026-12-01: 34/34, 6-ch relays active-LOW confirmed; 1-ch master polarity and a 30-min soak still open)
 
 ## Week 2 – by Thu 2026-12-10
-- [ ] ESP32 soil nodes (BLE) + Pi BLE receiver (sketch + edge reader done, compiles, offline tests 18/18; boards not flashed or wired yet)
+- [ ] ESP32 soil nodes (BLE) + Pi BLE receiver (sketch + edge reader done, compiles, offline tests 18/18; the Rayye sketch has not run on a board yet, other nodes not flashed or wired - 2026-12-10)
 - [ ] Relays wired to SV1–SV4, pumps, MV1; manual test of each output (6-ch board bench-tested with no loads; separate 5 V coil supply still to do)
 - [x] Backend v0.4 (alpha.4, PR #5): actuators, command queue with ACK, telemetry batches from the Pi,
       Firebase ID-token verification – merged and deployed to the alpha container (alpha.5 on 2026-12-02; production still 0.3.2)
@@ -22,13 +23,15 @@ Funder check-in every **Thursday**. _Ticked 2026-12-03 09:40._ Fallbacks are lis
 - [x] No-flow check ON by default with a real Mega; lockouts persist across restarts
 - [x] GitHub Actions CI (backend, edge, Flutter); viva walkthrough doc
 - [x] Flutter groundwork: Supabase/unused deps removed, service interface (PR #6)
-- [x] Flutter talks to the real API – ApiIrrigationService; verified on a real phone 2026-12-02 (dashboard, water zone, stop, Refill). Still to build: actuators, thresholds, clear-alerts screens; login-dialog fix to apply
+- [x] Backend 0.4.0-alpha.6 deployed to alpha 2026-12-06: alerts and thresholds routes, `GET /devices/{id}/config`, per-device tokens (not used by a device yet)
+- [x] Edge: real Tuya MV1 driver (fake-tested only), cloud thresholds poller, `.device_token` path (offline tests only)
+- [x] Flutter talks to the real API – ApiIrrigationService; verified on a real phone 2026-12-02 (dashboard, water zone, stop, Refill). actuators, thresholds and clear-alerts screens, Stop refill and the login fix built 2026-12-06 and tried on the phone against alpha.6 (reported OK)
 
 ## Week 3 – by Thu 2026-12-17
 - [ ] Install on the bed, calibrate soil sensors (wet/dry cycles)
 - [ ] Safety tests: Pi silent → Mega all OFF; low reservoir; sensor stale
 - [ ] Installed by ~2026-12-14, then 48–72 h unattended soak test
-- [ ] Per-device tokens; deploy 0.4.0 to production
+- [ ] Per-device tokens; deploy 0.4.0 to production (backend side and tooling done on alpha 2026-12-06; no device uses a token yet; production still 0.3.2)
 - [ ] Docs + demo script
 
 ## Buffer – 2026-12-18 → 12-20
@@ -38,3 +41,11 @@ Funder check-in every **Thursday**. _Ticked 2026-12-03 09:40._ Fallbacks are lis
 - MV1 (Tuya) unreliable → plain 12 V motorised ball valve via a relay.
 - Flutter late → 3 screens only: live dashboard, manual control, alerts.
 - Bed install late → bench-rig demo, bed as final step.
+
+## Proposed sequence 2026-12-10 → 12-20 (proposal only, not yet confirmed by Mostafa; depends on the teammates' hardware)
+- 10-11 Dec: Pi bring-up (README steps 1-10, `--bench`, pumps unpowered); Rayye ESP32 sketch + BLE test; ask teammates for their ready date, the 5 V coil supply and the 1-ch relay polarity.
+- 12 Dec: outputs wired one at a time, 30-min dry soak; MV1 scan and hand test.
+- 13 Dec: flow-meter bucket test; first real watering and refill from the phone (remove `--bench` first).
+- 14 Dec: safety tests and demo rehearsal; bed install only if the hardware is ready, otherwise bench-rig demo.
+- 15-17 Dec: 48-72 h soak, production deploy and per-device tokens, WALKTHROUGH update and demo script.
+- 18-20 Dec: buffer.
