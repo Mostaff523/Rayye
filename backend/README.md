@@ -1,4 +1,4 @@
-# Rayye Irrigation Backend v0.4.0-alpha.6 (Simulation, Azure-ready scaffold)
+# Rayye Irrigation Backend v0.4.0-alpha.7 (Simulation, Azure-ready scaffold)
 
 > **Alpha.** Builds on v0.3.1 and adds device registration for the Raspberry Pi edge controller and BLE ESP32 nodes. See `docs/IMPLEMENTATION_STATUS.md`. Sections below that mention v0.3.1 describe the inherited baseline.
 
@@ -46,6 +46,7 @@ Test with `Authorization: Bearer <token>`. For LAN use `--host 0.0.0.0` only on 
 | Growth stages | `PUT /plants/{id}/stages`, `GET /plants/{id}/stages` |
 | Notifications and read status | `GET /notifications?unread=&limit=&before_id=`, `GET /notifications/unread-count`, `POST /notifications/{id}/read`, `POST /notifications/read-all` |
 | Watering thresholds (app edits, Pi reads) | `GET/PUT /zones/{id}/thresholds`, `GET /devices/{id}/config` |
+| Advisory recommendation (read-only, changes nothing) | `GET /zones/{id}/recommendation`; knowledge import `python tools/import_knowledge_base.py` (see `knowledge_base/README.md`) |
 | Per-device tokens | `python tools/issue_device_token.py issue --device <id> --out <file>` (see `docs/RUNBOOK.md`) |
 | Dashboard and aggregates | `GET /dashboard`, `GET /reports/summary?period=week` |
 | Daily/weekly/monthly CSV | `GET /exports/{kind}?period=month&date=2026-11-17` |

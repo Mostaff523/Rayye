@@ -1,4 +1,4 @@
-"""Rayye v0.4.0-alpha.6: database-backed SIMULATION. Never drives GPIO or serial outputs.
+"""Rayye v0.4.0-alpha.7: database-backed SIMULATION. Never drives GPIO or serial outputs.
 The cloud is monitoring-only: watering decisions belong to the Pi edge controller."""
 import asyncio
 import csv
@@ -21,10 +21,10 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
-from app import device_tokens
+from app import device_tokens, kb
 from app.firebase_auth import CertsUnavailable, FirebaseVerifier, TokenError
 
-API_VERSION = '0.4.0-alpha.6'
+API_VERSION = '0.4.0-alpha.7'
 
 # Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')
@@ -152,6 +152,7 @@ def init():
             db.execute('INSERT OR IGNORE INTO soils(name,notes) VALUES(?,?)',(name,'Starter entry; no universal sensor calibration implied'))
         # No fabricated thresholds for growth stages: user must enter validated values.
         device_tokens.init_table(db)
+        kb.init_tables(db)   # advisory knowledge base: tables only, nothing seeded
         control.init_tables(db)
 
 
@@ -692,3 +693,5 @@ async def live(websocket:WebSocket):
 # v0.4 control plane (actuators, command queue, telemetry batches). Imported last: it uses the names above.
 from app import control  # noqa: E402
 app.include_router(control.router)
+from app import advisor  # noqa: E402  (advisory recommendation, read-only)
+app.include_router(advisor.router)

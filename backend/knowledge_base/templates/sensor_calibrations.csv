@@ -1,0 +1,2 @@
+soil,model,vwc_a,pct_a,vwc_b,pct_b,notes,source,source_url,validated_by,validated_at
+EXAMPLE soil (replace this row),linear,<m3/m3 at point A>,<sensor % at point A>,<m3/m3 at point B>,<sensor % at point B>,<sensor ids / method>,<calibration record>,<https://... or empty>,<name or empty>,<YYYY-MM-DD or empty>

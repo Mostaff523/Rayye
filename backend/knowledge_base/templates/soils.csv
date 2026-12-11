@@ -1,0 +1,2 @@
+soil,field_capacity_vwc,wilting_point_vwc,available_water_vwc,infiltration_rate_mm_h,drainage_notes,notes,source,source_url,validated_by,validated_at
+EXAMPLE soil (replace this row),<m3/m3>,<m3/m3>,<m3/m3 or empty = FC - WP>,<mm/h>,<free text>,<free text>,<lab report / publication>,<https://...>,<expert name or empty>,<YYYY-MM-DD or empty>

@@ -1,0 +1,24 @@
+{
+  "kind": "plant_stages",
+  "rows": [
+    {
+      "plant": "EXAMPLE plant (replace this row)",
+      "stage": "<stage name>",
+      "stage_order": "<integer>",
+      "stage_length_days": "<days>",
+      "crop_coefficient": "<Kc>",
+      "root_depth_m": "<metres>",
+      "allowed_depletion": "<fraction 0-1>",
+      "moisture_low_vwc": "<m3/m3>",
+      "moisture_high_vwc": "<m3/m3>",
+      "temp_min_c": "<degC>",
+      "temp_max_c": "<degC>",
+      "waterlogging_sensitivity": "<low|medium|high>",
+      "notes": "<free text>",
+      "source": "<publication / expert note>",
+      "source_url": "<https://...>",
+      "validated_by": "<expert name, or remove for a draft>",
+      "validated_at": "<YYYY-MM-DD, or remove for a draft>"
+    }
+  ]
+}

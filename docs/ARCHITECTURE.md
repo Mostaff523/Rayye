@@ -45,7 +45,7 @@
 
 ## Cloud API v0.4 (contract, 2026-12-01)
 
-Backend `0.4.0-alpha.6` (alpha.5: `refill_tank`; alpha.6: alerts screen routes, thresholds, per-device tokens). All times are UTC epoch seconds (float). Bodies are JSON; unknown fields → 422.
+Backend `0.4.0-alpha.6` deployed to alpha (alpha.5: `refill_tank`; alpha.6: alerts screen routes, thresholds, per-device tokens); `0.4.0-alpha.7` in the repo, not deployed (advisory recommendation). All times are UTC epoch seconds (float). Bodies are JSON; unknown fields → 422.
 The cloud **never switches anything**: it stores what the Pi reports and relays what the user asks.
 The Pi decides whether to carry out a command (interlocks, lockout, tank level) and says so in its ACK.
 
@@ -120,6 +120,64 @@ a running run is not stopped; the Pi picks them up on its next config read and d
   "name":"Zone 1","mode":"manual","low":30,"high":55,"updated_at":<t>|null}],"server_time":<t>}`. `version` is a hash of the
   zone list: same version = nothing changed. `low`/`high` `null` = keep the Pi's own default. Updates `last_seen`.
   Edge use (not built yet): read it e.g. every 60 s and at start, keep the last good copy in SQLite, run on it offline.
+
+### Recommendation (advisory, read-only) – alpha.7, not deployed
+**Advice only.** It never changes thresholds, zones, plant stages or commands, never queues anything and never touches the Pi's
+rules or safety stops; the Pi stays the decision-maker. A person applies a recommendation, if they agree, with `PUT /zones/{id}/thresholds`.
+
+**Knowledge base** (`backend/app/kb.py`, tables `kb_plant_stages`, `kb_fertigation`, `kb_soils`, `kb_sensor_calibrations`; additive,
+nothing seeded, separate from `plant_stages`/`zones.low/high`). Every row has `source` (required), `source_url`, `validated_by`,
+`validated_at`, `status` `draft`|`validated`; **only `validated` rows are used**. Filled only by `backend/tools/import_knowledge_base.py`
+(CSV/JSON, all-or-nothing, unit/range checks, `validated` only with `validated_by` + `validated_at`, template EXAMPLE rows refused).
+Format, units and templates: `backend/knowledge_base/README.md`. No agronomic numbers are in the code or the repo.
+
+`GET /zones/{id}/recommendation[?plant_id=&stage=&soil_id=]` (app auth; a per-device token → 401). Uses the zone's `plant_id`,
+`growth_stage`, `soil_id` unless the query overrides them for a what-if (nothing is saved). 404 for an unknown zone / plant / soil.
+```json
+{"zone_id":1,"name":"Zone 1","generated_at":<t>,"advisory_only":true,"note":"Advice only. Nothing was changed …",
+ "validated_data_available":true|false,
+ "validated_parts":{"plant_stage":bool,"soil":bool,"sensor_calibration":bool,"fertigation":bool},
+ "missing":["no validated knowledge for soil 'X'", …],
+ "inputs":{"plant_id","plant","stage","soil_id","soil","from":"zone"|"query"},
+ "thresholds":{"effective":{"low":30,"high":55,"unit":"sensor %","source":"zone"|"plant_stage"},
+               "recommended":null | {"volumetric":{"computed":true,"unit":"m3/m3","low":…,"high":…,"steps":{…},"checks":[…],
+                                                   "preferred_range_vwc":{…}?},
+                                     "sensor_pct":{"convertible":false,"low":null,"high":null,"note":"not convertible until calibrated …"}
+                                                | {"convertible":true,"low":…,"high":…,"model":"linear","note":…,"checks":[…]}}},
+ "comparison":{"effective":{"status":…,"low","high","current",…},"recommended":null|{…}|{"status":"not_comparable_uncalibrated"}},
+ "forecast":{"to_effective_low":{…},"to_recommended_low":null|{…}},
+ "fertigation":{"status":…,"basis":"schedule only …","last_run_at":<t>|null,"items":[{"nutrient","frequency_days","strength",
+                "ec_range_ds_m","ph_range","status","due_at","days_since_last","days_until_due","source_id"}]},
+ "plant_conditions":{"temperature":{"status":…},"waterlogging_sensitivity","stage_length_days","crop_coefficient","root_depth_m"},
+ "data_used":{"current_mean_pct","current_mean_rule","window_h":72,"zone_mean_points","first_point_at","last_point_at",
+              "watering_ends_seen","zone_valves":["SV3"],"last_fertigation_run_at"},
+ "assumptions":["high = FC - 0.1 x AW is a placeholder engineering margin …"],
+ "source_rows":[{"table","id","source","source_url","validated_by","validated_at","status"}]}
+```
+- **`validated_data_available`** = a validated plant stage **and** a validated soil exist. If false: `recommended` is `null`,
+  `source_rows` holds no plant/soil rows, `assumptions` is empty, `missing` says what is absent. Only measured data
+  (comparison and forecast against the **effective** thresholds) is still returned.
+- **Band** (volumetric, `app/advisor_calc.py`): `AW = FC − WP`, `low = FC − p·AW` (p = allowed depletion), `high = FC − 0.10·AW`.
+  The 0.10 margin is a placeholder engineering default (listed under `assumptions`), to be confirmed by the expert. Every
+  intermediate value is in `steps`; `checks` flags low ≥ high or no overlap with the stage's preferred range.
+- **Sensor scale:** readings are sensor %, the band is m3/m3. Conversion uses a pluggable converter (`CONVERTERS`, `linear`
+  for now) and a **validated** `kb_sensor_calibrations` row for the zone's soil. None → `convertible:false`,
+  "not convertible until calibrated", and no sensor-% comparison / forecast for the recommended band. Never guessed.
+- **Comparison status:** `below_low` / `above_high` / `drying` (in range but forecast to reach low within 24 h) / `in_range` /
+  `no_current_reading` (current mean = the `/status` rule: mean of the zone's sensors, all ≤ 16 min old) / `no_band`.
+- **Forecast** (time to dry): zone mean per 1-min bucket from `readings` (last 72 h); the current drying cycle starts at the
+  last watering end – a cloud `watering_sessions.ended_at`, or the zone valve (SV3/SV4) reported `off` in `telemetry_records` –
+  or at an unrecorded step up of ≥ 3 points that holds for 3 buckets. Least-squares line over that cycle; `hours_to_target` =
+  when the line reaches the low threshold. `not_enough_data` below 6 points or 30 min; `not_drying` if flatter than −0.05 %/h;
+  confidence from R² (≥ 0.9 and ≥ 12 points `high`, ≥ 0.7 `medium`, ≥ 0.4 `low`, else `poor_fit` and no ETA);
+  `beyond_horizon` past 7 days. Fields: `slope_pct_per_h`, `r2`, `fitted_now`, `points_used`, `span_min`, `cycle_started_at`, `waterings_seen`.
+- **Fertigation due (schedule only, no sensor):** last recorded fert run vs the validated stage `frequency_days` → `due` /
+  `not_due` / `no_run_recorded` / `no_validated_guidance`. How fert runs are recorded today: the Pi does **not** write
+  `watering_sessions` (only the old cloud simulation does, with `source='manual'`) and cloud `events` hold only cloud actions.
+  The one record of a fert run actually pumping is the edge `event` telemetry record "`Zone <id>: P1 ON from the fert tank (…)`"
+  (`edge/edge/main.py`, no `zone_id` field, so it is matched on the message text). That and any `watering_sessions` row with
+  `source='fert'` are used. Not used: a `water_zone` command with `source:"fert"` (ACK `done` = run started, not that P1 pumped)
+  and SV2 `actuator_state` (no zone; manual `set_actuator` can open it too).
 
 ### Command queue (app → cloud → Pi, polled)
 Lifecycle: `queued` → `delivered` (Pi has fetched it at least once) → `done` | `rejected` | `failed` (the Pi's ACK).

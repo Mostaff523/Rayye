@@ -1,0 +1,2 @@
+plant,stage,nutrient,frequency_days,strength_value,strength_unit,ec_min,ec_max,ph_min,ph_max,notes,source,source_url,validated_by,validated_at
+EXAMPLE plant (replace this row),<stage name>,<nutrient or product>,<days between runs>,<number>,<g/L|mL/L|mg/L|ppm>,<dS/m>,<dS/m>,<pH>,<pH>,<free text>,<publication / expert note>,<https://...>,<expert name or empty>,<YYYY-MM-DD or empty>

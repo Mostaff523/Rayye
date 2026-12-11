@@ -37,6 +37,90 @@ Secrets never go in this file or in commands you type: the alpha token lives in
 | `HTTP None` after idle | keep-alive race | fixed by the retry adapter in `api_client.py` |
 | pytest "import file mismatch" | nested copy from double unzip | remove it + `__pycache__` + `.pytest_cache` |
 
+## Deploy backend 0.4.0-alpha.7 (alpha only)
+
+What changes: the read-only advisory route `GET /zones/{id}/recommendation`, and the knowledge-base import tool
+`tools/import_knowledge_base.py` (now in the image). Contract: ARCHITECTURE "Recommendation (advisory, read-only)".
+DB changes are additive only: 4 new, **empty** tables (`kb_plant_stages`, `kb_fertigation`, `kb_soils`,
+`kb_sensor_calibrations`) created on start. Nothing is seeded and no existing table or column changes.
+The Pi and the app need no change: the new route only reads, and nothing the Pi reads (`/devices/{id}/config`) changes.
+Production stays on its current version: take alpha.7 there later with section C of the alpha.6 guide, using the alpha.7 image.
+
+Same rules as alpha.6: no token is ever typed or printed; env values are copied from the running container into a `chmod 600` file.
+
+### A. Build (laptop, after committing)
+1. Run the tests: in `backend/`, `python -m pytest tests -q -p no:cacheprovider` → **135 passed**.
+   *Why:* never ship an image whose tests you have not seen pass.
+2. Pack only committed files (no `.env`, no `*.db` can slip in), from the repo root in PowerShell:
+   `git archive --format=tar -o "$env:TEMP\rayye-backend-alpha7.tar" HEAD backend`
+   *Why:* `git archive` takes `HEAD`, so uncommitted work is not shipped. Commit first.
+3. Copy it to the VM:
+   `scp -i "D:\Me\Uni\Senior Project\rayye.backend_key.pem" "$env:TEMP\rayye-backend-alpha7.tar" Mostaff@172.213.8.181:~/`
+4. On the VM (`ssh -i … Mostaff@172.213.8.181`):
+   `mkdir -p ~/rayye-build-alpha7 && tar -xf ~/rayye-backend-alpha7.tar -C ~/rayye-build-alpha7`
+   `cd ~/rayye-build-alpha7/backend && sudo docker build -t rayye-api:0.4.0-alpha.7 .`
+   *Why:* the same pattern as before. The alpha.6 image stays on the VM for rollback.
+
+### B. Alpha (`rayye-alpha`, 127.0.0.1:8001)
+1. Save the current settings again, values hidden (the alpha.6 file may be stale or deleted):
+   `(umask 077; sudo docker inspect rayye-alpha --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^RAYYE_' > ~/rayye-alpha.env)`
+   Check the names only: `cut -d= -f1 ~/rayye-alpha.env` → `RAYYE_DB`, `RAYYE_API_TOKEN`, `RAYYE_DEPLOYMENT_TARGET`,
+   `RAYYE_FIREBASE_PROJECT_ID`, `RAYYE_FIREBASE_ALLOWED_UIDS`.
+   *Why:* the new container must get exactly the same token, DB path and UID list without anyone typing them.
+2. Back up the DB (a consistent copy while it runs):
+   `sudo docker exec rayye-alpha python -c "import os,sqlite3; s=sqlite3.connect(os.environ['RAYYE_DB']); d=sqlite3.connect('/data/backup-before-alpha7.db'); s.backup(d); d.close(); print('backup ok')"`
+   → `backup ok`.
+3. **Before** the swap, note what must not change (laptop, tunnel up, fresh ID token from `python backend/tools/get_firebase_id_token.py`), PowerShell:
+   `$t = (Get-Content "$env:USERPROFILE\.rayye\firebase_id_token" -Raw).Trim()`
+   `curl.exe -s -H "Authorization: Bearer $t" http://127.0.0.1:8001/zones/1/thresholds`
+   `curl.exe -s -H "Authorization: Bearer $t" "http://127.0.0.1:8001/commands?limit=3"`
+   Keep both outputs. *Why:* step 7 proves the new route changed neither thresholds nor the command queue on the real alpha DB.
+4. Swap containers, keeping the old one stopped for rollback:
+   `sudo docker stop rayye-alpha && sudo docker rename rayye-alpha rayye-alpha-alpha6`
+   `sudo docker run -d --name rayye-alpha --restart unless-stopped -p 127.0.0.1:8001:8000 -v rayye-alpha-data:/data --env-file ~/rayye-alpha.env rayye-api:0.4.0-alpha.7`
+   *Why:* the edge loses alpha for a few seconds only; it keeps watering offline and re-sends its telemetry later.
+5. Check the service: `curl -s http://127.0.0.1:8001/health` → `"version":"0.4.0-alpha.7"`;
+   `sudo docker logs --tail 20 rayye-alpha` shows no traceback.
+6. Check the new tables exist and are **empty** (read-only query):
+   `sudo docker exec rayye-alpha python -c "import os,sqlite3; d=sqlite3.connect(os.environ['RAYYE_DB']); print([(t, d.execute('SELECT COUNT(*) FROM '+t).fetchone()[0]) for t in ('kb_plant_stages','kb_fertigation','kb_soils','kb_sensor_calibrations')])"`
+   → all four with `0`. *Why:* proves the migration ran and nothing was seeded.
+7. The new route, from the laptop (same `$t`; get a new token if an hour has passed):
+   `curl.exe -s -H "Authorization: Bearer $t" http://127.0.0.1:8001/zones/1/recommendation`
+   → JSON with `"advisory_only":true`, `"validated_data_available":false`, `"recommended":null` and `missing` naming the
+   absent plant / soil. `comparison.effective` and `forecast.to_effective_low` use the real alpha readings (from the laptop edge
+   if it has run recently; otherwise `no_current_reading` / `not_enough_data`, which is correct).
+   Then re-run the two step-3 commands: the output must be the **same** (the thresholds' `updated_at` is unchanged and there are no new commands).
+   A 404 here means the old image is still running (check `/health`).
+8. Check the import tool is in the image and refuses a template (dry run, writes nothing):
+   `sudo docker cp ~/rayye-build-alpha7/backend/knowledge_base/templates/soils.csv rayye-alpha:/tmp/soils.csv`
+   `sudo docker exec rayye-alpha python tools/import_knowledge_base.py --kind soils --file /tmp/soils.csv --dry-run; echo "exit $?"`
+   → `ERROR row 1: EXAMPLE / placeholder row …`, `nothing written.`, `exit 1`.
+   `sudo docker exec -u 0 rayye-alpha rm /tmp/soils.csv`
+9. Edge: nothing to do. Its heartbeat `last_seen` keeps moving (`GET /devices`) and the config poller logs no new version
+   (the config is unchanged).
+10. When everything has run for a day: `sudo docker rm rayye-alpha-alpha6`. Delete `/data/backup-before-alpha7.db` later.
+
+**Alpha rollback** (alpha.6 ignores the new empty tables):
+`sudo docker stop rayye-alpha && sudo docker rename rayye-alpha rayye-alpha-alpha7-bad && sudo docker rename rayye-alpha-alpha6 rayye-alpha && sudo docker start rayye-alpha`
+then `curl -s http://127.0.0.1:8001/health` → `0.4.0-alpha.6`. The Pi's token works on both (no auth change in alpha.7).
+Only if the DB itself is damaged: stop the container and restore `/data/backup-before-alpha7.db` over the file named by `RAYYE_DB`.
+
+### C. Import expert knowledge (later, when validated values arrive)
+Format and units: `backend/knowledge_base/README.md`. One file per kind. Rows with `validated_by` + `validated_at` become
+`validated`; rows without them are stored as drafts, which the engine ignores. This changes no threshold and no command.
+1. On the laptop, run the tool against a throw-away DB first (start the API locally once so `rayye.db` exists):
+   `python tools/import_knowledge_base.py --kind soils --file <expert file>.csv --db rayye.db --dry-run`
+   Fix every `ERROR row N` until it says `… valid`.
+2. Copy the file to the VM (`scp -i … <file> Mostaff@172.213.8.181:~/`), then into the container:
+   `sudo docker cp ~/<file>.csv rayye-alpha:/tmp/kb.csv`
+3. Back up the DB (B2 with the name `backup-before-kb-import.db`). Then run a dry run, and the real import if it passes:
+   `sudo docker exec rayye-alpha python tools/import_knowledge_base.py --kind soils --file /tmp/kb.csv --dry-run`
+   `sudo docker exec rayye-alpha python tools/import_knowledge_base.py --kind soils --file /tmp/kb.csv`
+   (`--db` is not needed: the container's `RAYYE_DB` is used.) Then remove the copy: `sudo docker exec -u 0 rayye-alpha rm /tmp/kb.csv`.
+4. Check: `GET /zones/1/recommendation?plant_id=<id>&stage=<stage>&soil_id=<id>` (ids from `GET /plants`, `GET /soils`) →
+   `validated_data_available:true` once a validated plant stage **and** a validated soil exist; `source_rows` lists them.
+   Applying a recommendation is a separate decision: `PUT /zones/{id}/thresholds` from the app.
+
 ## Deploy backend 0.4.0-alpha.6 (alpha first, then production)
 
 What changes: alerts routes (filters, unread count, clear all), `GET/PUT /zones/{id}/thresholds`, Pi config

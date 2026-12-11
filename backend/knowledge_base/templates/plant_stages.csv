@@ -1,0 +1,2 @@
+plant,stage,stage_order,stage_length_days,crop_coefficient,root_depth_m,allowed_depletion,moisture_low_vwc,moisture_high_vwc,temp_min_c,temp_max_c,waterlogging_sensitivity,notes,source,source_url,validated_by,validated_at
+EXAMPLE plant (replace this row),<stage name e.g. vegetative>,<integer>,<days>,<Kc>,<metres>,<fraction 0-1>,<m3/m3>,<m3/m3>,<degC>,<degC>,<low|medium|high>,<free text>,<publication / expert note>,<https://...>,<expert name or empty>,<YYYY-MM-DD or empty>
