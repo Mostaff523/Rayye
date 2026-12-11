@@ -23,6 +23,17 @@ _Last updated: 2026-12-10. Verified 2026-12-06: backend alpha.6 deployed to alph
   Legacy `edge/sync.py` (`/setup`, `/zones`, `/devices`) is not used by edge.main or the service (only the manual
   `tests/check_sync.py`); it and `tests/check_api.py` would get 401 with a per-device token. **App follow-ups:**
   alerts screen + thresholds screen against these routes: done 2026-12-06 (see App).
+- **Backend 0.4.0-alpha.7 (2026-12-11, in the repo, uncommitted, NOT deployed; alpha stays on alpha.6):** advisory recommendation
+  framework, read-only. Knowledge-base tables `kb_plant_stages`, `kb_fertigation`, `kb_soils`, `kb_sensor_calibrations` (additive,
+  nothing seeded; every row has source / source_url / validated_by / validated_at / status, only `validated` rows are used),
+  filled only by `backend/tools/import_knowledge_base.py` (CSV/JSON, all-or-nothing, unit checks, no source = rejected, templates
+  with one refused EXAMPLE row in `backend/knowledge_base/`). Calculator `app/advisor_calc.py` (low = FC − p·AW, high = FC − 0.10·AW
+  [placeholder margin], pluggable sensor conversion, "not convertible until calibrated" without a calibration), comparison, time-to-dry
+  forecast (straight-line fit of the current drying cycle, R² confidence, "not enough data" < 6 points / 30 min), schedule-only
+  fertigation-due estimate. `GET /zones/{id}/recommendation` (app auth) with `validated_data_available`; changes nothing (tested).
+  **No crop, soil or calibration values exist yet**: waiting for the expert. Fert runs are only recorded as the edge event
+  "Zone N: P1 ON from the fert tank" (see ARCHITECTURE "Recommendation"). pytest 135/135 (103 + 32). Contract: ARCHITECTURE. Deploy + rollback guide (alpha only) and the later knowledge import:
+  RUNBOOK "Deploy backend 0.4.0-alpha.7" (written 2026-12-11, not run yet).
 - **Backend (deployed state):** alpha runs v0.4.0-alpha.6 (see above); the text below is the alpha.5 state it grew from – the v0.4 API (contract in `docs/ARCHITECTURE.md`,
   "Cloud API v0.4"): actuator registry SV1–SV4/P1/P2/MV1 (state = what the Pi reports), command queue
   (`water_zone`, `stop_all`, `set_actuator`, `reset_lockout`, `refill_tank`; Pi polls GET, ACKs by POST; TTL 120 s),
@@ -198,6 +209,14 @@ _Last updated: 2026-12-10. Verified 2026-12-06: backend alpha.6 deployed to alph
     **backend alpha.6 (deployed to alpha 2026-12-06)**: on alpha.5 they return 404 and the app shows the error / a warning. They store
     config only; the edge does not read it yet.
   - `flutter test` 95/95; `flutter analyze` 0 errors/warnings, 9 existing deprecation infos (`withOpacity`, `EquatableMixin`) in untouched code.
+  - **App 2026-12-11 (uncommitted, offline tests only, not tried on a phone or against a server):** read-only **Advice** card on the zone
+    screen (`app/lib/widgets/advice_card.dart`, model `app/lib/models/zone_advice.dart`, `IrrigationService.loadAdvice` ->
+    `GET /zones/{id}/recommendation`, backend alpha.7, **not deployed**; a 404 / offline / timeout shows "Advice unavailable"). No apply
+    button, sends only that GET; link "Review thresholds - you decide" opens the Thresholds screen. Shows status + current mean, effective
+    thresholds, recommended (volumetric; "not convertible to sensor % until calibrated"), forecast, fertigation ("schedule-based, no
+    fertigation sensor"), placeholder-margin flag, expandable "Why" (data used + source rows). No agronomic numbers in app code. Loads on open,
+    on the card's refresh button, and on the zone screen's data refresh at most once per 60 s. `flutter test` 114/114 (19 new in
+    `app/test/advice_test.dart`); `flutter analyze`: no new issues, same 9 known infos.
 - **Safety fix (2026-12-02):** the no-flow (dry-pump) check is ON by default whenever a real Mega is used (`--port`);
   `--bench` turns it off for dry bench runs only (remove before water goes in). Legacy `safety.py` removed.
 - **CI (2026-12-02):** GitHub Actions `tests.yml` - backend pytest (`pytest tests`, Python 3.12 and 3.14.3), edge checks,

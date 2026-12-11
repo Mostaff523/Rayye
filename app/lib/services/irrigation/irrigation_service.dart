@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/zone_advice.dart';
 import '../../models/zone_thresholds.dart';
 
 /// What the tank screen shows about a manual refill (`refill_tank`, P2).
@@ -123,6 +124,13 @@ abstract class IrrigationService extends ChangeNotifier {
   Future<ThresholdsResult> saveThresholds(
           String zoneId, double low, double high) async =>
       const ThresholdsResult.failed('Not available');
+
+  /// Read-only advice for a zone (`GET /zones/{id}/recommendation`).
+  /// Sends nothing but that GET. Never throws: a missing endpoint (older
+  /// backend), network error or timeout all come back as
+  /// [AdviceResult.unavailable].
+  Future<AdviceResult> loadAdvice(String zoneId) async =>
+      const AdviceResult.unavailable();
 
   /// Why the data could not be refreshed (offline, signed out, server error),
   /// or `null` when the last refresh worked.

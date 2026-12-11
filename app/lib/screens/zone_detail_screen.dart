@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/plant_zone.dart';
 import '../services/irrigation/irrigation_service.dart';
+import '../widgets/advice_card.dart';
 import '../widgets/moisture_gauge.dart';
 import '../widgets/pump_button.dart';
 import '../theme/app_theme.dart';
@@ -197,6 +198,11 @@ class ZoneDetailScreen extends StatelessWidget {
                       label: const Text('Edit thresholds'),
                     ),
                   ])),
+
+              const SizedBox(height: 14),
+
+              // ── Advice (read-only) ──────────────────────────────────────
+              AdviceCard(zoneId: zone.id),
 
               const SizedBox(height: 24),
             ]),

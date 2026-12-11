@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/zone_advice.dart';
 import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
 
@@ -980,6 +981,20 @@ class ApiIrrigationService extends IrrigationService {
       return ThresholdsResult.failed(e.message);
     } catch (_) {
       return const ThresholdsResult.failed('Unexpected reply from the server');
+    }
+  }
+
+  // ── Advice (read-only) ───────────────────────────────────────────────────
+
+  @override
+  Future<AdviceResult> loadAdvice(String zoneId) async {
+    try {
+      final j = await _get('/zones/$zoneId/recommendation');
+      return AdviceResult.ok(ZoneAdvice.fromJson(j as Map<String, dynamic>));
+    } catch (_) {
+      // 404 (older backend), offline, timeout, odd reply: the card shows a
+      // quiet "Advice unavailable".
+      return const AdviceResult.unavailable();
     }
   }
 }

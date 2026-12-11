@@ -199,3 +199,67 @@ Next step: run RUNBOOK section A and B (alpha) yourself. Then, from PLAN line 31
 - Issues: "JAVA_HOME not set" (JDK at D:\Android Studio\jbr; set JAVA_HOME and Path per window; flutter config --jdk-dir optional, not confirmed). Dashboard Offline until the laptop edge was started (needs tunnel + edge).
 - Decisions: Mostafa – every Code prompt ends with the required report block. Proposed, not confirmed – Sonnet 5.5 for app sessions, Opus 5.5 for backend and edge; hold back Mega SV1/SV2 interlock, ESP32 Wi-Fi fallback, MV1 relay fallback; 5-day bench-rig demo plan.
 - Open: PLAN.md vs STATUS.md disagree on which phone steps were verified; don't tick "Per-device tokens" yet; edge config/token follow-up not started; Rayye ESP32 sketch not yet on a board; funder meeting outcome and CI status still unknown.
+
+## 5. Edge – cloud thresholds and per-device token (late)
+
+Pasted 2026-12-06 22:17. Not committed at that time.
+
+```text
+Session name and date: Rayye edge – cloud thresholds and per-device token, 2026-12-06
+Goal (one line): Make the Pi use the cloud watering thresholds and make the edge ready for per-device tokens.
+Outcome: done. Offline tests only; not run against alpha.6 or on the Pi.
+Files changed (path - what changed):
+edge/edge/cloud.py:
+New ConfigPoller. It reads the config at start, then every 60 s, and acts only when the version changes.
+It checks every value and rejects a bad config as a whole, keeping the last good one. Each rejection is logged once.
+The last good config is saved in the edge SQLite.
+start_cloud_threads now starts a third thread for it.
+edge/edge/api_client.py - new get_config() for GET /devices/{id}/config
+edge/edge/main.py:
+Thresholds are now per zone (dry_pct(zone), wet_pct(zone)), used only for the automatic start and stop.
+The stored config is loaded and checked again at start; a damaged copy is ignored with a warning.
+The startup output prints the active thresholds.
+edge/edge/service.py:
+Uses ~/rayye/.device_token if it exists, else .alpha_token. An empty token file, or one with spaces or extra lines, is a config error.
+Production needs .device_token plus an https RAYYE_PROD_URL.
+The startup line shows only the token file's name.
+edge/deploy/README.md - how thresholds behave, placing .device_token (chmod 600), new production step 13
+edge/deploy/edge.service.env.example - off|alpha|production, token file note, commented RAYYE_PROD_URL
+edge/README.md - check_cloud description
+edge/tests/check_cloud.py - fake config endpoint and 6 config tests
+edge/tests/check_service.py - updated production check and 2 new token tests
+docs/STATUS.md - edge lines only: the edge follow-ups note inside the backend item, a new edge section, systemd unit, check_cloud count, the .env caution
+Files added (path - purpose): none
+Files deleted or moved: none
+Where the work is: main folder (D:\Me\Uni\Senior Project\Rayye), not committed
+Tests run: check_main 45/45, check_cloud 31/31, check_ble 18/18, check_service 8/8
+Verified on real hardware or live server: none
+Not verified / still to test:
+Config poller against alpha.6, e.g. change the thresholds on the phone and see the change in the journal within 60 s
+.device_token on the Pi (heartbeat 200, commands and config still arrive)
+Production path (production still runs 0.3.2)
+Thresholds with real soil sensors
+Issues met and how solved:
+A string-escape slip in the new service tests broke the file. Fixed.
+A repeated bad config was being logged every 60 s. It is now logged once per bad version.
+A test's simulated tank ran dry before the 60 s max run time. Fixed by giving that test a larger tank.
+Decisions made:
+Must the stop point (high) count as a safety rule? No: only the start/stop mapping changes, no safety rule (mine)
+high → automatic stop point, low → automatic start point, null → built-in value (default)
+Poll every 60 s plus once at start (default)
+One bad value rejects the whole config; zones the Pi does not have are ignored (default)
+Changed thresholds apply right away, also to a run in progress (only for automatic runs); max run time still caps it (default)
+An empty or malformed .device_token is an error, with no silent fallback to .alpha_token (default)
+Production needs an https RAYYE_PROD_URL, documented with the URL from RUNBOOK (default)
+sync.py left as is because it is unused (default)
+New connections between parts:
+Edge calls GET /devices/{id}/config through APIClient.get_config() → ConfigPoller → Controller.apply_thresholds()
+edge.main now imports edge.cloud
+New SQLite settings key cloud_config
+edge.service now reads ~/rayye/.device_token and the RAYYE_PROD_URL env var
+Docs updated: STATUS (edge lines), edge/deploy/README.md, edge/deploy/edge.service.env.example, edge/README.md. PLAN and DECISIONS unchanged.
+Suggested commit message:
+Edge: read cloud watering thresholds (GET /devices/{id}/config, validated, stored), .device_token + gated production in edge.service
+Next step:
+Yours: copy the edge code to the Pi. Then place the alpha device token as ~/rayye/.device_token (chmod 600) and restart. Check that the first journal line ends in token file: .device_token, and that a threshold change from the phone shows up as "Cloud config … accepted" within 60 s.
+```
