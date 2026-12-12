@@ -6,6 +6,9 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-12 | Rayye_project_record_2026-12-12.pdf | Project record with the 12 Dec hardware bring-up entry | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-12 | Rayye_test_record_2026-12-12.pdf | Test record with the first hardware tests on the real Pi and Mega | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-12 | Rayye_session_reports_2026-12-12.md | Pi + Mega hardware bring-up session report (verbatim) | – |
 | 2026-12-11 | Rayye_project_record_2026-12-11.pdf | Project record with the 11 Dec entry (alpha.7 advisory framework) and the 6–10 Dec catch-up | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-11 | Rayye_test_record_2026-12-11.pdf | Test record: 465 checks (32 advisory backend tests, 19 Advice card tests) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-11 | Rayye_repo_map_2026-12-11.pdf / .xlsx | Repo map adds the knowledge base, advisor, import tool, recommendation endpoint and the app Advice card | – |
@@ -48,3 +51,4 @@ Notes: the .docx and .pdf exports are snapshots of the live docs on their date. 
 | 2026-12-06 | Funder outcome (QUATTRONIX) recorded in the project record and workbook; delivery date still to confirm. |
 | 2026-12-11 | Backend alpha.7 advisory session recorded (backend re-run 135/135, total 446); 6–10 Dec catch-up from git log/STATUS; workbook rows + Tests snapshot 2026-12-11; new dated PDFs and repo map. |
 | 2026-12-11 evening | App Advice card session recorded (app 114, total 465); same-day PDFs and repo map refreshed. |
+| 2026-12-12 | First hardware bring-up recorded (Pi + real Mega + alpha cloud; no loads): both docs, workbook (Phases, Timeline, Components, Issues, Decisions, 7 new open items), new dated PDFs, session report. Repo map unchanged (no repo files changed). |
