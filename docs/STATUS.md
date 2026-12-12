@@ -1,9 +1,30 @@
 # Rayye – Status
 
-_Last updated: 2026-12-10. Verified 2026-12-06: backend alpha.6 deployed to alpha (`/health` 0.4.0-alpha.6; the alerts and thresholds routes answered with a real Firebase ID token); the new app (fresh login, dashboard, Refill / Stop refill, manual control, alerts Clear, thresholds) tried on a real phone against alpha.6, reported OK by Mostafa (no per-step figures recorded). Everything else is offline tests only. Not done yet: real Pi bring-up, Rayye ESP32 sketch on a board, real sensors, real MV1, loads on the relays, production deploy. No repo activity was recorded 2026-12-07 to 2026-12-10._
+_Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, relay coils, no loads, simulated sensors and MV1):** Mega flashed with firmware 0.3.0 and linked to the Pi (`FW=0.3.0 PROTO=2`); `rayye-edge` runs as a systemd service (stop path and SIGKILL restart checked, the Mega's link-watchdog LED goes fast); the Pi heartbeats ONLINE to alpha through `rayye-alpha-tunnel` and applied the cloud thresholds; relay coils click (reported by Mostafa). Details and gaps: "Pi bring-up 2026-12-12". Verified 2026-12-06: backend alpha.6 deployed to alpha (`/health` 0.4.0-alpha.6; the alerts and thresholds routes answered with a real Firebase ID token); the new app (fresh login, dashboard, Refill / Stop refill, manual control, alerts Clear, thresholds) tried on a real phone against alpha.6, reported OK by Mostafa (no per-step figures recorded). Everything else in the repo is offline-tested. Not done yet: Rayye ESP32 sketch on a board, real sensors, real MV1, loads on the relays, any water, production deploy. The 2026-12-12 Pi session changed no repo files; backend alpha.7 and the App Advice card (both 2026-12-11) are committed and pushed (not deployed / not tried on a phone)._
 
 ## Where things stand
 - **Hardware:** all components in hand; hands-on build almost finished.
+- **Pi bring-up 2026-12-12 (Pi + real Mega, loads disconnected, simulated sensors and MV1; no repo files changed, nothing committed):**
+  - **Done and seen:** `edge/deploy/README.md` steps 1-11 and 9-10 re-run. The Mega had **no Rayye firmware** (garbled stream at 115200); flashed `firmware/mega/rayye_mega`
+    from the laptop with arduino-cli (`arduino:avr` core installed first; the Mega was COM3, the first upload to COM5 failed), `bench.py` showed `EVT BOOT UNKNOWN FW=0.3.0 PROTO=2`.
+    Pi sees `/dev/serial/by-id/usb-Arduino__www.arduino.cc__0042_24238313635351910130-if00` (-> ttyACM0). User is in `dialout` and `bluetooth`.
+    Dry run: `Mega link up (FW=0.3.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW)`, full simulated Zone 1 and Zone 2 cycles, the Mega's reported outputs matched (`100110` = SV1, SV4, P1);
+    the no-flow lockout fired 8 s after pump start with 0 L/min and a stored lockout survived a restart until `--reset-lockout`.
+    `rayye-edge` and `rayye-alpha-tunnel` installed; `systemctl stop` -> "Shutting down: everything OFF", "Controller stopped (outputs OFF, MV1 closed)" (service was idle at that moment);
+    `SIGKILL` while a run was active -> restarted after ~11 s, Mega link back up, no lockout; the Mega's L LED went to the fast blink after the kill (link watchdog fired, reported by Mostafa).
+    Settings on the Pi (`~/rayye/edge.service.env`): `RAYYE_ARGS="--bench --no-refill"`, `RAYYE_CLOUD=alpha` (shared `.alpha_token`, no `.device_token` yet), `RAYYE_MV1=sim`.
+    `rayye-alpha-tunnel` is enabled and active; `curl` through it: `{"status":"ok",...,"version":"0.4.0-alpha.6"}`; journal `Cloud heartbeat: ONLINE`; the stop point changed from 45 % to 55 %,
+    so the cloud thresholds (low 30 / high 55) were applied (the "accepted" log line was not captured). `rayye-edge` is **not** enabled at boot (step 12 waits for the dry soak).
+  - **Relays (Mostafa, reported):** the Mega powered the relay coils for a short click test, loads disconnected, and "all pumps and valves' coils worked". Which channel clicked for which app button and
+    P1's channel (IN5, not on the manual screen) were **not confirmed**. The **master relay is not fitted** (its polarity is still untested) and no E-stop or hand switch is confirmed.
+  - **Phone:** Online through the laptop (adb reverse + a laptop SSH tunnel using `rayye.backend_key.pem`) at ~16:52; Offline again when `adb reverse` was lost; the final state was not recorded.
+  - **NOT verified:** the physical relay drop ~3 s after a kill with an output on; coils on the separate 5 V supply and the 30-min dry soak; ESP32/BLE sensors; MV1; flow meter; any water;
+    the pin map (wired per the HARDWARE.md table as reported, not checked line by line); production.
+  - **Issues:** (1) the Mega vanished from the Pi's USB bus once (`dmesg` `cannot reset (err = -71)`, then no events on plug-in); cause not found, it came back after a replug; watch for it and try another cable.
+    (2) **README step 6 bug:** `. ./edge.service.env` in bash breaks on an unquoted `RAYYE_ARGS=--bench --no-refill` (`--no-refill: command not found`, so the flags are lost: no-flow check ON, refill ON);
+    fixed on the Pi by quoting the value; `edge/deploy/README.md` and `edge.service.env.example` are **not yet fixed**.
+    (3) while sensors are simulated the Pi uploads fake moisture and tank readings to the alpha database (they show on the dashboard and feed the Advice card).
+    (4) harmless warning: `RemoteDisconnected` retries on `/devices/rayyeport/commands`.
 - **Funder (QUATTRONIX), as reported by Mostafa 2026-12-06:** they liked the progress, saw a self-built test setup running (visit date and what ran
   not recorded) and helped get an ESP32 running (the Rayye sketch itself is still not run on a board). Technical support only, no equipment or supplies.
   They will attend the delivery. **The 20 Dec date is not confirmed**: ask for a firm date.
@@ -23,7 +44,7 @@ _Last updated: 2026-12-10. Verified 2026-12-06: backend alpha.6 deployed to alph
   Legacy `edge/sync.py` (`/setup`, `/zones`, `/devices`) is not used by edge.main or the service (only the manual
   `tests/check_sync.py`); it and `tests/check_api.py` would get 401 with a per-device token. **App follow-ups:**
   alerts screen + thresholds screen against these routes: done 2026-12-06 (see App).
-- **Backend 0.4.0-alpha.7 (2026-12-11, in the repo, uncommitted, NOT deployed; alpha stays on alpha.6):** advisory recommendation
+- **Backend 0.4.0-alpha.7 (2026-12-11, committed and pushed per `git status` 2026-12-12, NOT deployed; alpha stays on alpha.6):** advisory recommendation
   framework, read-only. Knowledge-base tables `kb_plant_stages`, `kb_fertigation`, `kb_soils`, `kb_sensor_calibrations` (additive,
   nothing seeded; every row has source / source_url / validated_by / validated_at / status, only `validated` rows are used),
   filled only by `backend/tools/import_knowledge_base.py` (CSV/JSON, all-or-nothing, unit checks, no source = rejected, templates
@@ -209,7 +230,7 @@ _Last updated: 2026-12-10. Verified 2026-12-06: backend alpha.6 deployed to alph
     **backend alpha.6 (deployed to alpha 2026-12-06)**: on alpha.5 they return 404 and the app shows the error / a warning. They store
     config only; the edge does not read it yet.
   - `flutter test` 95/95; `flutter analyze` 0 errors/warnings, 9 existing deprecation infos (`withOpacity`, `EquatableMixin`) in untouched code.
-  - **App 2026-12-11 (uncommitted, offline tests only, not tried on a phone or against a server):** read-only **Advice** card on the zone
+  - **App 2026-12-11 (committed and pushed per `git status` 2026-12-12, offline tests only, not tried on a phone or against a server):** read-only **Advice** card on the zone
     screen (`app/lib/widgets/advice_card.dart`, model `app/lib/models/zone_advice.dart`, `IrrigationService.loadAdvice` ->
     `GET /zones/{id}/recommendation`, backend alpha.7, **not deployed**; a 404 / offline / timeout shows "Advice unavailable"). No apply
     button, sends only that GET; link "Review thresholds - you decide" opens the Thresholds screen. Shows status + current mean, effective
@@ -225,22 +246,25 @@ _Last updated: 2026-12-10. Verified 2026-12-06: backend alpha.6 deployed to alph
   shutdown/watchdog, BLE path, Q&A) matches main as of 2026-12-02.
 - **Repo:** restructured into `app/ backend/ edge/ firmware/ docs/` (2026-11-30).
 
-## Next tasks (2026-12-10; the critical path is hardware, all software items are in the repo)
+## Next tasks (2026-12-12; the critical path is hardware; the Pi, the Mega link and the cloud link are up)
 Done earlier (see sections above): edge code in `edge/`, decision-maker, v0.4 backend + alpha.6, edge cloud client, Mega bench test, BLE reader,
 systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (offline).
-1. **Pi bring-up:** `edge/deploy/README.md` steps 1-10 with `RAYYE_ARGS=--bench --no-refill` and pumps unpowered (`RAYYE_PORT=/dev/serial/by-id/...`),
-   then step 11 (alpha). Use a 5.1 V 3 A supply; clear the old alpha token from the Pi's shell history; place the Pi's own `.device_token`
-   (RUNBOOK B6-8). Re-run steps 9 and 10 (stop and crash paths): `service.py`, the MV1 driver and the config poller changed since they were last read.
+1. **Pi bring-up: mostly done 2026-12-12** (see "Pi bring-up 2026-12-12"). Left: place the Pi's own `.device_token` (RUNBOOK B6-8; the shared `.alpha_token` is in use) and clear the alpha token
+   from the Pi's shell history; repeat the SIGKILL test with a relay ON and confirm it drops within ~3 s; enable at boot (step 12) only after the dry soak, and never with `--bench` once water is in.
 2. **ESP32:** run the Rayye sketch on a board (serial, BLE scan, then `--sensors ble`); flash and wire the other nodes per HARDWARE.md; calibrate soil and tanks.
-3. **Relay hardware (with the teammates):** separate 5 V coil supply (JD-VCC jumper off), 1-ch master relay polarity, wire SV1-SV4, pumps and MV1 one output at a time,
-   30-min dry soak with `--bench`. Remove `--bench` before any water goes in.
+3. **Relay hardware (with the teammates):** coils click (reported 2026-12-12, Mega 5 V as the coil supply, no loads). Left: confirm the channel for each output (SV1-SV4, P2, and P1 via a zone run),
+   the separate 5 V coil supply (JD-VCC jumper off, coil supply GND not tied to the Mega GND) and the 30-min dry soak with `--bench`; decide the **master relay and an E-stop or hand switch before any water**;
+   wire the loads one output at a time. Remove `--bench` before any water goes in.
 4. **MV1:** `tinytuya scan` / wizard on the Pi, hand test with `--mv1 tuya`; fallback decision (relay ball valve needs Mega firmware + PROTO=3).
 5. **Flow meter** bucket test; first real watering and refill from the phone; re-verify on real hardware: `stop_all` during a refill, the automatic 25 % trigger, the 300 s cap.
-6. **Cloud thresholds end to end:** change a threshold on the phone, expect "Cloud config ... accepted" in the edge log within 60 s (laptop edge or Pi).
+6. **Cloud thresholds end to end:** the Pi applied low 30 / high 55 from alpha on 2026-12-12 (stop point seen at 55 %). Still to do: change a threshold on the phone and expect "Cloud config ... accepted" within 60 s.
 7. **Safety tests:** Pi silent -> Mega all OFF; low reservoir; stale sensor.
 8. **Install** on the bed (or bench rig), then a 48-72 h soak.
 9. **Production:** RUNBOOK section C, register `rayyeport`, per-device tokens, edge production path (`.device_token` + `RAYYE_PROD_URL`).
-10. **Docs and checks:** update `docs/WALKTHROUGH.md` (manual control, thresholds, per-device tokens, Tuya driver), write the demo script, confirm CI is green on the Actions tab, housekeeping (old worktrees, private repo, Supabase).
+10. **App without the 8001 tunnel (live demo setup):** deploy alpha.7 to alpha, then production (RUNBOOK section C with the alpha.7 image), register `rayyeport`, issue its token, set the Pi to
+    `RAYYE_CLOUD=production` with `RAYYE_PROD_URL`, and build the app with `flutter build apk --dart-define=RAYYE_BACKEND=api` (default URL is the production https one; `RAYYE_BACKEND` defaults to `sim`).
+    Until then the phone needs the laptop tunnel and `adb reverse tcp:8001 tcp:8001` (adb: `D:\AndroidSDK\platform-tools\adb.exe`), and `adb reverse` is lost whenever the USB link blinks.
+11. **Docs and checks:** fix the quoting of `RAYYE_ARGS` in `edge/deploy/README.md` and `edge.service.env.example`; update `docs/WALKTHROUGH.md` (manual control, thresholds, per-device tokens, Tuya driver), write the demo script, confirm CI is green on the Actions tab, housekeeping (old worktrees, private repo, Supabase).
 
 ## Waiting on Mostafa
 - Active-LOW/HIGH result for the **1-ch** master relay (`MASTER_ACTIVE_LOW`, assumed true). 6-ch confirmed active-LOW.
@@ -254,7 +278,8 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 - **Further interlocks** beyond the 4 hard ones in HARDWARE.md (e.g. P2 vs water-tank level).
 - Flow meter YF-S201C: bucket-test calibration of pulses per litre (450 used until then).
 - Valve and pump voltages/currents (relay contact rating, supply sizing).
-- Mega pin for SV1–SV4, pump 1–2, MV1, flow meter.
+- Mega pin for SV1–SV4, pump 1–2, flow meter: wired 2026-12-12 as reported, per the HARDWARE.md table (D22-D27, master D28, flow D2); confirm they match line by line. MV1 is not on the Mega.
+- **Master relay and E-stop:** the master relay is not fitted (polarity untested); decide whether to add it and how the actuator supply can be cut by hand before any water.
 - MV1: paired in the Tuya app. Real tinytuya driver written 2026-12-06 (fake-tested only): on the Pi run the
   tinytuya wizard / `tinytuya scan` (devices.json stays on the Pi), then a hand test with `--mv1 tuya` (check data point 1
   opens/closes the valve and how long it takes; adjust `RAYYE_MV1_DPS` if not). Decide if a relay ball valve fallback is
@@ -270,7 +295,7 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 ## Known issues / cautions
 - Flutter Android build needs Java in each PowerShell window: `$env:JAVA_HOME="D:\Android Studio\jbr"` and add `%JAVA_HOME%\bin` to `Path` (flutter doctor does not see a JDK;
   optional `flutter config --jdk-dir="D:\Android Studio\jbr"`). Also `GRADLE_OPTS=-Djava.io.tmpdir=C:\gtmp`.
-- The dashboard shows Offline until an edge heartbeats as `rayyeport`: the SSH tunnel, the edge and `adb reverse` are three separate things to start.
+- The dashboard shows Offline until an edge heartbeats as `rayyeport`: the SSH tunnel, the edge and `adb reverse` are three separate things to start. 2026-12-12: the Pi is now the edge (its own tunnel service); the phone still needs the laptop tunnel and `adb reverse`, and must not run a second edge as `rayyeport`.
 - Pi had a brown-out reboot on 2026-11-29 – check the power supply.
 - Bench 2026-12-01: the Mega's USB serial **locked up once** (USB still enumerated, no replies, bootloader no sync;
   fixed by replugging USB) right after 4 relays were on. Also one truncated `STATUS` reply and one unanswered
@@ -278,6 +303,8 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
   from a separate 5 V supply (JD-VCC jumper off, coil supply GND to JD-VCC GND only – not tied to Mega GND, so the optocouplers keep them isolated) and recheck. The first upload after plugging in
   also timed out once (second try OK).
 - Pi shell history may still contain the alpha token – clear it.
+- 2026-12-12: the Mega's USB link to the Pi dropped once (`-71` errors, then silent); cause unknown. Also fix `RAYYE_ARGS` quoting in the README/env example (step 6 sources the file in bash).
+- 2026-12-12: with simulated sensors the Pi uploads fake readings to alpha; ignore them (or clear them) before judging real data or the Advice card.
 - `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
 - Pi `.env` points at production; alpha runs use command-line overrides only (the systemd launcher refuses
   `RAYYE_CLOUD=production` unless `.device_token` + `RAYYE_PROD_URL` are set, and never sends the shared token there).
