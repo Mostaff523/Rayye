@@ -11,7 +11,9 @@ unit file never holds a token and needs no shell script:
 
 Token (never printed, never on a command line): ~/rayye/.device_token (this Pi's own per-device
 token, alpha.6) when that file exists, else ~/rayye/.alpha_token (shared token, alpha only).
-    RAYYE_ARGS=               extra edge.main flags, e.g. --sensors ble --ble tanks
+    RAYYE_ARGS=               extra edge.main flags, e.g. RAYYE_ARGS="--sensors ble --ble tanks"
+                              (double quotes around a value with spaces: bash and systemd both
+                              strip them; unquoted, `. ./edge.service.env` in bash drops the flags)
     RAYYE_DB=data/edge.db     SQLite log (relative to ~/rayye)
     RAYYE_STATUS_S=60         status line in the journal every N s (edge.main default is 2 s)
     RAYYE_ALPHA_URL           override the alpha URL (default http://127.0.0.1:8001)

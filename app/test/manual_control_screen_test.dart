@@ -9,6 +9,8 @@ import 'package:rayye/services/irrigation/irrigation_service.dart';
 /// Records manual requests; the statuses are set by the test.
 class _FakeService extends IrrigationService {
   final sent = <(String, int)>[];
+  final stoppedOne = <String>[];
+  final Map<String, ActuatorRun> runs = {};
   int stops = 0;
   CommandStatus stop = CommandStatus.idle;
   final Map<String, CommandStatus> manual = {};
@@ -30,6 +32,10 @@ class _FakeService extends IrrigationService {
   @override
   Future<void> setActuator(String id, {int durationS = 30}) async =>
       sent.add((id, durationS));
+  @override
+  ActuatorRun actuatorRun(String id) => runs[id] ?? ActuatorRun.idle;
+  @override
+  Future<void> stopActuator(String id) async => stoppedOne.add(id);
 
   @override
   Future<void> refillTank({int durationS = 60}) async {}
@@ -102,6 +108,175 @@ void main() {
     expect(svc.sent, [('SV3', 30), ('P2', 300)]);
     expect(IrrigationService.manualChoices.every(
         (s) => s >= 1 && s <= IrrigationService.maxManualSeconds), isTrue);
+  });
+
+  testWidgets('presets are 5 s, 10 s, 30 s, 1 min, 5 min', (tester) async {
+    expect(IrrigationService.manualChoices, [5, 10, 30, 60, 300]);
+    expect(IrrigationService.maxManualSeconds, 600); // cloud + Pi limit
+    await show(tester);
+    for (final label in ['5 s', '10 s', '30 s', '1 min', '5 min']) {
+      expect(find.widgetWithText(ChoiceChip, label), findsOneWidget,
+          reason: label);
+    }
+    expect(find.widgetWithText(ChoiceChip, '2 min'), findsNothing);
+    await tester.tap(find.byKey(const Key('manual-5')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('manual-run-SV1')));
+    await tester.pump();
+    expect(svc.sent, [('SV1', 5)]);
+  });
+
+  group('custom time', () {
+    Future<void> type(WidgetTester tester, String text) async {
+      await tester.enterText(find.byKey(const Key('manual-custom-field')), text);
+      await tester.pump();
+    }
+
+    Future<void> start(WidgetTester tester) async {
+      await tester.tap(find.byKey(const Key('manual-run-SV3')));
+      await tester.pump();
+    }
+
+    testWidgets('a valid value is sent instead of the preset', (tester) async {
+      await show(tester);
+      await type(tester, '90');
+      await start(tester);
+      expect(svc.sent, [('SV3', 90)]);
+      await type(tester, '1');
+      await start(tester);
+      await type(tester, '600');
+      await start(tester);
+      expect(svc.sent, [('SV3', 90), ('SV3', 1), ('SV3', 600)]);
+      expect(find.textContaining('Too'), findsNothing);
+    });
+
+    testWidgets('empty: message, nothing is sent', (tester) async {
+      await show(tester);
+      await type(tester, '45');
+      await type(tester, '');
+      expect(find.text('Enter a time in seconds (1-600)'), findsOneWidget);
+      await start(tester);
+      expect(svc.sent, isEmpty);
+    });
+
+    testWidgets('too small (0): message, nothing is sent', (tester) async {
+      await show(tester);
+      await type(tester, '0');
+      expect(find.text('Too short: at least 1 s'), findsOneWidget);
+      await start(tester);
+      expect(svc.sent, isEmpty);
+    });
+
+    testWidgets('too large (601): message, nothing is sent', (tester) async {
+      await show(tester);
+      await type(tester, '601');
+      expect(find.text('Too long: at most 600 s (10 min)'), findsOneWidget);
+      await start(tester);
+      expect(svc.sent, isEmpty);
+    });
+
+    testWidgets('not a whole number: message, nothing is sent', (tester) async {
+      await show(tester);
+      await type(tester, '1.5');
+      expect(find.text('Whole seconds only, e.g. 90'), findsOneWidget);
+      await start(tester);
+      expect(svc.sent, isEmpty);
+    });
+
+    testWidgets('only one is active: a preset clears the field and back',
+        (tester) async {
+      await show(tester);
+      await type(tester, '90');
+      expect(tester.widget<ChoiceChip>(find.byKey(const Key('manual-30'))).selected,
+          isFalse);
+      await tester.tap(find.byKey(const Key('manual-60')));
+      await tester.pump();
+      expect(tester.widget<TextField>(find.byKey(const Key('manual-custom-field')))
+          .controller!.text, isEmpty);
+      await start(tester);
+      expect(svc.sent, [('SV3', 60)]);
+      await type(tester, '12');
+      await start(tester);
+      expect(svc.sent.last, ('SV3', 12));
+    });
+
+    test('ManualDuration.parse', () {
+      expect(ManualDuration.parse(' 15 ').seconds, 15);
+      expect(ManualDuration.parse('99999999999999999999').error,
+          startsWith('Too long'));
+      expect(ManualDuration.parse('-5').error, startsWith('Whole seconds'));
+    });
+  });
+
+  group('Stop', () {
+    testWidgets('shown only while running; idle tiles have no Stop',
+        (tester) async {
+      await show(tester);
+      for (final id in IrrigationService.manualActuators) {
+        expect(find.byKey(Key('manual-stop-$id')), findsNothing, reason: id);
+      }
+      svc.change(() => svc.runs['SV3'] = const ActuatorRun(
+          running: true, remaining: Duration(seconds: 25)));
+      await tester.pump();
+      expect(find.byKey(const Key('manual-stop-SV3')), findsOneWidget);
+      expect(find.byKey(const Key('manual-stop-SV4')), findsNothing);
+      expect(find.byKey(const Key('manual-run-SV3')), findsNothing);
+      expect(find.text('Running · 0:25 left'), findsOneWidget);
+      expect(find.text('Stop'), findsOneWidget);
+      // The run ends (Pi reports off): Stop is gone, Switch on is back.
+      svc.change(() => svc.runs.clear());
+      await tester.pump();
+      expect(find.byKey(const Key('manual-stop-SV3')), findsNothing);
+      expect(find.byKey(const Key('manual-run-SV3')), findsOneWidget);
+    });
+
+    testWidgets('tapping Stop sends exactly one command, none when idle',
+        (tester) async {
+      await show(tester);
+      svc.change(() => svc.runs['P2'] = const ActuatorRun(
+          running: true, remaining: Duration(seconds: 70)));
+      await tester.pump();
+      expect(find.text('Running · 1:10 left'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('manual-stop-P2')));
+      await tester.pump();
+      expect(svc.stoppedOne, ['P2']);
+      expect(svc.stops, 0);
+      expect(svc.sent, isEmpty);
+    });
+
+    testWidgets('a run started elsewhere: time unknown, label says Stop all',
+        (tester) async {
+      await show(tester);
+      svc.change(() => svc.runs['SV4'] =
+          const ActuatorRun(running: true, stopsOnlyThis: false));
+      await tester.pump();
+      expect(find.text('Running (time left unknown)'), findsOneWidget);
+      expect(find.text('Stop all'), findsNWidgets(2)); // top button + tile
+      expect(find.textContaining('ends every output'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('manual-stop-SV4')));
+      await tester.pump();
+      expect(svc.stoppedOne, ['SV4']);
+    });
+
+    testWidgets('disabled while its stop is in flight', (tester) async {
+      await show(tester);
+      svc.change(() => svc.runs['SV3'] =
+          const ActuatorRun(running: true, stopping: true));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('manual-stop-SV3')));
+      await tester.pump();
+      expect(svc.stoppedOne, isEmpty);
+    });
+
+    testWidgets('P1 and MV1 have no tile, no Start and no Stop', (tester) async {
+      await show(tester);
+      for (final id in ['P1', 'MV1']) {
+        expect(find.byKey(Key('manual-run-$id')), findsNothing);
+        expect(find.byKey(Key('manual-stop-$id')), findsNothing);
+        expect(find.byKey(Key('state-$id')), findsNothing);
+      }
+      expect(IrrigationService.manualActuators, ['SV1', 'SV2', 'SV3', 'SV4', 'P2']);
+    });
   });
 
   testWidgets('shows the registry state per actuator', (tester) async {

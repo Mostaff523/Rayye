@@ -47,6 +47,64 @@ class CommandStatus {
   static const idle = CommandStatus();
 }
 
+/// Run state of one manual output (SV1-SV4, P2), for the manual control tile.
+class ActuatorRun {
+  /// The Pi reports the output on (or ACKed our start and the time is not up).
+  final bool running;
+
+  /// Time left, only when this app started the run (the Pi does not report
+  /// it); `null` = running but the end time is unknown (started elsewhere).
+  final Duration? remaining;
+
+  /// `true`: Stop ends just this output (`set_actuator` off). `false`: the
+  /// run was not started from this app session, so the Pi cannot be asked to
+  /// end only this output safely and Stop falls back to `stop_all`.
+  final bool stopsOnlyThis;
+
+  /// A stop command is in flight.
+  final bool stopping;
+
+  const ActuatorRun(
+      {this.running = false,
+      this.remaining,
+      this.stopsOnlyThis = true,
+      this.stopping = false});
+  static const idle = ActuatorRun();
+}
+
+/// A typed manual run time (whole seconds), checked against what the cloud
+/// and the Pi accept (`set_actuator` duration_s 1-600).
+class ManualDuration {
+  final int? seconds;
+
+  /// Why the text is not usable, or `null` when [seconds] is valid.
+  final String? error;
+  const ManualDuration._(this.seconds, this.error);
+
+  static ManualDuration parse(String text) {
+    final t = text.trim();
+    if (t.isEmpty) {
+      return const ManualDuration._(
+          null,
+          'Enter a time in seconds '
+          '(${IrrigationService.minManualSeconds}-${IrrigationService.maxManualSeconds})');
+    }
+    if (!RegExp(r'^\d+$').hasMatch(t)) {
+      return const ManualDuration._(null, 'Whole seconds only, e.g. 90');
+    }
+    final n = int.tryParse(t);
+    if (n == null || n > IrrigationService.maxManualSeconds) {
+      return const ManualDuration._(null,
+          'Too long: at most ${IrrigationService.maxManualSeconds} s (10 min)');
+    }
+    if (n < IrrigationService.minManualSeconds) {
+      return const ManualDuration._(
+          null, 'Too short: at least ${IrrigationService.minManualSeconds} s');
+    }
+    return ManualDuration._(n, null);
+  }
+}
+
 /// What the screens need from the irrigation system.
 ///
 /// Screens depend only on this interface (via
@@ -95,8 +153,11 @@ abstract class IrrigationService extends ChangeNotifier {
     'P2'
   ];
 
-  /// Manual run lengths offered (seconds); the cloud accepts 1-600.
-  static const List<int> manualChoices = [15, 30, 60, 120, 300];
+  /// Manual run lengths offered (seconds). The cloud (`set_actuator`
+  /// duration_s 1-600, ARCHITECTURE.md) and the Pi (`max_run_s` 600 s)
+  /// accept 1-600; every preset is inside that.
+  static const List<int> manualChoices = [5, 10, 30, 60, 300];
+  static const int minManualSeconds = 1;
   static const int maxManualSeconds = 600;
 
   /// Progress / result of the last `stop_all` (the Pi has no per-zone or
@@ -113,6 +174,16 @@ abstract class IrrigationService extends ChangeNotifier {
   /// seconds (clamped to 1..[maxManualSeconds]). The Pi decides and may
   /// refuse (interlocks, lockout, tank level...). Never throws.
   Future<void> setActuator(String actuatorId, {int durationS = 30}) async {}
+
+  /// Whether [actuatorId] is running, as reported by the Pi (plus the
+  /// optimistic window right after our own start), and what Stop will do.
+  ActuatorRun actuatorRun(String actuatorId) => ActuatorRun.idle;
+
+  /// End the run of [actuatorId] early. If this app started it, sends
+  /// `set_actuator` with `on:false` (ends only that output). Otherwise (the
+  /// origin is unknown - another phone, a refill, a zone run) it falls back to
+  /// `stop_all`, which always works. Never throws.
+  Future<void> stopActuator(String actuatorId) async {}
 
   /// Read the watering thresholds (low / high moisture %) of a zone.
   /// Never throws: failures come back as [ThresholdsResult.error].

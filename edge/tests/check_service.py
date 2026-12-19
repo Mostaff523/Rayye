@@ -187,6 +187,23 @@ def t_unit_files(base):
     assert env["RAYYE_MV1"] == "sim", "real MV1 is opt-in"
     argv, updates, _ = build(env, base)
     assert argv[:2] == ["--port", "/dev/ttyACM0"] and "API_TOKEN" not in updates
+    # Every value - and every commented RAYYE_ARGS example - must be ONE shell word, because
+    # README step 6 sources the file in bash (2026-12-12: an unquoted `--bench --no-refill`
+    # ran `--no-refill` as a command and dropped the flags). bash and systemd both strip the
+    # double quotes; shlex.split stands in for that here.
+    import shlex
+    for line in (DEPLOY / "edge.service.env.example").read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.lstrip("#").strip().partition("=")
+        if sep and key.startswith("RAYYE_") and key.isidentifier() and value:
+            assert len(shlex.split(value)) == 1, f"quote this value (bash would drop words): {line!r}"
+    examples = [line.lstrip("#").strip().partition("=")[2]
+                for line in (DEPLOY / "edge.service.env.example").read_text(encoding="utf-8").splitlines()
+                if line.lstrip("#").strip().startswith("RAYYE_ARGS=")]
+    assert '"--bench --no-refill"' in examples, examples
+    argv, _, _ = build(dict(env, RAYYE_ARGS=shlex.split('"--bench --no-refill"')[0]), base)
+    assert argv[-2:] == ["--bench", "--no-refill"], argv
+    readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+    assert "RAYYE_ARGS=--bench --no-refill" not in readme and "`RAYYE_ARGS=--sensors ble`" not in readme
 
 
 TESTS = [

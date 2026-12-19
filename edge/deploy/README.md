@@ -24,7 +24,7 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
 > breach, Mega reboot loop…) is kept across a crash-restart or a reboot – the journal shows
 > `LOCKED OUT (kept from an earlier run)` and nothing waters until the cloud `reset_lockout`
 > command or, by hand, `sudo systemctl stop rayye-edge` then one run with `--reset-lockout`
-> (step 6 command + `RAYYE_ARGS=--reset-lockout` for that run only), then `start` again.
+> (step 6 command + `RAYYE_ARGS="--reset-lockout"` for that run only), then `start` again.
 > **MV1 is simulated by default.** `RAYYE_MV1=tuya` in `edge.service.env` drives the real Tuya
 > valve: id + local key come from `~/rayye/devices.json` (tinytuya wizard, Pi only, never copied
 > into the repo or printed). Until the real valve has been tested by hand, run with no water in
@@ -34,6 +34,9 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
 > **remove it before any water goes in**.
 > **P2 auto refill is ON** (water tank ≤ 25 % → 90 %, max 300 s per refill, never during a
 > zone run); add `--no-refill` to `RAYYE_ARGS` to keep P2 off on the bench.
+> **Quote `RAYYE_ARGS` when it has more than one word:** `RAYYE_ARGS="--bench --no-refill"`.
+> Unquoted, step 6 (bash) prints `--no-refill: command not found` and runs WITHOUT the flags
+> (no-flow check ON, refill ON). systemd strips the double quotes too, so both read the same value.
 
 ## Install (all on the Pi unless stated)
 
@@ -60,13 +63,16 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
    ls -l /dev/serial/by-id/
    ```
 5. **Create the settings file** and set `RAYYE_PORT` to the by-id path (or keep `/dev/ttyACM0`).
-   Start with `RAYYE_CLOUD=off` and, while the pipes are dry, `RAYYE_ARGS=--bench`.
+   Start with `RAYYE_CLOUD=off` and, while the pipes are dry, `RAYYE_ARGS="--bench --no-refill"`
+   (double quotes: the value has two words).
    ```
    cp ~/rayye/deploy/edge.service.env.example ~/rayye/edge.service.env
    nano ~/rayye/edge.service.env
    ```
 6. **Dry run by hand** with exactly the service settings – shows the command it builds,
-   then runs it in your terminal. Stop with Ctrl+C (safe shutdown runs).
+   then runs it in your terminal. Stop with Ctrl+C (safe shutdown runs). Check the printed
+   command ends with your flags (e.g. `--bench --no-refill`); `command not found` above it means
+   a value with spaces is missing its double quotes (step 5).
    ```
    cd ~/rayye && set -a && . ./edge.service.env && set +a && .venv/bin/python -m edge.service
    ```
@@ -131,10 +137,10 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
 | status | `systemctl status rayye-edge` |
 | live log / last hour | `journalctl -u rayye-edge -f` / `journalctl -u rayye-edge --since -1h` |
 | change settings | edit `~/rayye/edge.service.env`, then `sudo systemctl restart rayye-edge` |
-| BLE sensors | `RAYYE_ARGS=--sensors ble` |
+| BLE sensors | `RAYYE_ARGS="--sensors ble"` (quotes: more than one word) |
 | P2 auto refill off | add `--no-refill` to `RAYYE_ARGS` |
 | dry bench test (no-flow check off) | add `--bench` to `RAYYE_ARGS`; remove it before water goes in |
-| clear a lockout | cloud `reset_lockout` command, or stop + one hand run with `RAYYE_ARGS=--reset-lockout` |
+| clear a lockout | cloud `reset_lockout` command, or stop + one hand run with `RAYYE_ARGS="--reset-lockout"` |
 | after copying new code | `sudo systemctl restart rayye-edge` |
 | after editing a unit file | `sudo cp … /etc/systemd/system/ && sudo systemctl daemon-reload` |
 | gave up after 5 crashes | fix the cause, `sudo systemctl reset-failed rayye-edge && sudo systemctl start rayye-edge` |

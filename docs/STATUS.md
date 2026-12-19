@@ -22,7 +22,9 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
     the pin map (wired per the HARDWARE.md table as reported, not checked line by line); production.
   - **Issues:** (1) the Mega vanished from the Pi's USB bus once (`dmesg` `cannot reset (err = -71)`, then no events on plug-in); cause not found, it came back after a replug; watch for it and try another cable.
     (2) **README step 6 bug:** `. ./edge.service.env` in bash breaks on an unquoted `RAYYE_ARGS=--bench --no-refill` (`--no-refill: command not found`, so the flags are lost: no-flow check ON, refill ON);
-    fixed on the Pi by quoting the value; `edge/deploy/README.md` and `edge.service.env.example` are **not yet fixed**.
+    fixed on the Pi by quoting the value; **fixed in the repo 2026-12-18 (uncommitted):** README steps 5-6, the note and the
+    command table, `edge.service.env.example` and the `service.py` docstring now use `RAYYE_ARGS="--bench --no-refill"`;
+    `check_service` fails if any example value is more than one shell word (bash on the laptop: unquoted -> `--no-refill: command not found`, quoted -> both flags).
     (3) while sensors are simulated the Pi uploads fake moisture and tank readings to the alpha database (they show on the dashboard and feed the Advice card).
     (4) harmless warning: `RemoteDisconnected` retries on `/devices/rayyeport/commands`.
 - **Funder (QUATTRONIX), as reported by Mostafa 2026-12-06:** they liked the progress, saw a self-built test setup running (visit date and what ran
@@ -80,7 +82,7 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
 - **Edge decision-maker:** `edge/edge/main.py` (2026-11-30, PR #3; PROTO=2 on 2026-12-01) – runs in
   SIMULATION_MODE only. Requires PROTO=2 (firmware 0.3.0) and refuses older Megas.
   Follows the confirmed hydraulic layout (HARDWARE.md): source SV1 (water) or SV2 (fert) + zone SV3/SV4
-  + MV1 open → P1; Pi-ended run: P1 + P2 off → 1 s → valves off → MV1 closed. Lockout/shutdown use
+  + MV1 open → P1 (since 2026-12-18 P1 waits 3 s after the valves, see below); Pi-ended run: P1 + P2 off → 1 s → valves off → MV1 closed. Lockout/shutdown use
   ALLOFF (Mega safe order); while STOPPING=1 the Pi sends no SETs, `NAK BUSY` = wait, not an error.
   Hard interlocks in `interlocks.py`
   (never SV1+SV2; P1 only with exactly one source, MV1 open, ≥1 zone valve), checked before every
@@ -88,9 +90,21 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
   Stops on tank empty, rain, missing sensors, link down; **lockout** (manual reset) on interlock
   breach, no flow, Mega MAXON, MV1 failure, 3 Mega reboots/link losses in 10 min. Hooks for
   the open rules: `tank_empty()`, `select_source()`, `refill_wanted()` (P2 auto refill since 2026-12-02, see below).
-  `python -m tests.check_main` 45/45 pass (2026-12-06) (virtual time; every run also checks that no valve closed
+  `python -m tests.check_main` 51/51 pass (2026-12-18) (virtual time; every run also checks that no valve closed
   with a pump on or < 1 s after a pump stop); live runs pass against the Python sim and the firmware
   0.3.0 `mega_sim` (normal + Pi stall); a 0.2.0 build is refused. Not yet: run on the Pi, real sensors (ESP32), real MV1.
+- **Edge: valves open 3 s before P1 (2026-12-18, decided by Mostafa; NOT committed, offline tests only, not yet on the Pi):**
+  - `Settings.p1_lead_s = 3.0` (controller clock, so `--speed` and the virtual-time tests behave the same). P1 turns on no earlier
+    than 3 s after the LAST source/zone valve ON command was accepted by the Mega AND not before MV1 is confirmed open (whichever is
+    later). The check sits in `_pump_allowed()`, evaluated right before `SET P1 1` together with the hard interlocks. Applies to every
+    P1 start: automatic runs, `water_zone`, and the restore after a Mega reboot / watchdog trip (valves re-sent -> P1 3 s later).
+  - Stop during the lead (stop_all, lockout, tank empty, rain, link down, and now also wet / soil sensors missing for an automatic run)
+    acts at once: P1 never starts, valves close in the usual order, MV1 closes, no extra lockout. The "water path did not open in time"
+    lockout now fires after 30 + 5 + 3 s. No-flow check still counts from P1 ON; max run time and `water_zone` duration count from
+    P1 ON (the zone keeps its full pumping time; valves are open 3 s longer, far below the Mega's 30 min cap).
+  - P2 (refill, refill_tank, set_actuator P2) unchanged. Status line shows `opening Zx` for the ~3 s lead; event
+    "P1 ON from the ... tank (moisture ..%, 3.0 s after the valves)". No firmware / backend / app change.
+  - check_main 51/51 (6 new), check_cloud 31/31, check_ble 18/18, check_service 8/8 (2026-12-18). Bench test on the Pi still to do.
 - **Edge pre-bring-up gaps closed (2026-12-06, committed, offline tests only):**
   - `edge/requirements.txt` now has `pyserial==3.5` and `tinytuya==1.21.2`; deploy README step 2 is plain
     `pip install -r requirements.txt`.
@@ -238,6 +252,12 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
     fertigation sensor"), placeholder-margin flag, expandable "Why" (data used + source rows). No agronomic numbers in app code. Loads on open,
     on the card's refresh button, and on the zone screen's data refresh at most once per 60 s. `flutter test` 114/114 (19 new in
     `app/test/advice_test.dart`); `flutter analyze`: no new issues, same 9 known infos.
+  - **App 2026-12-18 (manual control, uncommitted, offline tests only, not tried on a phone):** presets now 5 s, 10 s, 30 s, 1 min, 5 min (none dropped: cloud and Pi both accept `set_actuator`
+    `duration_s` 1-600), plus a custom field in whole **seconds** (1-600, messages for empty / too small / too large / not a number; a preset and the field are never both active).
+    Each SV1-SV4 / P2 tile shows **Stop** and the time left while the Pi reports it on (`GET /actuators`; a 60 s stale-"on" rule after a stop, like `stop_all`). `set_actuator` has an off form
+    (`on:false`, no duration): Stop uses it only for a run this app session started (time left known); for a run started elsewhere (other phone, refill, zone run, app restarted) the time left is
+    unknown and the button reads **"Stop all"** and sends `stop_all`, because the Pi's `set_actuator` off does not end a refill's P2 or a zone run's valve (it ACKs done for P2, rejects the valve).
+    P1 / MV1 still not offered or sent. `flutter test` 135/135 (21 new); `flutter analyze` no new issues, same 9 infos.
 - **Safety fix (2026-12-02):** the no-flow (dry-pump) check is ON by default whenever a real Mega is used (`--port`);
   `--bench` turns it off for dry bench runs only (remove before water goes in). Legacy `safety.py` removed.
 - **CI (2026-12-02):** GitHub Actions `tests.yml` - backend pytest (`pytest tests`, Python 3.12 and 3.14.3), edge checks,
@@ -264,7 +284,7 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 10. **App without the 8001 tunnel (live demo setup):** deploy alpha.7 to alpha, then production (RUNBOOK section C with the alpha.7 image), register `rayyeport`, issue its token, set the Pi to
     `RAYYE_CLOUD=production` with `RAYYE_PROD_URL`, and build the app with `flutter build apk --dart-define=RAYYE_BACKEND=api` (default URL is the production https one; `RAYYE_BACKEND` defaults to `sim`).
     Until then the phone needs the laptop tunnel and `adb reverse tcp:8001 tcp:8001` (adb: `D:\AndroidSDK\platform-tools\adb.exe`), and `adb reverse` is lost whenever the USB link blinks.
-11. **Docs and checks:** fix the quoting of `RAYYE_ARGS` in `edge/deploy/README.md` and `edge.service.env.example`; update `docs/WALKTHROUGH.md` (manual control, thresholds, per-device tokens, Tuya driver), write the demo script, confirm CI is green on the Actions tab, housekeeping (old worktrees, private repo, Supabase).
+11. **Docs and checks:** ~~fix the quoting of `RAYYE_ARGS`~~ (done in the repo 2026-12-18; copy `edge/deploy` to the Pi with the next update); update `docs/WALKTHROUGH.md` (manual control, thresholds, per-device tokens, Tuya driver), write the demo script, confirm CI is green on the Actions tab, housekeeping (old worktrees, private repo, Supabase).
 
 ## Waiting on Mostafa
 - Active-LOW/HIGH result for the **1-ch** master relay (`MASTER_ACTIVE_LOW`, assumed true). 6-ch confirmed active-LOW.
@@ -303,7 +323,7 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
   from a separate 5 V supply (JD-VCC jumper off, coil supply GND to JD-VCC GND only – not tied to Mega GND, so the optocouplers keep them isolated) and recheck. The first upload after plugging in
   also timed out once (second try OK).
 - Pi shell history may still contain the alpha token – clear it.
-- 2026-12-12: the Mega's USB link to the Pi dropped once (`-71` errors, then silent); cause unknown. Also fix `RAYYE_ARGS` quoting in the README/env example (step 6 sources the file in bash).
+- 2026-12-12: the Mega's USB link to the Pi dropped once (`-71` errors, then silent); cause unknown. `RAYYE_ARGS` with spaces must be in double quotes (README/env example fixed 2026-12-18).
 - 2026-12-12: with simulated sensors the Pi uploads fake readings to alpha; ignore them (or clear them) before judging real data or the Advice card.
 - `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
 - Pi `.env` points at production; alpha runs use command-line overrides only (the systemd launcher refuses

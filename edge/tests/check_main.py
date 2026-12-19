@@ -1069,6 +1069,230 @@ def t_link_unit(folder):
     assert not link.ready
 
 
+# --------------------------------------------------------------------------- P1 lead (2026-12-18)
+# Valves open first, P1 only Settings.p1_lead_s (3 s) after the LAST path-valve ON command and
+# not before MV1 is confirmed open. An abort during the lead never switches P1 on.
+LEAD = Settings().p1_lead_s
+PATH_VALVES = ("SV1", "SV2", "SV3", "SV4")
+
+
+def lead_gaps(mega):
+    """For every P1 ON command: seconds since the last valve ON command before it."""
+    gaps, last_valve = [], None
+    for t, x in sets(mega):
+        if x.split()[0] in PATH_VALVES and x.endswith(" 1"):
+            last_valve = t
+        elif x == "P1 1":
+            gaps.append(t - last_valve)
+    return gaps
+
+
+def p1_on_times(mega):
+    """When the Mega actually switched P1 ON."""
+    return [t for t, name, on in mega.transitions if name == "P1" and on]
+
+
+class PhaseProbe:
+    """Hook: samples (seconds since the first valve ON command, phase, P1 as the Mega has it)."""
+
+    def __init__(self, clock, mega):
+        self.clock, self.mega, self.samples, self.t_valves = clock, mega, [], None
+
+    def __call__(self, ctl):
+        if self.t_valves is None:
+            on = [t for t, x in sets(self.mega) if x.split()[0] in PATH_VALVES and x.endswith(" 1")]
+            if not on:
+                return
+            self.t_valves = on[0]
+        self.samples.append((self.clock.now() - self.t_valves, ctl.phase, self.mega.outputs["P1"]))
+
+
+def t_p1_lead_auto(folder):
+    clock, c, mega, world, storage = make(folder)
+    probe = PhaseProbe(clock, mega)
+    run(c, clock, 40, world=world, hook=probe)
+    assert LEAD == 3.0, LEAD
+    gaps = lead_gaps(mega)
+    assert len(gaps) == 1 and LEAD <= gaps[0] < LEAD + 0.5, f"P1 {gaps} s after the valves"
+    s = sets(mega)
+    t_valves = max(t for t, x in s if x in ("SV1 1", "SV3 1"))
+    assert all(t >= t_valves + LEAD for t in p1_on_times(mega)), "P1 relay never before 3 s"
+    early = [x for x in probe.samples if x[0] < LEAD]
+    assert early and all(phase == "opening" and not p1 for _, phase, p1 in early), early[:5]
+    late = [x for x in probe.samples if LEAD + 0.5 <= x[0] < LEAD + 1.5]
+    assert late and all(phase == "running" and p1 for _, phase, p1 in late), late[:5]
+    ev = events(storage)
+    assert any("P1 ON from the water tank" in e and "s after the valves" in e for e in ev), ev
+    assert any("run finished (wet" in e for e in ev) and c.lockout is None
+
+
+def t_p1_lead_command(folder):
+    # water_zone: same lead; the commanded duration counts from P1 ON; stop order unchanged.
+    clock, c, mega, world, storage = make(folder, moisture=WET)
+    world.tank_litres["fert"] = 2000.0             # big enough not to run empty in 20 s
+    closes = []
+    real_close = c.mv1.valve.close
+    c.mv1.valve.close = lambda: (closes.append(clock.now()), real_close())[1]
+    water = {"id": "w", "type": "water_zone", "args": {"zone_id": 2, "duration_s": 20, "source": "fert"}}
+    hook = steps(clock, [(1, lambda ctl: ctl.execute_command(water))])
+    run(c, clock, 40, world=world, hook=hook)
+    assert hook.out[0][0] == "done", hook.out
+    gaps = lead_gaps(mega)
+    assert len(gaps) == 1 and LEAD <= gaps[0] < LEAD + 0.5, gaps
+    s = sets(mega)
+    n = [x for _, x in s]
+    assert n[:3] == ["SV2 1", "SV4 1", "P1 1"], n
+    t_on, t_off = s[n.index("P1 1")][0], s[n.index("P1 0")][0]
+    assert 20.0 <= t_off - t_on < 20.5, f"20 s of pumping from P1 ON (was {t_off - t_on:.2f})"
+    for valve in ("SV4 0", "SV2 0"):
+        gap = s[n.index(valve)][0] - t_off
+        assert 1.0 <= gap < 1.5, f"stop order: P1 off -> 1 s -> {valve} (was {gap:.2f} s)"
+    assert closes and closes[-1] >= s[n.index("SV2 0")][0], "MV1 closes after the valves"
+    assert not mega.any_on and c.mv1.state == "closed" and c.phase == "idle" and c.lockout is None
+
+
+def _abort_during_lead(folder, name, at, abort):
+    """Start a zone-1 run with 0.1 s ticks, call abort(ctl, world) `at` s after the valves
+    were commanded open. P1 must never be commanded, the valves close (safe order) at once."""
+    settings = Settings(print_s=1e9, tick_s=0.1)
+    clock, c, mega, world, storage = make(folder, name=name, settings=settings)
+    fired = {}
+
+    def hook(ctl):
+        on = [t for t, x in sets(mega) if x.split()[0] in PATH_VALVES and x.endswith(" 1")]
+        if on and not fired and clock.now() - max(on) >= at - 0.05:
+            fired["t"], fired["elapsed"], fired["phase"] = clock.now(), clock.now() - max(on), ctl.phase
+            fired["result"] = abort(ctl, world)
+    run(c, clock, 15, world=world, hook=hook)
+    assert fired and fired["phase"] == "opening", (name, fired)
+    assert at - 0.06 <= fired["elapsed"] < LEAD, (name, fired)
+    s = sets(mega)
+    # Relay transitions (covers SET x 0 from the Pi and the Mega's own ALLOFF on a lockout).
+    closed = [t for t, out, on in mega.transitions if out in ("SV1", "SV3") and not on][:2]
+    assert len(closed) == 2 and max(closed) - fired["t"] <= 0.5, (name, mega.transitions, fired)
+    # The aborted run: no P1 command, no P1 relay. (A stop_all on an AUTOMATIC run uses no
+    # soak, so a still-dry zone may start a NEW run afterwards - with its own 3 s lead.)
+    aborted = [x for t, x in s if t <= max(closed)]
+    assert "P1 1" not in aborted, (name, aborted)
+    assert not [t for t in p1_on_times(mega) if t <= max(closed)], name
+    assert all(LEAD <= g < LEAD + 0.5 for g in lead_gaps(mega)), (name, lead_gaps(mega))
+    ev = events(storage)
+    assert any("Zone 1: run finished (" in e for e in ev), (name, ev)   # valves off, MV1 closed
+    assert not mega.any_on and c.mv1.state == "closed", name
+    return c, storage, fired
+
+
+def t_p1_lead_abort(folder):
+    stop_all = {"id": "s", "type": "stop_all", "args": {}}
+
+    def tank_empty(ctl, world):
+        world.tanks["water"] = 5.0
+
+    def wet_threshold(ctl, world):
+        ctl.apply_thresholds({"1": (10.0, 20.0)})     # cloud high below the current moisture
+
+    def rain(ctl, world):
+        world.rain = True
+
+    for at in (1.0, 2.9):
+        c, storage, fired = _abort_during_lead(folder, f"stop{at}", at, lambda ctl, w: ctl.execute_command(stop_all))
+        assert fired["result"][0] == "done" and "zone 1 run" in fired["result"][1], fired
+        assert c.lockout is None, c.lockout
+        c, storage, _ = _abort_during_lead(folder, f"tank{at}", at, tank_empty)
+        assert c.lockout is None and any("stopping - water tank empty" in e for e in events(storage))
+        c, storage, _ = _abort_during_lead(folder, f"wet{at}", at, wet_threshold)
+        assert c.lockout is None and any("stopping - wet" in e for e in events(storage)), events(storage)
+        c, storage, _ = _abort_during_lead(folder, f"rain{at}", at, rain)
+        assert c.lockout is None and any("stopping - rain" in e for e in events(storage)), events(storage)
+        c, storage, _ = _abort_during_lead(folder, f"lock{at}", at, lambda ctl, w: ctl.set_lockout("test lockout"))
+        assert c.lockout == "test lockout", "only the lockout itself, nothing added by the abort"
+
+
+class SlowMV1:
+    """Simulated MV1 confirming 'open' only `delay` s (virtual time) after the open request."""
+    simulated, driver = True, "sim"
+
+    def __init__(self, clock, delay):
+        self.clock, self.delay, self._target, self.requested_at = clock, delay, "closed", None
+
+    @property
+    def state(self):
+        if self._target != "open":
+            return "closed"
+        return "open" if self.clock.now() >= self.requested_at + self.delay else "opening"
+
+    def open(self):
+        self._target, self.requested_at = "open", self.clock.now()
+        return True
+
+    def close(self):
+        self._target = "closed"
+        return True
+
+    def read_state(self):
+        return self.state
+
+    def status(self):
+        return {"id": "MV1", "state": self.state, "simulated": True, "driver": self.driver}
+
+
+def t_p1_lead_slow_mv1(folder):
+    # MV1 confirms 6 s after the request: P1 waits for MV1 (later than the 3 s lead).
+    clock = FakeClock()
+    valve = SlowMV1(clock, delay=6.0)
+    storage = Storage(Path(folder) / "slow.db")
+    c, mega, world = build_simulation(clock, Settings(print_s=1e9), storage, valve=valve, mv1_async=False)
+    run(c, clock, 40, world=world)
+    s = sets(mega)
+    t_valves = max(t for t, x in s if x in ("SV1 1", "SV3 1"))
+    t_p1 = next(t for t, x in s if x == "P1 1")
+    first_open = min(t for t, x in s if x == "SV1 1")
+    assert t_p1 - t_valves >= LEAD + 2.0, f"P1 {t_p1 - t_valves:.2f} s after the valves: MV1 decides"
+    assert 5.5 <= t_p1 - first_open < 6.5, f"P1 right after MV1 confirms (was {t_p1 - first_open:.2f})"
+    assert c.lockout is None and any("run finished (wet" in e for e in events(storage)), events(storage)
+    # MV1 confirms at 1 s (faster than the lead): the 3 s lead decides.
+    clock = FakeClock()
+    valve = SlowMV1(clock, delay=1.0)
+    storage = Storage(Path(folder) / "fast.db")
+    c, mega, world = build_simulation(clock, Settings(print_s=1e9), storage, valve=valve, mv1_async=False)
+    run(c, clock, 40, world=world)
+    gaps = lead_gaps(mega)
+    assert gaps and LEAD <= gaps[0] < LEAD + 0.5, gaps
+
+
+def t_p1_lead_p2_unchanged(folder):
+    # P2 has no valves: the automatic refill, refill_tank and set_actuator P2 start at once.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=WET)
+    link_up = []
+    run(c, clock, 5, world=world, hook=lambda ctl: link_up.append(clock.now()) if ctl.link.ready else None)
+    p2 = [t for t, x in sets(mega) if x == "P2 1"]
+    assert names(mega)[0] == "P2 1" and p2[0] - link_up[0] < 0.5, (names(mega), p2, link_up[:1])
+    assert not [x for x in names(mega) if x.split()[0] in PATH_VALVES], names(mega)
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
+    hook = steps(clock, [(1, lambda ctl: (clock.now(), refill_cmd(ctl, 20)))])
+    run(c, clock, 5, world=world, hook=hook)
+    t_cmd, (result, _) = hook.out[0]
+    p2 = [t for t, x in sets(mega) if x == "P2 1"]
+    assert result == "done" and p2 and p2[0] - t_cmd < 0.5, (hook.out, p2)
+    clock, c, mega, world, storage = make(folder, name="t3", moisture=WET,
+                                          settings=Settings(print_s=1e9, refill=NO_REFILL))
+    act = {"id": "a", "type": "set_actuator", "args": {"actuator": "P2", "on": True, "duration_s": 10}}
+    hook = steps(clock, [(1, lambda ctl: (clock.now(), ctl.execute_command(act)))])
+    run(c, clock, 5, world=world, hook=hook)
+    t_cmd, (result, _) = hook.out[0]
+    p2 = [t for t, x in sets(mega) if x == "P2 1"]
+    assert result == "done" and p2 and p2[0] - t_cmd < 0.5, (hook.out, p2)
+
+
+def t_p1_lead_restore(folder):
+    # Mega watchdog trip mid-run (Pi stall): the valves are re-sent first, P1 3 s later.
+    clock, c, mega, world, storage = make(folder)
+    run(c, clock, 40, "stall", mega, world)
+    gaps = lead_gaps(mega)
+    assert len(gaps) == 2 and all(LEAD <= g < LEAD + 0.5 for g in gaps), gaps
+    assert c.lockout is None and not mega.any_on
+
+
 TESTS = [
     ("Interlock rules (pure functions)", t_interlock_rules),
     ("Normal run: SV1 + SV3 + MV1 -> P1, stop when wet", t_normal),
@@ -1115,6 +1339,12 @@ TESTS = [
     ("MV1 Tuya driver in a run: opens before P1; no confirmation -> MV1 lockout", t_mv1_tuya_run_and_failure),
     ("main() --mv1 tuya / sim selection; missing devices.json -> exit 2", t_main_mv1_select),
     ("Status line after a normal shutdown says STOPPED, not LINK DOWN", t_status_line_after_shutdown),
+    ("P1 lead: automatic run, P1 only 3 s after the valves", t_p1_lead_auto),
+    ("P1 lead: water_zone, duration from P1 ON, stop order unchanged", t_p1_lead_command),
+    ("P1 lead: abort at 1 s / 2.9 s (stop_all, tank, wet, rain, lockout) -> no P1", t_p1_lead_abort),
+    ("P1 lead: slow MV1 confirm decides; fast MV1 -> 3 s lead decides", t_p1_lead_slow_mv1),
+    ("P1 lead: P2 refill / refill_tank / set_actuator P2 start at once", t_p1_lead_p2_unchanged),
+    ("P1 lead: restore after a Mega watchdog trip waits 3 s too", t_p1_lead_restore),
 ]
 
 

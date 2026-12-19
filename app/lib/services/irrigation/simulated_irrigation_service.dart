@@ -80,6 +80,23 @@ class SimulatedIrrigationService extends IrrigationService {
   }
 
   @override
+  ActuatorRun actuatorRun(String actuatorId) {
+    final until = _manualUntil[actuatorId];
+    if (until == null || !DateTime.now().isBefore(until)) {
+      return ActuatorRun.idle;
+    }
+    return ActuatorRun(running: true, remaining: until.difference(DateTime.now()));
+  }
+
+  @override
+  Future<void> stopActuator(String actuatorId) async {
+    if (_manualUntil.remove(actuatorId) == null) return;
+    _addNotification('$actuatorId off', 'Simulated: switched off.',
+        isInfo: true);
+    notifyListeners();
+  }
+
+  @override
   Future<void> setActuator(String actuatorId, {int durationS = 30}) async {
     if (!IrrigationService.manualActuators.contains(actuatorId)) return;
     final run = durationS.clamp(1, IrrigationService.maxManualSeconds);

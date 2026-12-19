@@ -14,6 +14,8 @@ Hydraulics (edge/interlocks.py, docs/HARDWARE.md):
     fert. tank -SV2-+                            +-SV4-> Zone 2
 One zone run:
     start: source valve (SV1 or SV2) + zone valve (SV3/SV4) ON, MV1 open  ->  P1 ON
+           P1 no earlier than Settings.p1_lead_s (3 s) after the last valve ON command AND
+           not before MV1 is confirmed open (whichever is later); an abort meanwhile = no P1
     stop:  P1 + P2 OFF -> 1 s -> zone + source valve OFF -> MV1 closed
            (same order as the Mega's PROTO=2 safe shutdown, which handles lockout /
            shutdown via ALLOFF; while it runs (STOPPING=1) the Pi sends no SETs)
@@ -93,7 +95,8 @@ PUMP = MAIN_PUMP                          # P1, centrifugal main pump
 class Settings:
     dry_pct: float = 30.0          # start watering below this
     wet_pct: float = 45.0          # stop at or above this
-    max_run_s: float = 10 * 60     # Pi limit per run, well below the Mega's 30 min cap
+    max_run_s: float = 10 * 60     # Pi limit per run (counted from P1 ON), well below the Mega's 30 min cap
+    p1_lead_s: float = 3.0         # P1 starts >= this long after the last path-valve ON command (2026-12-18)
     soak_s: float = 15 * 60        # wait after a run before the same zone again
     tank_empty_pct: float = 15.0   # PLACEHOLDER for the tank-empty hook (ultrasonic logic TBD)
     refill: RefillRule = field(default_factory=RefillRule)   # P2 auto refill (edge/tank_rules.py)
@@ -223,6 +226,7 @@ class Controller:
         self.phase_since = clock.now()
         self.run_started = None
         self.stop_reason = None
+        self.valves_sent_at = None     # last ON command for this run's source / zone valve (P1 lead)
         self._soak_after = True
         self.last_run_end = {}         # zone -> time
         self.sensors = {}
@@ -500,6 +504,8 @@ class Controller:
                 continue                   # hard interlock: never send it
             reply = self.link.set_output(name, on)
             if reply.ok:
+                if on and name in self._path_valves():
+                    self.valves_sent_at = self.clock.now()   # P1 waits p1_lead_s from here
                 continue
             if reply.reason == "BUSY":
                 self._next_status = self.clock.now()   # watch STOPPING, decide again after
@@ -508,12 +514,27 @@ class Controller:
                 self.set_lockout(f"Mega refused SET {name} {int(on)}: {reply.reason}")
                 return
 
-    def _pump_allowed(self):
-        """P1 only for this run's path: its source + zone valve confirmed ON, MV1 open.
-        (check_switch_on() then enforces the hard interlocks on top.)"""
+    def _path_valves(self):
+        """(source valve, zone valve) of the active run, or () outside a run."""
         z = self.zones.get(self.zone)
-        return (z is not None and self.source in SOURCE_VALVES and self.mv1.state == "open"
-                and self.link.state[SOURCE_VALVES[self.source]] and self.link.state[z.valve])
+        if self.phase not in ("opening", "running") or z is None or self.source not in SOURCE_VALVES:
+            return ()
+        return (SOURCE_VALVES[self.source], z.valve)
+
+    def _lead_left(self):
+        """Seconds P1 must still wait after the last path-valve ON command (0 = may start)."""
+        if self.valves_sent_at is None:
+            return self.s.p1_lead_s
+        return max(0.0, self.s.p1_lead_s - (self.clock.now() - self.valves_sent_at))
+
+    def _pump_allowed(self):
+        """P1 only for this run's path: its source + zone valve confirmed ON, MV1 confirmed
+        open, and p1_lead_s since the last valve ON command (every P1 start, also a restore
+        after a Mega reboot / watchdog trip that re-sent the valves).
+        (check_switch_on() then enforces the hard interlocks on top.)"""
+        path = self._path_valves()
+        return (bool(path) and self.mv1.state == "open"
+                and all(self.link.state[v] for v in path) and self._lead_left() <= 0.0)
 
     def _check_interlocks(self):
         """What the Mega REPORTS must satisfy the interlocks too (stuck relay, wiring
@@ -881,21 +902,27 @@ class Controller:
                 self._start_run(min(candidates)[1], now)
 
         elif self.phase == "opening":
+            # Valves + MV1 open, P1 waits p1_lead_s. Any stop here ends the run before P1.
             if inhibit:
                 return self._stop_run(inhibit)
             if self.mv1.failed:
                 return self.set_lockout(self.mv1.failed)
             z = self.zones[self.zone]
+            m = self._moisture(z)
+            if not self.manual_s and m is None:
+                return self._stop_run(f"zone {z.name} soil sensors not reporting")
+            if not self.manual_s and m >= self.wet_pct(z.name):
+                return self._stop_run(f"wet ({m:.1f}% >= {self.wet_pct(z.name):g}%)")
             self.wanted[SOURCE_VALVES[self.source]] = True
             self.wanted[z.valve] = True
             if self._pump_allowed():
                 self.wanted[PUMP] = True
                 self.phase, self.phase_since = "running", now
-                self.run_started = now
+                self.run_started = now     # max run time / commanded duration count from P1 ON
                 self.event("info", f"Zone {z.name}: P1 ON from the {self.source} tank "
-                                   f"(moisture {self._moisture(z)}%)")
+                                   f"(moisture {m}%, {now - self.valves_sent_at:.1f} s after the valves)")
                 self._schedule_status()
-            elif now - self.phase_since > self.s.mv1_timeout_s + 5:
+            elif now - self.phase_since > self.s.mv1_timeout_s + 5 + self.s.p1_lead_s:
                 self.set_lockout(f"Zone {z.name}: water path did not open in time")
 
         elif self.phase == "running":
@@ -941,6 +968,7 @@ class Controller:
     def _to_idle(self, now):
         self.phase, self.phase_since, self.zone, self.source = "idle", now, None, None
         self.manual_s = None
+        self.valves_sent_at = None
 
     def _start_run(self, zone_name, now, source=None, manual_s=None):
         z = self.zones[zone_name]
@@ -949,6 +977,7 @@ class Controller:
         self.manual_s = manual_s
         self.phase, self.phase_since = "opening", now
         self.stop_reason = None
+        self.valves_sent_at = now      # floor; the actual valve ON commands follow (reconcile)
         why = (f"cloud command, {manual_s:.0f} s" if manual_s
                else f"dry ({self._moisture(z)}% < {self.dry_pct(zone_name):g}%)")
         self.event("info", f"Zone {zone_name}: {why} - "

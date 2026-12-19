@@ -934,6 +934,117 @@ void main() {
     });
   });
 
+  group('manual Stop', () {
+    Map<String, dynamic> lastBody() =>
+        jsonDecode(api.posts().last.body) as Map<String, dynamic>;
+
+    test('own run: shows the time left; Stop sends one set_actuator off',
+        () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 60);
+      var run = svc.actuatorRun('SV3');
+      expect(run.running, isTrue);
+      expect(run.stopsOnlyThis, isTrue);
+      expect(run.remaining, const Duration(seconds: 60));
+      api.now = api.now.add(const Duration(seconds: 20));
+      expect(svc.actuatorRun('SV3').remaining, const Duration(seconds: 40));
+
+      final before = api.posts().length;
+      await svc.stopActuator('SV3');
+      expect(api.posts().length, before + 1);
+      expect(lastBody()['type'], 'set_actuator');
+      expect(lastBody()['args'], {'actuator': 'SV3', 'on': false});
+      expect(svc.actuatorRun('SV3').running, isFalse);
+      expect(svc.actuatorStatus('SV3').label, isNull);
+    });
+
+    test('a stale "on" report in the 60 s after a stop is not "Running"',
+        () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 60);
+      api.now = api.now.add(const Duration(seconds: 5));
+      api.sv3State = 'on';
+      api.sv3At = api.nowEpoch - 1; // reported before the stop
+      await svc.stopActuator('SV3');
+      api.now = api.now.add(const Duration(seconds: 10));
+      await svc.refresh();
+      expect(svc.actuatorRun('SV3').running, isFalse);
+      expect(svc.actuatorStatus('SV3').label, isNull);
+
+      // A report NEWER than the stop ACK is real: the output is on again.
+      api.now = api.now.add(const Duration(seconds: 5));
+      api.sv3At = api.nowEpoch;
+      await svc.refresh();
+      expect(svc.actuatorRun('SV3').running, isTrue);
+    });
+
+    test('after the 60 s window a real "on" report shows again', () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 60);
+      await svc.stopActuator('SV3');
+      api.now = api.now.add(const Duration(seconds: 61));
+      api.sv3State = 'on';
+      api.sv3At = api.nowEpoch - 100; // old, but the window is over
+      await svc.refresh();
+      expect(svc.actuatorRun('SV3').running, isTrue);
+    });
+
+    test('started elsewhere (Pi reports on): time unknown, Stop = stop_all',
+        () async {
+      api.sv3State = 'on';
+      api.sv3At = api.nowEpoch - 5;
+      await svc.refresh();
+      final run = svc.actuatorRun('SV3');
+      expect(run.running, isTrue);
+      expect(run.remaining, isNull);
+      expect(run.stopsOnlyThis, isFalse);
+
+      api.commandStatuses = ['done'];
+      await svc.stopActuator('SV3');
+      expect(api.posts(), hasLength(1));
+      expect(lastBody()['type'], 'stop_all');
+      await svc.refresh(); // the stale "on" is ignored
+      expect(svc.actuatorRun('SV3').running, isFalse);
+    });
+
+    test('idle: Stop sends nothing', () async {
+      await svc.refresh();
+      await svc.stopActuator('SV3');
+      await svc.stopActuator('P1');
+      await svc.stopActuator('MV1');
+      expect(api.posts(), isEmpty);
+    });
+
+    test('two quick taps send one command', () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 60);
+      final before = api.posts().length;
+      await Future.wait([svc.stopActuator('SV3'), svc.stopActuator('SV3')]);
+      expect(api.posts().length, before + 1);
+    });
+
+    test('rejected: still running, reason shown as a warning', () async {
+      await svc.refresh();
+      await svc.setActuator('SV3', durationS: 60);
+      api.commandStatuses = ['rejected'];
+      api.ackDetail = 'SV3 belongs to the active run; use stop_all';
+      await svc.stopActuator('SV3');
+      expect(svc.actuatorRun('SV3').running, isTrue);
+      final s = svc.actuatorStatus('SV3');
+      expect(s.warning, isTrue);
+      expect(s.label, 'Stop rejected: SV3 belongs to the active run; use stop_all');
+    });
+
+    test('Stop on an unknown or P1 / MV1 id never sends', () async {
+      await svc.refresh();
+      for (final id in ['P1', 'MV1', 'XX']) {
+        expect(svc.actuatorRun(id).running, isFalse);
+        await svc.stopActuator(id);
+      }
+      expect(api.posts(), isEmpty);
+    });
+  });
+
   group('backend selection', () {
     test('default is the simulation', () {
       final s = IrrigationBackend.create();

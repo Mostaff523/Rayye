@@ -151,6 +151,13 @@ class ApiIrrigationService extends IrrigationService {
   final Map<String, DateTime> _manualAckedAt = {};
   final Map<String, ({String text, DateTime until})> _manualProblems = {};
 
+  /// Per-output Stop (`set_actuator` off): ids with a stop in flight, when
+  /// each was last ACKed `done` (an "on" report not newer than that is stale
+  /// for [_staleAfterStop]), and the last failed stop.
+  final Set<String> _stoppingOne = {};
+  final Map<String, DateTime> _offAckedAt = {};
+  final Map<String, ({String text, DateTime until})> _stopProblems = {};
+
   @override
   bool get autoMode => _autoMode;
   @override
@@ -408,11 +415,15 @@ class ApiIrrigationService extends IrrigationService {
   /// ACKed `done` a moment ago (then it is stale, the stop switched it off).
   bool _reportedOn(ActuatorState? a) {
     if (a?.isOn != true) return false;
-    final cut = _stopAckedAt;
     final at = a!.reportedAt;
-    if (cut == null || at == null) return true;
-    final recent = _clock().difference(cut) <= _staleAfterStop;
-    return !(recent && !at.isAfter(cut));
+    if (at == null) return true;
+    // Same rule for a `stop_all` and for this output's own `set_actuator` off.
+    for (final cut in [_stopAckedAt, _offAckedAt[a.id]]) {
+      if (cut == null) continue;
+      final recent = _clock().difference(cut) <= _staleAfterStop;
+      if (recent && !at.isAfter(cut)) return false;
+    }
+    return true;
   }
 
   ActuatorState? _valveFor(String zoneId) {
@@ -735,8 +746,16 @@ class ApiIrrigationService extends IrrigationService {
   @override
   CommandStatus actuatorStatus(String actuatorId) {
     if (_stopping) return const CommandStatus(label: 'Stopping…', busy: true);
+    if (_stoppingOne.contains(actuatorId)) {
+      return const CommandStatus(label: 'Stopping…', busy: true);
+    }
     final sending = _manualSending[actuatorId];
     if (sending != null) return CommandStatus(label: sending, busy: true);
+    final sp = _stopProblems[actuatorId];
+    if (sp != null && _clock().isBefore(sp.until)) {
+      return CommandStatus(
+          label: sp.text, warning: true, busy: _isManualOn(actuatorId));
+    }
     if (_isManualOn(actuatorId)) {
       return const CommandStatus(label: 'Running…', busy: true);
     }
@@ -754,6 +773,7 @@ class ApiIrrigationService extends IrrigationService {
   Future<void> setActuator(String actuatorId, {int durationS = 30}) async {
     if (!IrrigationService.manualActuators.contains(actuatorId)) return;
     if (_manualSending.containsKey(actuatorId) ||
+        _stoppingOne.contains(actuatorId) ||
         _stopping ||
         _isManualOn(actuatorId)) {
       return;
@@ -811,6 +831,81 @@ class ApiIrrigationService extends IrrigationService {
       until: _clock().add(const Duration(seconds: 20)),
     );
     if (body != null) _addLocal('$id did not start', body, isWarning: true);
+  }
+
+  @override
+  ActuatorRun actuatorRun(String actuatorId) {
+    if (!IrrigationService.manualActuators.contains(actuatorId)) {
+      return ActuatorRun.idle;
+    }
+    final until = _manualUntil[actuatorId];
+    Duration? left;
+    if (until != null) {
+      left = until.difference(_clock());
+      if (left.isNegative) left = Duration.zero;
+    }
+    return ActuatorRun(
+      running: _isManualOn(actuatorId),
+      remaining: left,
+      stopsOnlyThis: until != null,
+      stopping: _stopping || _stoppingOne.contains(actuatorId),
+    );
+  }
+
+  /// Stop one manual output. The Pi reports no "started by" and its
+  /// `set_actuator` off only really ends outputs it started as manual ones
+  /// (a refill's P2 or a zone run's valve is not ended by it; the Pi may even
+  /// ACK `done`). So `set_actuator` off is used only for a run THIS app
+  /// started (known from its own ACK); for anything else, `stop_all`.
+  @override
+  Future<void> stopActuator(String actuatorId) async {
+    if (!IrrigationService.manualActuators.contains(actuatorId)) return;
+    if (_stopping || _stoppingOne.contains(actuatorId)) return;
+    if (!_isManualOn(actuatorId)) return; // idle: nothing to stop, send nothing
+    if (!_manualUntil.containsKey(actuatorId)) {
+      await stopAll();
+      return;
+    }
+    _stopProblems.remove(actuatorId);
+    _stoppingOne.add(actuatorId);
+    _notify();
+    try {
+      final cmd = await _postCommand(
+          'set_actuator', {'actuator': actuatorId, 'on': false});
+      final done = await _follow(cmd);
+      switch (done?['status']) {
+        case 'done':
+          _manualUntil.remove(actuatorId);
+          _manualAckedAt.remove(actuatorId);
+          _offAckedAt[actuatorId] = _fromEpoch(done!['acked_at']) ?? _clock();
+          _addLocal('$actuatorId off', 'The Pi switched $actuatorId off.',
+              isInfo: true);
+          break;
+        case null:
+          _stopProblem(actuatorId, 'Stop not confirmed: no answer from the Pi');
+          break;
+        case 'expired':
+          _stopProblem(actuatorId, 'Stop expired: the Pi did not pick it up');
+          break;
+        default:
+          final why = (done!['result_detail'] as String?) ?? '';
+          _stopProblem(actuatorId,
+              'Stop ${done['status']}${why.isEmpty ? '' : ': $why'}');
+      }
+    } on ApiException catch (e) {
+      _stopProblem(actuatorId, 'Stop failed: ${e.message}');
+    } finally {
+      _stoppingOne.remove(actuatorId);
+      _notify();
+    }
+  }
+
+  void _stopProblem(String id, String label) {
+    _stopProblems[id] = (
+      text: label,
+      until: _clock().add(const Duration(seconds: 20)),
+    );
+    _addLocal('$id did not stop', label, isWarning: true);
   }
 
   Future<Map<String, dynamic>> _postCommand(

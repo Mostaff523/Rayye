@@ -47,7 +47,10 @@ reports every tick. A breach (stuck relay, wiring fault) → P1 OFF + lockout. A
 did not command is only seen through STATUS, so detection takes up to ~1.2 s while pumping.
 The Mega does **not** enforce these (it only switches outputs; see DECISIONS.md).
 
-Start order: SV1/SV2 + SV3/SV4 ON and MV1 open → P1 ON. Stop: P1 + P2 OFF → 1 s → valves OFF →
+Start order: SV1/SV2 + SV3/SV4 ON and MV1 open → P1 ON, **at least 3 s after the last valve ON command and only once MV1
+is confirmed open** (whichever is later; `Settings.p1_lead_s`, decided 2026-12-18). This holds for every P1 start (automatic
+run, `water_zone`, restore after a Mega reboot / watchdog trip). A stop during those 3 s means P1 never starts. P2 has no
+valves and starts at once. Stop: P1 + P2 OFF → 1 s → valves OFF →
 MV1 closed – the same order the Mega uses for its own safe shutdown (PROTO=2: ALLOFF, link
 watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop everything at once.
 
