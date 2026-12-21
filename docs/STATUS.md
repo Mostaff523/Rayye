@@ -223,8 +223,13 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
   as the node it replaces). Broadcast-only BLE advert every 2 s (company id 0xFFFF): format, role, node, uint32 seq,
   2 raw channels (soil ADC / tank distance mm, 0xFFFF = invalid). Calibration stays on the Pi. **Compiles with arduino-cli
   on esp32 core 4.0.0** (data dir `D:\arduino15`; ported to the core 4.0 BLE API, needs core >= 4.0): SOIL 1,094,397 B /
-  TANKS 1,089,257 B flash (83 %), no sketch warnings. Not flashed yet. Build: `arduino-cli compile --fqbn esp32:esp32:esp32
+  TANKS 1,089,257 B flash (83 %), no sketch warnings. **Soil sensor A moved to GPIO 36 (VP) on 2026-12-21** (B stays on GPIO 33; `SOIL_PIN_A` in config.h, HARDWARE.md updated; not compiled since the change). The Rayye sketch itself is still not flashed. Build: `arduino-cli compile --fqbn esp32:esp32:esp32
   --build-property "compiler.cpp.extra_flags=-DRAYYE_ROLE=ROLE_SOIL -DRAYYE_NODE=1" firmware/esp32/rayye_node`.
+  **ESP32 / BLE bench tests 2026-12-17..21 (hardware chat; sketches in `firmware/esp32/ble_test`, `ultrasonic_test`, `soil_test`, `soil_ble_test`, test node 9):**
+  - **Seen:** a BLE test sketch compiled with arduino-cli (core 4.0.0) and flashed to a board on COM4; its serial output showed `sent seq=0..6` (screenshot). `soil_ble_test` compiled (1,094,521 B, 83 %); the outcome of its upload was not reported.
+  - **Reported by Mostafa, no numbers seen:** the water ultrasonic sensor works with VCC on VIN (5 V); it gave invalid readings on 3.3 V with a 135 cm ethernet cable. The sensors need 5 V, and the 10k/20k ECHO divider is only right at 5 V.
+  - **NOT verified:** the Pi has not received any BLE packet yet. Its first scan failed with `BleakBluetoothNotAvailableError` (no Bluetooth adapter found by bleak); the fix (`rfkill unblock bluetooth`, `systemctl start bluetooth`, `bluetoothctl power on`) was given but no result was reported. Also not verified: the real `rayye_node` sketch on a board, soil raw values and the soil sensor model (3.3 V behaviour), the fert ultrasonic sensor, two boards at once, calibration, range, any run of `--sensors ble`.
+  - The Arduino IDE's own ESP32 package has no `BLE.h`; build BLE sketches with arduino-cli (core 4.0.0, data dir `D:\arduino15`).
 - **App (2026-12-02):** Flutter, `ApiIrrigationService` (Firebase ID token on every request) selected with
   `--dart-define=RAYYE_BACKEND=api`, `RAYYE_API_BASE_URL`, `RAYYE_DEVICE_ID`; default stays the simulated service.
   **Verified on a real Android phone** against alpha through the laptop tunnel (`adb reverse tcp:8001 tcp:8001`): login session
@@ -271,7 +276,7 @@ Done earlier (see sections above): edge code in `edge/`, decision-maker, v0.4 ba
 systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (offline).
 1. **Pi bring-up: mostly done 2026-12-12** (see "Pi bring-up 2026-12-12"). Left: place the Pi's own `.device_token` (RUNBOOK B6-8; the shared `.alpha_token` is in use) and clear the alpha token
    from the Pi's shell history; repeat the SIGKILL test with a relay ON and confirm it drops within ~3 s; enable at boot (step 12) only after the dry soak, and never with `--bench` once water is in.
-2. **ESP32:** run the Rayye sketch on a board (serial, BLE scan, then `--sensors ble`); flash and wire the other nodes per HARDWARE.md; calibrate soil and tanks.
+2. **ESP32:** first get the Pi's Bluetooth working and see one node's packet in a short bleak scan (open, see "ESP32 / BLE bench tests"); then run the Rayye sketch on a board (serial, BLE scan, then `--sensors ble`); flash and wire the other nodes per HARDWARE.md; calibrate soil and tanks.
 3. **Relay hardware (with the teammates):** coils click (reported 2026-12-12, Mega 5 V as the coil supply, no loads). Left: confirm the channel for each output (SV1-SV4, P2, and P1 via a zone run),
    the separate 5 V coil supply (JD-VCC jumper off, coil supply GND not tied to the Mega GND) and the 30-min dry soak with `--bench`; decide the **master relay and an E-stop or hand switch before any water**;
    wire the loads one output at a time. Remove `--bench` before any water goes in.

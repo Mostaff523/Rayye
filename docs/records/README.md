@@ -6,6 +6,10 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-21 | Rayye_project_record_2026-12-21.pdf | Project record with the 10–21 Dec sensor bench tests and contradictions to resolve | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-21 | Rayye_test_record_2026-12-21.pdf | Test record with the sensor bench results (no numeric passes yet) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-21 | Rayye_repo_map_2026-12-21.pdf / .xlsx | Repo map adds the four ESP32 test sketch folders and the GPIO 36 soil pin | – |
+| 2026-12-21 | Rayye_session_reports_2026-12-21.md | Three reports: ESP32/BLE chat, master planning chat, ultrasonic/valve test chat | – |
 | 2026-12-18 | Rayye_project_record_2026-12-18.pdf | Project record with the 18 Dec entry (P1 valve lead, manual control v2, RAYYE_ARGS fix) | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-18 | Rayye_test_record_2026-12-18.pdf | Test record: 492 checks (6 edge + 21 app new) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-18 | Rayye_repo_map_2026-12-18.pdf / .xlsx | Repo map with the P1 lead and manual control v2 | – |
@@ -57,3 +61,4 @@ Notes: the .docx and .pdf exports are snapshots of the live docs on their date. 
 | 2026-12-11 evening | App Advice card session recorded (app 114, total 465); same-day PDFs and repo map refreshed. |
 | 2026-12-12 | First hardware bring-up recorded (Pi + real Mega + alpha cloud; no loads): both docs, workbook (Phases, Timeline, Components, Issues, Decisions, 7 new open items), new dated PDFs, session report. Repo map unchanged (no repo files changed). |
 | 2026-12-18 | Edge P1 valve lead + app manual control v2 recorded (edge re-run 51/31/18/8; total 492); RAYYE_ARGS quoting fix recorded from STATUS (no report); 13–17 Dec had no commits. |
+| 2026-12-21 | Three reports recorded (sensor bench tests 10–21 Dec, planning); 19 Dec commit 'backend and edge tweaks' noted; contradictions flagged; delivery date passed, new date unknown. |
