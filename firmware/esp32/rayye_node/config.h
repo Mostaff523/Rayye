@@ -56,7 +56,7 @@
 
 // ---------------------------------------------------------------- soil (ROLE_SOIL)
 // Capacitive soil sensors on ADC1 only (ADC2 is unusable while the radio is on).
-#define SOIL_PIN_A      32        // SM<n>A  (ADC1_CH4)
+#define SOIL_PIN_A      36        // SM<n>A  (VP, ADC1_CH0, input-only)
 #define SOIL_PIN_B      33        // SM<n>B  (ADC1_CH5)
 #define SOIL_SAMPLES    16        // averaged per reading
 // A raw reading at the rails means a disconnected / shorted sensor -> sent as invalid.

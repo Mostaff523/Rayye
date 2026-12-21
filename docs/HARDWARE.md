@@ -70,7 +70,7 @@ watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop ever
 ## Inputs
 | Sensor | Model | Connected to | Notes |
 |---|---|---|---|
-| Soil moisture | capacitive (v1.2-style), 3.3 V | esp32-1 GPIO32/33 = SM1A/SM1B, esp32-2 GPIO32/33 = SM2A/SM2B (ADC1) | raw ADC to the Pi; zone value = mean of the sensors reporting; calibration dry=2900 wet=1300 (placeholder, `data/ble_nodes.json`) |
+| Soil moisture | capacitive (v1.2-style), 3.3 V | esp32-1 GPIO36/33 = SM1A/SM1B, esp32-2 GPIO36/33 = SM2A/SM2B (ADC1) | raw ADC to the Pi; zone value = mean of the sensors reporting; calibration dry=2900 wet=1300 (placeholder, `data/ble_nodes.json`) |
 | Flow meter | YF-S201C | Mega D2 (interrupt) | starts at **450 pulses/L**; calibrate with a bucket test (`Settings.pulses_per_litre`) |
 | Tank levels (water + fertigation) | JSN-SR04T-style ultrasonic, 5 V, 1 per tank (model to confirm) | esp32-3: water TRIG 25 / ECHO 34, fert TRIG 26 / ECHO 35; ECHO via 10k/20k divider | distance mm to the Pi; empty=600 full=250 mm (placeholder, `data/ble_nodes.json`); rules: see "Tank rules" above |
 
@@ -82,7 +82,7 @@ The spare (ESP-4) is wired like the board it replaces and flashed with that boar
 | Sensor pin | ESP32 | Notes |
 |---|---|---|
 | SM1A / SM2A VCC | 3V3 | 3.3 V supply keeps the output below the ~3.1 V ADC range |
-| SM1A / SM2A AOUT | GPIO 32 (ADC1_CH4) | ADC1 only – ADC2 is unusable while the radio is on |
+| SM1A / SM2A AOUT | GPIO 36 (VP, ADC1_CH0) | input-only; ADC1 only – ADC2 is unusable while the radio is on |
 | SM1B / SM2B VCC | 3V3 | |
 | SM1B / SM2B AOUT | GPIO 33 (ADC1_CH5) | |
 | both GND | GND | |
