@@ -2,9 +2,10 @@
 
     python -m tests.check_ble
 
-Covers: advert format (and that it matches firmware/esp32/rayye_node/config.h),
-calibration, the node cache (sequence dedupe, reboot, invalid channels, stale readings,
-wrong role), the tank-empty rule (hysteresis, 60 s stale = empty), the automatic P2 refill
+Covers: advert formats 1 (tanks, 2 channels) and 2 (soil, 4 channels), the 31-byte advert
+limit, that they match firmware/esp32/rayye_node (config.h + a host build of buildPayload),
+calibration, the node cache (sequence dedupe, reboot, invalid channels per sensor, stale
+readings, wrong role, wrong channel count, retired esp32-2), the tank-empty rule (hysteresis, 60 s stale = empty), the automatic P2 refill
 rule (on by default, <= 25 -> 90 %, 300 s cap, cooldown, no zone-run overlap), config overrides, and full decision-maker runs
 in virtual time where "virtual ESP32 nodes" advertise the simulated plant over the cache.
 """
@@ -40,50 +41,104 @@ class Clock:
 
 # --------------------------------------------------------------------------- protocol
 def t_protocol(folder):
+    # Format 1: tanks, 2 channels, 11 bytes (unchanged from firmware 0.1.0).
     p = bp.encode(3, "tanks", 7, 412, None)
     assert len(p) == 11 and p[0] == 1 and p[1] == 2 and p[2] == 3
     assert p[3:7] == (7).to_bytes(4, "little") and p[7:9] == (412).to_bytes(2, "little")
     assert p[9:11] == b"\xff\xff", "None -> 0xFFFF"
     a = bp.decode(p)
-    assert a == bp.Advert("esp32-3", "tanks", 7, 412, None), a
-    assert bp.decode(bp.encode(1, "soil", 2**32 - 1, 0, 4095)).seq == 2**32 - 1
-    # Not ours: wrong length, format, role, node 0.
+    assert a == bp.Advert("esp32-3", "tanks", 7, (412, None)), a
+    # A literal format-1 tanks packet as the 0.1.0 / 0.2.0 tanks firmware sends it.
+    old = bytes.fromhex("01" "02" "03" "2a000000" "9c01" "a00f")
+    assert bp.decode(old) == bp.Advert("esp32-3", "tanks", 42, (412, 4000))
+    # Format 2: soil, 4 channels, 15 bytes; round trip incl. one invalid channel among four.
+    s = bp.encode(1, "soil", 2**32 - 1, 2100, None, 0, 4095)
+    assert len(s) == 15 and s[0] == 2 and s[1] == 1 and s[2] == 1
+    assert s[7:15] == bytes.fromhex("3408" "ffff" "0000" "ff0f"), s.hex()
+    assert bp.decode(s) == bp.Advert("esp32-1", "soil", 2**32 - 1, (2100, None, 0, 4095))
+    assert bp.decode(bp.encode(1, "soil", 3, 1, 2, 3, 4)).channels == (1, 2, 3, 4), "channel order kept"
+    for n in (0, 1, 3, 5):
+        try:
+            bp.encode(1, "soil", 0, *range(n))
+        except ValueError:
+            continue
+        raise AssertionError(f"encode accepted {n} channels")
+    # Not ours: wrong length for the format, unknown format, role, node 0.
     assert bp.decode(p[:-1]) is None and bp.decode(p + b"\0") is None and bp.decode(None) is None
-    assert bp.decode(b"\x02" + p[1:]) is None
+    assert bp.decode(s[:-1]) is None and bp.decode(s + b"\0") is None and bp.decode(b"") is None
+    assert bp.decode(b"\x02" + p[1:]) is None, "format 2 needs 15 bytes"
+    assert bp.decode(b"\x01" + s[1:]) is None, "format 1 needs 11 bytes"
+    for fmt in (0, 3, 9, 255):
+        assert bp.decode(bytes([fmt]) + p[1:]) is None and bp.decode(bytes([fmt]) + s[1:]) is None, fmt
     assert bp.decode(p[:1] + b"\x09" + p[2:]) is None
     assert bp.decode(p[:2] + b"\x00" + p[2 + 1:]) is None
+
+
+def t_advert_size(folder):
+    # Legacy advert: flags 3 + manufacturer data (4 + payload) + name "esp32-N" (2 + 7) <= 31.
+    assert bp.payload_len(bp.FORMAT_2CH) == 11 and bp.payload_len(bp.FORMAT_4CH) == 15
+    assert bp.advert_len(bp.FORMAT_4CH, "esp32-1") == 31 == bp.MAX_ADVERT, "soil: exactly 31"
+    assert bp.advert_len(bp.FORMAT_2CH, "esp32-3") == 27
+    for n in range(1, 10):
+        for fmt in bp.FORMATS:
+            assert bp.advert_len(fmt, f"esp32-{n}") <= bp.MAX_ADVERT, (n, fmt)
+    assert len(bp.encode(1, "soil", 0, None, None, None, None)) == 15
 
 
 def t_firmware_matches(folder):
     text = FIRMWARE_CONFIG.read_text(encoding="utf-8")
     define = lambda name: int(re.search(rf"#define\s+{name}\s+(\w+)", text).group(1), 0)
     assert define("ADV_COMPANY_ID") == bp.COMPANY_ID
-    assert define("ADV_FORMAT") == bp.FORMAT
+    assert define("ADV_FORMAT_2CH") == bp.FORMAT_2CH and define("ADV_FORMAT_4CH") == bp.FORMAT_4CH
     assert define("CHANNEL_INVALID") == bp.CHANNEL_INVALID
     assert define("ROLE_SOIL") == bp.ROLE_SOIL and define("ROLE_TANKS") == bp.ROLE_TANKS
-    # Compile the firmware's own buildPayload() for the PC and compare its bytes.
+    assert define("ADV_MAX_LEN") == bp.MAX_ADVERT
+    assert [define(f"SOIL_PIN_{i}") for i in (1, 2, 3, 4)] == [32, 33, 34, 35], "final soil wiring"
+    assert define("TANK_WATER_TRIG") == 25 and define("TANK_WATER_ECHO") == 34, "tanks unchanged"
+    assert define("TANK_FERT_TRIG") == 26 and define("TANK_FERT_ECHO") == 35, "tanks unchanged"
+    assert re.search(r'#define FW_VERSION "0\.3\.0"', text)
+    # Compile the firmware's own buildPayload() + its 31-byte static_assert for the PC,
+    # for both roles, and compare the bytes.
     gxx = shutil.which("g++")
     if not gxx:
         print("  (g++ not found - skipped the host compile of buildPayload)")
         return
     ino = (FIRMWARE_CONFIG.parent / "rayye_node.ino").read_text(encoding="utf-8")
     func = re.search(r"static size_t buildPayload\(.*?\n\}\n", ino, re.S).group(0)
-    src = Path(folder) / "payload.cpp"
-    src.write_text(
-        "#include <cstdint>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n"
-        "#define RAYYE_ROLE ROLE_TANKS\n#define RAYYE_NODE 3\n"
-        f'#include "{FIRMWARE_CONFIG.as_posix()}"\n{func}\n'
-        "int main(int c, char** v) { uint8_t b[32];"
-        " size_t n = buildPayload(b, strtoul(v[1], 0, 10), atoi(v[2]), atoi(v[3]));"
-        " for (size_t i = 0; i < n; i++) printf(\"%02x\", b[i]); return 0; }\n", encoding="utf-8")
-    exe = Path(folder) / "payload.exe"
-    subprocess.run([gxx, "-std=c++17", "-Wall", "-Werror", str(src), "-o", str(exe)], check=True)
-    for seq, a, b in ((0, 0xFFFF, 0xFFFF), (7, 412, 3999), (2**32 - 1, 0, 65534)):
-        out = subprocess.run([str(exe), str(seq), str(a), str(b)], capture_output=True, text=True, check=True)
-        # buildPayload() = the bytes after the company id (core 4.x setManufacturerData adds it).
-        expected = bp.encode(3, "tanks", seq, None if a == 0xFFFF else a, None if b == 0xFFFF else b)
-        assert bytes.fromhex(out.stdout) == expected, (out.stdout, expected.hex())
+    size_check = re.search(r"#define STR2.*?\n(static_assert\(.*?\);)\n", ino, re.S)
+    assert size_check, "static_assert on the 31-byte advert is in rayye_node.ino"
+    names_and_check = ino[ino.index("#define STR2"):size_check.end()]
+    for node, role, n in ((3, "tanks", 2), (1, "soil", 4)):
+        src = Path(folder) / f"payload{node}.cpp"
+        src.write_text(
+            "#include <cstdint>\n#include <cstddef>\n#include <cstdio>\n#include <cstdlib>\n"
+            f"#define RAYYE_NODE {node}\n"
+            f'#include "{FIRMWARE_CONFIG.as_posix()}"\n{names_and_check}\n{func}\n'
+            "int main(int c, char** v) { uint8_t b[32]; uint16_t ch[ADV_CHANNELS];"
+            " for (int i = 0; i < ADV_CHANNELS; i++) ch[i] = atoi(v[2 + i]);"
+            " size_t n = buildPayload(b, strtoul(v[1], 0, 10), ch);"
+            " if (n != ADV_PAYLOAD_LEN) return 3;"
+            " for (size_t i = 0; i < n; i++) printf(\"%02x\", b[i]);"
+            " printf(\" %s %d\", NODE_NAME, 3 + (2 + 2 + ADV_PAYLOAD_LEN) + (2 + (int)sizeof(NODE_NAME) - 1));"
+            " return 0; }\n", encoding="utf-8")
+        exe = Path(folder) / f"payload{node}.exe"
+        subprocess.run([gxx, "-std=c++17", "-Wall", "-Werror", str(src), "-o", str(exe)], check=True)
+        cases = [(0, (0xFFFF,) * n), (2**32 - 1, (0, 65534) * (n // 2))]
+        cases += [(7, (412, 3999))] if n == 2 else [(7, (2100, 0xFFFF, 1300, 2900))]
+        for seq, chans in cases:
+            out = subprocess.run([str(exe), str(seq), *map(str, chans)], capture_output=True, text=True, check=True)
+            hexbytes, name, total = out.stdout.split()
+            # buildPayload() = the bytes after the company id (core 4.x setManufacturerData adds it).
+            expected = bp.encode(node, role, seq, *(None if v == 0xFFFF else v for v in chans))
+            assert bytes.fromhex(hexbytes) == expected, (role, out.stdout, expected.hex())
+            assert name == f"esp32-{node}" and int(total) == bp.advert_len(expected[0], name), out.stdout
+        print(f"  host build {role}: {len(expected)}-byte payload, {total}-byte advert")
+    # The retired node id refuses to build.
+    bad = subprocess.run([gxx, "-std=c++17", "-fsyntax-only", "-DRAYYE_NODE=2", "-x", "c++", str(FIRMWARE_CONFIG)],
+                         capture_output=True, text=True)
+    assert bad.returncode != 0 and "esp32-2 is retired" in bad.stderr, bad.stderr
     assert "setManufacturerData(ADV_COMPANY_ID, raw, len)" in ino, "company id goes in front of the payload"
+    assert ino.index("data.setFlags") < ino.index("data.setManufacturerData") < ino.index("data.setName"), "name last"
 
 
 # --------------------------------------------------------------------------- calibration
@@ -103,40 +158,54 @@ def t_cache(folder):
     cache = NodeCache(BleConfig(), clock=clock)
     src = BleSensorSource(cache)
     assert src.soil() == {} and src.tanks() == {}, "nothing heard yet"
-    assert cache.feed(bp.encode(1, "soil", 1, 2100, 1300))
-    assert src.soil() == {"SM1A": 50.0, "SM1B": 100.0}
+    assert cache.feed(bp.encode(1, "soil", 1, 2100, 1300, 2900, 2500))
+    assert src.soil() == {"SM1A": 50.0, "SM1B": 100.0, "SM2A": 0.0, "SM2B": 25.0}
 
     # Same seq again (radio still advertising, node loop hung) is NOT a new reading.
     clock.t += 50
-    assert cache.feed(bp.encode(1, "soil", 1, 2100, 1300)) is None
+    assert cache.feed(bp.encode(1, "soil", 1, 2100, 1300, 2900, 2500)) is None
     clock.t += 11
-    assert src.soil() == {}, "61 s without a new sequence number -> stale"
+    assert src.soil() == {}, "61 s without a new sequence number -> all four stale"
 
-    # New reading; channel B invalid keeps its last valid value until that is stale.
-    assert cache.feed(bp.encode(1, "soil", 2, 2900, 2100))
+    # New reading; ONE invalid channel among four keeps its last valid value until that
+    # is stale - the other three are fresh (per sensor, not per node).
+    assert cache.feed(bp.encode(1, "soil", 2, 2900, 2100, 2100, 2100))
     clock.t += 30
-    cache.feed(bp.encode(1, "soil", 3, 2900, None))
-    assert src.soil() == {"SM1A": 0.0, "SM1B": 50.0}
+    cache.feed(bp.encode(1, "soil", 3, 2900, None, 1300, 2100))
+    assert src.soil() == {"SM1A": 0.0, "SM1B": 50.0, "SM2A": 100.0, "SM2B": 50.0}
     clock.t += 31
-    cache.feed(bp.encode(1, "soil", 4, 2900, None))
-    assert src.soil() == {"SM1A": 0.0}, "SM1B: last valid reading 61 s old"
+    cache.feed(bp.encode(1, "soil", 4, 2900, None, 1300, 2100))
+    assert src.soil() == {"SM1A": 0.0, "SM2A": 100.0, "SM2B": 50.0}, "SM1B: last valid 61 s old"
+    cache.feed(bp.encode(1, "soil", 5, None, 2100, 2100, None))
+    assert src.soil() == {"SM1A": 0.0, "SM1B": 50.0, "SM2A": 50.0, "SM2B": 50.0}, "SM1B back"
 
     # Reboot: sequence restarts at 0 -> accepted.
-    assert cache.feed(bp.encode(1, "soil", 0, 2100, 2100)).seq == 0
-    assert src.soil() == {"SM1A": 50.0, "SM1B": 50.0}
+    assert cache.feed(bp.encode(1, "soil", 0, 2100, 2100, 2100, 2100)).seq == 0
+    assert src.soil() == {s: 50.0 for s in ("SM1A", "SM1B", "SM2A", "SM2B")}
 
-    # Tanks node; unknown node and wrong role are ignored.
+    # Tanks node (format 1, unchanged).
     cache.feed(bp.encode(3, "tanks", 1, 425, 600))
     assert src.tanks() == {"water": 50.0, "fert": 0.0}
-    assert cache.feed(bp.encode(9, "soil", 1, 2000, 2000)) is None
-    assert cache.feed(bp.encode(2, "tanks", 1, 300, 300)) is None, "esp32-2 is a soil node"
-    assert "SM2A" not in src.soil() and len(cache.ignored) == 2
+    # Ignored: unknown node, a stale esp32-2 board (retired, either format), wrong role,
+    # and a soil board still on the 0.1.0 firmware (format 1, 2 channels).
+    assert cache.feed(bp.encode(9, "soil", 1, 2000, 2000, 2000, 2000)) is None
+    assert cache.feed(bp.encode(2, "soil", 7, 1300, 1300)) is None, "old esp32-2 board"
+    assert cache.feed(bp.encode(2, "soil", 8, 1300, 1300, 1300, 1300)) is None, "esp32-2 retired"
+    assert cache.feed(bp.encode(1, "tanks", 9, 300, 300)) is None, "esp32-1 is the soil node"
+    assert cache.feed(bp.encode(1, "soil", 10, 1300, 1300)) is None, "2-channel soil packet"
+    assert cache.feed(bp.encode(3, "tanks", 2, 300, 300, 300, 300)) is None, "4-channel tanks packet"
+    assert src.soil() == {s: 50.0 for s in ("SM1A", "SM1B", "SM2A", "SM2B")}, "nothing changed"
+    assert cache.seq["esp32-1"] == 0 and "esp32-2" not in cache.seq
+    assert len(cache.ignored) == 5 and sum(cache.ignored.values()) == 6, cache.ignored
+    assert any("esp32-2" in why and "unknown node" in why for why in cache.ignored)
     raw = src.raw()
     assert raw["channels"]["water"] == {"raw": 425, "age_s": 0.0}, raw
+    assert set(raw["channels"]) == {"SM1A", "SM1B", "SM2A", "SM2B", "water", "fert"}
 
-    # Spare board flashed as esp32-2 just works (identity comes from the advert).
-    cache.feed(bp.encode(2, "soil", 5, 1300, 1300))
-    assert src.soil()["SM2A"] == 100.0
+    # Spare board flashed as esp32-1 just works (identity comes from the advert).
+    cache.feed(bp.encode(1, "soil", 0, 1300, 1300, 1300, 1300))
+    assert cache.feed(bp.encode(1, "soil", 1, 1300, 1300, 1300, 2900))
+    assert src.soil()["SM2A"] == 100.0 and src.soil()["SM2B"] == 0.0
 
 
 def t_merged_reader(folder):
@@ -203,6 +272,8 @@ def t_config(folder):
     cfg = load_ble_config()
     assert cfg.refill.enabled is True and cfg.refill.start_at_pct == 25 and cfg.tank_rule.stale_s == 60
     assert cfg.nodes["esp32-3"].channels == ("water", "fert")
+    assert cfg.nodes["esp32-1"].channels == ("SM1A", "SM1B", "SM2A", "SM2B") and cfg.nodes["esp32-1"].role == "soil"
+    assert set(cfg.nodes) == {"esp32-1", "esp32-3"}, "esp32-2 retired"
     path = Path(folder) / "ble.json"
     path.write_text(json.dumps({"soil": {"SM1A": {"dry_adc": 3100}},
                                 "tanks": {"fert": {"empty_mm": 900}},
@@ -216,8 +287,23 @@ def t_config(folder):
     assert not cfg.refill.enabled and cfg.refill.allow_during_zone_run and cfg.refill.stop_at_pct == 90
     example = REPO / "edge" / "edge" / "ble_nodes.example.json"
     assert load_ble_config(example) == BleConfig(), "example file = the placeholders"
+    ex = json.loads(example.read_text(encoding="utf-8"))
+    assert set(ex["soil"]) == {"SM1A", "SM1B", "SM2A", "SM2B"} and "nodes" not in ex
+    assert all(v == {"dry_adc": 2900, "wet_adc": 1300} for v in ex["soil"].values())
+    # A "nodes" block with a 4-channel soil node + 2-channel tanks node is accepted.
+    good = {"nodes": {"esp32-1": {"role": "soil", "channels": ["SM1A", "SM1B", "SM2A", "SM2B"]},
+                      "esp32-3": {"role": "tanks", "channels": ["water", "fert"]}}}
+    path.write_text(json.dumps(good))
+    assert load_ble_config(path) == BleConfig(), "same as the defaults"
     for bad in ({"tank_rule": {"typo": 1}}, {"tank_rule": {"empty_below_pct": 30}},
-                {"refill": {"start_below_pct": 25}}, {"refill": {"start_at_pct": 95}}, {"nodes": {"esp32-5": {"role": "soil", "channels": ["X", "Y"]}}}):
+                {"refill": {"start_below_pct": 25}}, {"refill": {"start_at_pct": 95}},
+                {"nodes": {"esp32-5": {"role": "soil", "channels": ["X", "Y", "Z", "W"]}}},          # no calibration
+                {"nodes": {"esp32-1": {"role": "soil", "channels": ["SM1A", "SM1B"]}}},              # old 2-ch soil
+                {"nodes": {"esp32-1": {"role": "soil", "channels": ["SM1A", "SM1B", "SM2A"]}}},
+                {"nodes": {"esp32-3": {"role": "tanks", "channels": ["water", "fert", "SM1A", "SM1B"]}}},
+                {"nodes": {"esp32-1": {"role": "soil", "channels": ["SM1A", "SM1B", "SM2A", "SM2B"]},
+                           "esp32-2": {"role": "soil", "channels": ["SM2A", "SM2B", "SM1A", "SM1B"]}}},  # twice
+                {"nodes": {"esp32-1": {"role": "rain", "channels": ["SM1A", "SM1B", "SM2A", "SM2B"]}}}):
         path.write_text(json.dumps(bad))
         try:
             load_ble_config(path)
@@ -284,6 +370,7 @@ class VirtualNodes:
         self.cache, self.world, self.clock, self.cfg = cache, world, clock, cfg
         self.seq = {}
         self.silent = set()
+        self.invalid = set()    # channel names sent as 0xFFFF
         self.next = clock.now()
         self.events = []        # (time, callable) to change things mid-run
 
@@ -302,6 +389,7 @@ class VirtualNodes:
                 raw = [self._soil(s) for s in node.channels]
             else:
                 raw = [self._tank(t) for t in node.channels]
+            raw = [None if ch in self.invalid else v for ch, v in zip(node.channels, raw)]
             self.cache.feed(bp.encode(int(nid.split("-")[1]), node.role, seq, *raw))
 
     def _soil(self, s):
@@ -383,6 +471,28 @@ def t_run_tank_hysteresis(folder):
     assert "P1 1" in ons(mega), ons(mega)
 
 
+def t_run_one_soil_sensor_invalid(folder):
+    # SM1A sends 0xFFFF from the start: zone 1 still runs on SM1B alone (mean of the
+    # zone's sensors that report, as before), zone 2 is untouched. At +20 s SM1B goes
+    # invalid too -> 60 s later (its last valid reading is stale) zone 1 "not reporting" stop.
+    clock, c, mega, world, storage, nodes = make(folder, settings=Settings(print_s=1e9, wet_pct=99),
+                                                 moisture={"SM1A": 80, "SM1B": 10, "SM2A": 60, "SM2B": 60})
+    world.tank_litres["water"] = 5000.0
+    nodes.invalid.add("SM1A")
+    start = clock.now()
+    seen = []
+    nodes.events.append((start + 15, lambda: seen.append(dict(c.sensors["soil_moisture"]))))
+    nodes.events.append((start + 20, lambda: nodes.invalid.add("SM1B")))
+    c.run(duration=100, hook=nodes)
+    assert set(seen[0]) == {"SM1B", "SM2A", "SM2B"}, seen
+    assert "SV3 1" in ons(mega) and "SV4 1" not in ons(mega), ons(mega)
+    ev = events(storage)
+    assert any("Zone 1: P1 ON" in e for e in ev), ev
+    assert seen[0]["SM1B"] < 30, "zone 1 mean = SM1B alone (SM1A at 80 % would make it ~45 %)"
+    assert any("zone 1 soil sensors not reporting" in e for e in ev), ev
+    assert set(c.sensors["soil_moisture"]) == {"SM2A", "SM2B"} and not mega.any_on
+
+
 def t_run_soil_node_silent(folder):
     clock, c, mega, world, storage, nodes = make(folder, settings=Settings(print_s=1e9, wet_pct=99),
                                                  moisture={"SM1A": 10, "SM1B": 10, "SM2A": 40, "SM2B": 40})
@@ -391,6 +501,7 @@ def t_run_soil_node_silent(folder):
     c.run(duration=100, hook=nodes)
     assert any("soil sensors not reporting" in e for e in events(storage)), events(storage)
     assert not mega.any_on
+    assert c.sensors["soil_moisture"] == {}, "one board for all four: both zones lose soil"
 
 
 def t_run_tank_hysteresis_refill(folder):
@@ -442,16 +553,17 @@ def t_run_tanks_only(folder):
     # --ble tanks: soil stays simulated, tank levels come over BLE.
     clock, c, mega, world, storage, nodes = make(folder, replace_set=("tanks",),
                                                  moisture={"SM1A": 20, "SM1B": 20, "SM2A": 40, "SM2B": 40})
-    nodes.silent = {"esp32-1", "esp32-2"}    # soil nodes say nothing: does not matter
+    nodes.silent = {"esp32-1"}               # soil node says nothing: does not matter
     c.run(duration=30, hook=nodes)
     assert "P1 1" in ons(mega)
 
 
 TESTS = [
-    ("Advert encode/decode", t_protocol),
+    ("Advert encode/decode: format 1 (tanks) + format 2 (4-ch soil)", t_protocol),
+    ("Advert fits the 31-byte legacy limit (name included)", t_advert_size),
     ("Python decoder matches firmware config.h", t_firmware_matches),
     ("Calibration: dry/wet ADC, empty/full mm", t_calibration),
-    ("Node cache: seq dedupe, stale, invalid, reboot, wrong role", t_cache),
+    ("Node cache: seq dedupe, stale, invalid per sensor, reboot, wrong role/count, esp32-2", t_cache),
     ("Merged reader replaces only the chosen sensors", t_merged_reader),
     ("Tank rule: < 15 % empty, until > 25 %, missing = empty", t_tank_guard),
     ("P2 refill rule: on by default; <= 25 -> 90 %, 300 s cap, blocked", t_refill),
@@ -462,6 +574,7 @@ TESTS = [
     ("Run: tank node silent 60 s -> P1 stops", t_run_tank_node_silent),
     ("Run: refill off, tank at 20 % blocked until > 25 %", t_run_tank_hysteresis),
     ("Run: tank at 20 % -> refill first, then the zone", t_run_tank_hysteresis_refill),
+    ("Run: one soil sensor invalid -> zone uses its partner", t_run_one_soil_sensor_invalid),
     ("Run: soil node silent -> run stops", t_run_soil_node_silent),
     ("Run: default refill below 25 % -> P2 until 90 %", t_run_refill_default),
     ("Run: dry well -> P2 stops at 300 s, rests", t_run_refill_dry_well),

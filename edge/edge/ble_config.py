@@ -43,15 +43,21 @@ class TankCal:
 @dataclass(frozen=True)
 class Node:
     role: str                # "soil" | "tanks"
-    channels: tuple          # (channel A name, channel B name): sensor ids or tank names
+    channels: tuple          # channel names in advert order: sensor ids or tank names
+
+
+# Channels a node of each role must have: soil = 4 sensors (advert format 2),
+# tanks = 2 distances (advert format 1). See ble_protocol.py.
+CHANNELS_PER_ROLE = {"soil": 4, "tanks": 2}
 
 
 @dataclass(frozen=True)
 class BleConfig:
     nodes: dict = field(default_factory=lambda: {
-        "esp32-1": Node("soil", ("SM1A", "SM1B")),    # Zone 1
-        "esp32-2": Node("soil", ("SM2A", "SM2B")),    # Zone 2
+        # ONE soil board for both zones: GPIO 32, 33 -> zone 1; GPIO 34, 35 -> zone 2.
+        "esp32-1": Node("soil", ("SM1A", "SM1B", "SM2A", "SM2B")),
         "esp32-3": Node("tanks", ("water", "fert")),  # tank levels
+        # esp32-2 (old Zone 2 soil board) is retired: its adverts are ignored as unknown.
     })
     soil: dict = field(default_factory=lambda: {s: SoilCal() for s in ("SM1A", "SM1B", "SM2A", "SM2B")})
     tanks: dict = field(default_factory=lambda: {t: TankCal() for t in ("water", "fert")})
@@ -104,13 +110,19 @@ def load_ble_config(path=None):
 
 
 def validate(cfg):
+    owner = {}
     for nid, node in cfg.nodes.items():
-        if node.role not in ("soil", "tanks") or len(node.channels) != 2:
-            raise ValueError(f"{nid}: role must be soil|tanks with 2 channels")
+        want = CHANNELS_PER_ROLE.get(node.role)
+        if want is None or len(node.channels) != want:
+            raise ValueError(f"{nid}: role must be soil (4 channels) or tanks (2 channels), "
+                             f"got {node.role!r} with {len(node.channels)}")
         table = cfg.soil if node.role == "soil" else cfg.tanks
         for ch in node.channels:
             if ch not in table:
                 raise ValueError(f"{nid}: no {node.role} calibration for {ch!r}")
+            if ch in owner:
+                raise ValueError(f"{nid}: channel {ch!r} is already on {owner[ch]}")
+            owner[ch] = nid
     r = cfg.tank_rule
     if not r.empty_below_pct <= r.recover_above_pct:
         raise ValueError("tank_rule: empty_below_pct must be <= recover_above_pct")

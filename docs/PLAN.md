@@ -14,8 +14,8 @@ Funder (QUATTRONIX): technical support only, no equipment; they attend the deliv
 - [x] Mega bench test on the real board (2026-12-01: 34/34, 6-ch relays active-LOW confirmed; 1-ch master polarity and a 30-min soak still open)
 
 ## Week 2 – by Thu 2026-12-10
-- [ ] ESP32 soil nodes (BLE) + Pi BLE receiver (sketch + edge reader done, compiles, offline tests 18/18; the Rayye sketch has not run on a board yet, other nodes not flashed or wired - 2026-12-10)
-- [ ] Relays wired to SV1–SV4, pumps, MV1; manual test of each output (2026-12-12: coils click from the Mega, no loads, channel mapping and P1 not confirmed; master relay not fitted; separate 5 V coil supply and the soak still to do)
+- [ ] ESP32 + Pi BLE receiver: final layout 2 boards (esp32-1 = 4 soil sensors on GPIO 32-35, esp32-3 = both tank ultrasonics; esp32-2 retired). Firmware 0.2.0 and the Pi decoder for the 4-sensor soil node are done 2026-12-21 (offline tests only: check_ble 20/20, both roles compile). BLE tests reported passed by Mostafa (no numbers). Still to do: flash the Rayye sketch, see the 4-channel packet on the Pi, calibrate, a `--sensors ble` run
+- [ ] Relays wired to SV1–SV4, pumps, MV1; manual test of each output (2026-12-12: coils click from the Mega, no loads, channel mapping and P1 not confirmed; master relay not fitted; separate 5 V coil supply and the soak still to do) | 2026-12-22: channel mapping done and every output (SV1-SV4, P2, P1 via a zone run) driven from the phone app; no master relay; Pi undervoltage and USB drops open; relay drop test not finished
 - [x] Backend v0.4 (alpha.4, PR #5): actuators, command queue with ACK, telemetry batches from the Pi,
       Firebase ID-token verification – merged and deployed to the alpha container (alpha.5 on 2026-12-02; production still 0.3.2)
 - [x] Edge cloud client for v0.4: command poller + telemetry uploader (PR #7, offline tests only)
@@ -26,7 +26,7 @@ Funder (QUATTRONIX): technical support only, no equipment; they attend the deliv
 - [x] Backend 0.4.0-alpha.6 deployed to alpha 2026-12-06: alerts and thresholds routes, `GET /devices/{id}/config`, per-device tokens (not used by a device yet)
 - [x] Edge: real Tuya MV1 driver (fake-tested only), cloud thresholds poller, `.device_token` path (offline tests only)
 - [x] Pi on alpha 2026-12-12: tunnel service, heartbeat ONLINE, cloud thresholds applied (shared token, no `.device_token` yet)
-- [ ] App live without the 8001 tunnel: alpha.7 on alpha, production deploy, Pi on production, release APK with `RAYYE_BACKEND=api` (see STATUS next task 10)
+- [x] App live without the 8001 tunnel (2026-12-21): alpha.7 on alpha and production, Pi on production (heartbeat ONLINE), release APK on a phone over mobile data (Online; manual control answered "Mega link down", Mega not connected). Real relay run still to test
 - [x] Flutter talks to the real API – ApiIrrigationService; verified on a real phone 2026-12-02 (dashboard, water zone, stop, Refill). actuators, thresholds and clear-alerts screens, Stop refill and the login fix built 2026-12-06 and tried on the phone against alpha.6 (reported OK)
 
 ## Week 3 – by Thu 2026-12-17

@@ -57,6 +57,11 @@ class NodeCache:
         if node.role != adv.role:
             self._ignore(f"{adv.node_id} advertises role {adv.role}, config says {node.role}")
             return None
+        if len(adv.channels) != len(node.channels):
+            # e.g. a soil board still on the 0.1.0 firmware (2 channels): never guess the mapping.
+            self._ignore(f"{adv.node_id} advertises {len(adv.channels)} channels, "
+                         f"config says {len(node.channels)}")
+            return None
         now = self.clock()
         with self._lock:
             self.rssi[adv.node_id] = rssi
@@ -67,7 +72,7 @@ class NodeCache:
                 log.warning("BLE: %s sequence %d -> %d: node rebooted", adv.node_id, last, adv.seq)
             self.seq[adv.node_id] = adv.seq
             self.seen_at[adv.node_id] = now
-            for name, raw in zip(node.channels, (adv.a, adv.b)):
+            for name, raw in zip(node.channels, adv.channels):   # per sensor
                 if raw is not None:
                     self.values[name] = (raw, now)
         return adv
@@ -188,7 +193,7 @@ class BleakNodeScanner:
         if payload is not None:
             new = self.cache.feed(payload, rssi=adv.rssi)
             if new:
-                log.debug("BLE %s seq=%d a=%s b=%s rssi=%s", new.node_id, new.seq, new.a, new.b, adv.rssi)
+                log.debug("BLE %s seq=%d channels=%s rssi=%s", new.node_id, new.seq, new.channels, adv.rssi)
 
     async def _main(self):
         from bleak import BleakScanner

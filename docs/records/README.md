@@ -6,10 +6,14 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-22 | Rayye_project_record_2026-12-22.pdf | Project record adds go-live (21 Dec late evening), ESP32 firmware 0.3.0 OTA, and the 22 Dec evening relay/OTA/undervoltage session | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-22 | Rayye_test_record_2026-12-22.pdf | Test record adds the go-live live checks, the 0.3.0 build/upload-helper checks, and the relay and first-OTA hardware checks | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-22 | Rayye_repo_map_2026-12-22.pdf / .xlsx | Repo map adds ota_window.h, secrets.example.h, .gitignore and tools/ota_upload.py; firmware 0.3.0 | – |
+| 2026-12-22 | Rayye_session_reports_2026-12-22.md | Two reports: firmware OTA session; planning chat (relays from the phone, first OTA, Pi undervoltage) | – |
 | 2026-12-21 | Rayye_project_record_2026-12-21.pdf | Project record with the 10–21 Dec sensor bench tests and contradictions to resolve | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-21 | Rayye_test_record_2026-12-21.pdf | Test record with the sensor bench results (no numeric passes yet) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-21 | Rayye_repo_map_2026-12-21.pdf / .xlsx | Repo map adds the four ESP32 test sketch folders and the GPIO 36 soil pin | – |
-| 2026-12-21 | Rayye_session_reports_2026-12-21.md | Three reports: ESP32/BLE chat, master planning chat, ultrasonic/valve test chat | – |
+| 2026-12-21 | Rayye_session_reports_2026-12-21.md | Five reports: ESP32/BLE chat, master planning chat, ultrasonic/valve test chat, 4-sensor soil node session, go-live (planning chat) | – |
 | 2026-12-18 | Rayye_project_record_2026-12-18.pdf | Project record with the 18 Dec entry (P1 valve lead, manual control v2, RAYYE_ARGS fix) | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-18 | Rayye_test_record_2026-12-18.pdf | Test record: 492 checks (6 edge + 21 app new) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-18 | Rayye_repo_map_2026-12-18.pdf / .xlsx | Repo map with the P1 lead and manual control v2 | – |
@@ -62,3 +66,7 @@ Notes: the .docx and .pdf exports are snapshots of the live docs on their date. 
 | 2026-12-12 | First hardware bring-up recorded (Pi + real Mega + alpha cloud; no loads): both docs, workbook (Phases, Timeline, Components, Issues, Decisions, 7 new open items), new dated PDFs, session report. Repo map unchanged (no repo files changed). |
 | 2026-12-18 | Edge P1 valve lead + app manual control v2 recorded (edge re-run 51/31/18/8; total 492); RAYYE_ARGS quoting fix recorded from STATUS (no report); 13–17 Dec had no commits. |
 | 2026-12-21 | Three reports recorded (sensor bench tests 10–21 Dec, planning); 19 Dec commit 'backend and edge tweaks' noted; contradictions flagged; delivery date passed, new date unknown. |
+| 2026-12-21 evening | 4-sensor soil node (fw 0.2.0) recorded; records-chat run found check_ble test 3 failing where g++ exists (test bug, one-line fix verified); total 494; same-day PDFs and repo map refreshed. |
+| 2026-12-21 late evening | Go-live recorded: alpha.7 on alpha and production, Pi on production with its device token, release APK on the phone, tanks ESP32 read by the Pi over BLE, tank blind-zone finding. Test total unchanged (494); same-day PDFs refreshed. |
+| 2026-12-22 | ESP32 firmware 0.3.0 (OTA window, secrets.h, upload helper, min_spiffs) recorded; check_ble bug still unfixed (20/20 with the fix, adverts unchanged); test total 494; 22 Dec PDFs and repo map. |
+| 2026-12-22 evening | Relays driven from the phone (map confirmed), no master relay (Mostafa), first real OTA upload, Pi undervoltage (fix not retested); check_ble line 141 still unfixed; test total 494; 22 Dec PDFs refreshed. |

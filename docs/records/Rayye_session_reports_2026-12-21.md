@@ -151,3 +151,87 @@ Once the sensor gives an echo, do the dry relay-click check with the pump discon
 Work ahead on the Pi: send me your Pi supply label (item 1 of the specs list), so I can walk you through step 1.
 The 20 Dec delivery date has passed. Tell me whether it moved so I can order the remaining steps.
 ```
+
+## 4. Edge/firmware – 4-sensor soil node (21 Dec, evening)
+
+Pasted 2026-12-21 21:35. Records-chat re-run (with g++): check_main 51, check_cloud 31, check_service 8 pass; check_ble fails test 3 ("name last": it finds setManufacturerData in a comment above setFlags); with the check matching data.setFlags / data.setManufacturerData / data.setName, 20/20 including the host build (tanks 11-byte payload / 27-byte advert, soil 15 / 31).
+
+```text
+Session name and date: Edge/firmware – 4-sensor soil node, 2026-12-21
+Goal (one line): one ESP32 (esp32-1) reads 4 soil sensors and sends all four in one BLE advert; tanks unchanged; esp32-2 retired.
+Outcome: done (offline only; the g++ host build was skipped because there is no host g++ on the laptop)
+Files changed (path - what changed):
+firmware/esp32/rayye_node/config.h - fw 0.2.0; role follows the node number; node 2 refused; format 1/2 defines; SOIL_PIN_1..4 = 32/33/34/35; 31-byte notes
+firmware/esp32/rayye_node/rayye_node.ino - buildPayload sends N channels; 31-byte static_assert; 4-pin soil sampling with a per-sensor invalid value; tanks same packets; serial shows 4 labelled values; prints the advert size at boot
+edge/edge/ble_protocol.py - decodes formats 1 and 2; rejects unknown formats and wrong lengths; Advert.channels tuple; size helpers
+edge/edge/ble_config.py - default nodes esp32-1 (4 soil sensors) and esp32-3 (tanks); esp32-2 removed; validate() wants 4 channels for soil, 2 for tanks, no duplicate channels
+edge/edge/ble_sensors.py - ignores packets whose channel count doesn't match the node; maps channels per sensor
+edge/edge/ble_nodes.example.json - _comment text only (default nodes, esp32-2 retired)
+edge/tests/check_ble.py - new and updated cases (see Tests)
+docs/HARDWARE.md - soil wiring table (4 sensors, GPIO, zone); esp32-2 retired; old GPIO 36/33 text removed
+docs/ARCHITECTURE.md - new "ESP32 → Pi BLE advert" item under Protocols (CRLF kept)
+docs/STATUS.md - my lines only: new "ESP32 4-sensor soil node" entry, Go-live sensor line, old GPIO 36 note, "Waiting on Mostafa" soil line
+Files added (path - purpose): none
+Files deleted or moved: none
+Where the work is: main folder D:\Me\Uni\Senior Project\Rayye, not committed (docs/PLAN.md and earlier STATUS edits were already uncommitted before this session)
+Tests run (suite - result, e.g. check_main 41/41):
+check_ble 20/20 (new: 4-channel round trip, one invalid of four, old format-1 tanks packet, esp32-2 ignored, unknown format rejected, 4-channel config validation, 31-byte size, one-sensor-invalid run)
+check_main 51/51
+check_cloud 31/31
+check_service 8/8
+arduino-cli SOIL 1,094,541 B / TANKS 1,089,345 B (83 %), no sketch warnings
+arduino-cli -DRAYYE_NODE=2 refused as intended
+Verified on real hardware or live server (what, how, key numbers): none
+Not verified / still to test:
+flashing, serial output, real ADC values on GPIO 32–35
+the real advert length on air
+Pi reception (bleak) and a --sensors ble run
+the g++ host build of buildPayload (skipped, no host g++)
+calibration
+Issues met and how solved (or "open"):
+no g++ and no arduino-cli on PATH: arduino-cli run from %LOCALAPPDATA%\Programs\arduino-cli; g++ still open (install WinLibs, or the PATH entry points to a missing folder)
+first version of the new run test was wrong: fixed by invalidating the second sensor during the run
+cloud node_id label esp32-<zone> in edge/main.py: open
+Decisions made (mark each "mine" if I decided it, "default" if you chose it):
+4 pins / zone map / esp32-2 retired / tanks unchanged (mine)
+format 2 for soil, format 1 kept for tanks (mine, as suggested)
+name kept in the advert, since it fits at 31 (default)
+role follows the node number and node 2 refused at compile time (default)
+packets with a mismatched channel count ignored; no duplicate channels in config (default)
+no "nodes" block in the example file (default)
+edge/main.py cloud label left unchanged (default)
+New connections between parts (new imports, endpoints, commands, files talking to each other): none (check_ble now also reads the SOIL_PIN_*, ADV_FORMAT_* and ADV_MAX_LEN defines in config.h)
+Docs updated (STATUS/PLAN/DECISIONS/others): STATUS (my lines), HARDWARE, ARCHITECTURE
+Suggested commit message: ESP32 fw 0.2.0: one soil node with 4 sensors (GPIO 32-35, BLE advert format 2), Pi decoder/config for 4-channel soil, esp32-2 retired; tests and docs
+Next step: flash esp32-1 and run the bleak scan (steps 1–5), then take dry/wet readings for SM1A–SM2B into the Pi's data/ble_nodes.json and do a --sensors ble dry run.
+```
+
+## 5. Planning chat – go-live (21 Dec, late evening)
+
+Pasted 2026-12-21 22:00. STATUS.md (as left by that session, not yet committed) holds the commands and outputs behind it. Records-chat note: `check_ble.py` line 141 is still the old check, so check_ble fails wherever g++ exists (CI) until it is fixed.
+
+```text
+Session report (Mon 2026-12-21, planning chat)
+Done and seen
+* Backend alpha.7 is built and deployed to alpha and production, both showing 0.4.0-alpha.7. A DB backup was taken before each swap, and rayyeport is registered on production.
+* Incident: the rollback command was run by mistake after a good production deploy, and it was fixed within about two minutes with no data change.
+* The Pi runs the new edge code and heartbeats ONLINE to production with its own device token (no 401/403).
+* The release APK is built and installed. On mobile data the phone showed Online, manual control answered "Mega link down" (correct, no Mega), and all screens opened.
+* The one-ESP32, four-soil-sensor change is done offline: firmware 0.2.0, Pi decoder, tests (check_ble 20/20) and docs, with esp32-2 retired.
+* The tanks ESP32 was flashed. The Pi received its BLE packet, the edge now runs --sensors ble --ble tanks, the water % changed from 93 to 100 as the sensor moved, and the app showed it.
+Not verified
+* Anything involving the Mega or a relay.
+* Login from scratch, and the alerts and thresholds actions.
+* The g++ host test of the firmware packet builder (skipped, no g++).
+* The soil board, the fert sensor, and tank calibration (still placeholders).
+Found: the 32 cm tank with the sensor on top can't use its full range, because of the 200 mm blind zone.
+Suggested commit message: docs: record tanks BLE bring-up and tank geometry finding; ESP32 fw 0.2.0 4-sensor soil node
+To finish tomorrow, in this order
+1. Raise both tank sensors about 25 cm above the tank top, then take the empty, half and full readings with the scan, and put them in ~/rayye/data/ble_nodes.json on the Pi.
+2. Wire the fert sensor (TRIG GPIO 26, ECHO GPIO 35 through the divider, 5 V) and check it reads on both serial and BLE.
+3. Copy the new edge code to the Pi (README step 1), run check_ble there, then flash the soil board with -DRAYYE_NODE=1 and check four values on serial and in the scan.
+4. Plug the Mega into the Pi (ls -l /dev/serial/by-id/), then run the 3 s lead bench test: valve relays click, P1 about 3 s later, and an abort at 1 s gives no P1. Keep loads and water off.
+5. Soil calibration (dry and wet readings per sensor) and a --sensors ble run with both nodes.
+6. Hardware still open: relay channel mapping, the relay drop test, E-stop and master relay, the separate 5 V coil supply with a 30-minute soak.
+7. Housekeeping: the delivery date, clear the alpha token from the Pi's shell history, check CI on GitHub, update WALKTHROUGH and write the demo script, and fix RUNBOOK C7.
+```

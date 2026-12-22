@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to data/ble_nodes.json on the Pi and fill in calibrated values. Only keys present are changed; numbers below are the placeholders.",
+  "_comment": "Copy to data/ble_nodes.json on the Pi and fill in calibrated values. Only keys present are changed; numbers below are the placeholders. Each soil sensor has its own entry. No 'nodes' block needed: the defaults are esp32-1 = soil SM1A, SM1B, SM2A, SM2B (GPIO 32, 33, 34, 35) and esp32-3 = tanks water, fert; esp32-2 is retired. A 'nodes' block, if given, replaces all nodes.",
   "soil": {
     "SM1A": {"dry_adc": 2900, "wet_adc": 1300},
     "SM1B": {"dry_adc": 2900, "wet_adc": 1300},

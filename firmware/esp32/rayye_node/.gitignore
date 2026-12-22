@@ -1,0 +1,6 @@
+# Wi-Fi name/password and OTA password of the node - never commit (template: secrets.example.h)
+secrets.h
+# Compiled images contain the same values in plain text
+build/
+*.bin
+*.elf

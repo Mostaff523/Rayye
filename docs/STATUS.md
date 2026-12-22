@@ -1,8 +1,34 @@
 # Rayye – Status
 
-_Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, relay coils, no loads, simulated sensors and MV1):** Mega flashed with firmware 0.3.0 and linked to the Pi (`FW=0.3.0 PROTO=2`); `rayye-edge` runs as a systemd service (stop path and SIGKILL restart checked, the Mega's link-watchdog LED goes fast); the Pi heartbeats ONLINE to alpha through `rayye-alpha-tunnel` and applied the cloud thresholds; relay coils click (reported by Mostafa). Details and gaps: "Pi bring-up 2026-12-12". Verified 2026-12-06: backend alpha.6 deployed to alpha (`/health` 0.4.0-alpha.6; the alerts and thresholds routes answered with a real Firebase ID token); the new app (fresh login, dashboard, Refill / Stop refill, manual control, alerts Clear, thresholds) tried on a real phone against alpha.6, reported OK by Mostafa (no per-step figures recorded). Everything else in the repo is offline-tested. Not done yet: Rayye ESP32 sketch on a board, real sensors, real MV1, loads on the relays, any water, production deploy. The 2026-12-12 Pi session changed no repo files; backend alpha.7 and the App Advice card (both 2026-12-11) are committed and pushed (not deployed / not tried on a phone)._
+_Last updated: 2026-12-22 (see "Hardware 2026-12-22" first bullet below; see "Go-live 2026-12-21" below; the rest of this paragraph is the 2026-12-12 state). **Verified 2026-12-12 on real hardware (Pi + Mega, relay coils, no loads, simulated sensors and MV1):** Mega flashed with firmware 0.3.0 and linked to the Pi (`FW=0.3.0 PROTO=2`); `rayye-edge` runs as a systemd service (stop path and SIGKILL restart checked, the Mega's link-watchdog LED goes fast); the Pi heartbeats ONLINE to alpha through `rayye-alpha-tunnel` and applied the cloud thresholds; relay coils click (reported by Mostafa). Details and gaps: "Pi bring-up 2026-12-12". Verified 2026-12-06: backend alpha.6 deployed to alpha (`/health` 0.4.0-alpha.6; the alerts and thresholds routes answered with a real Firebase ID token); the new app (fresh login, dashboard, Refill / Stop refill, manual control, alerts Clear, thresholds) tried on a real phone against alpha.6, reported OK by Mostafa (no per-step figures recorded). Everything else in the repo is offline-tested. Not done yet: Rayye ESP32 sketch on a board, real sensors, real MV1, loads on the relays, any water, production deploy. The 2026-12-12 Pi session changed no repo files; backend alpha.7 and the App Advice card (both 2026-12-11) are committed and pushed (not deployed / not tried on a phone)._
 
 ## Where things stand
+- **ESP32 0.3.0 on hardware (2026-12-22, seen in the planning chat):** tanks node flashed over USB, joined Wi-Fi and opened its OTA window while readings continued (water 220-259 mm, fert 65535). Soil node: an OTA upload reached 100 % (helper output). NOT reported: soil readings after the upload, the advert-gap figure for either node, a tanks OTA upload, the Pi receiving the 4-channel packet. This replaces "compiled only" in the OTA entry below.
+- **Hardware 2026-12-22 (Mega on the Pi, reported by Mostafa in the planning chat; no loads, pumps unpowered, no water):**
+  - Mega reflashed from the laptop (COM3, firmware 0.3.0; avrdude from the Pi timed out). Relay power was fixed (5 V measured); the first `SET SV1 1` got `NAK BADARGS`, cause not established, but commands worked afterwards.
+  - **Channel mapping (clicks, valves identified):** SV1 D22 = CH5 water tank, SV2 D23 = CH6 fertigation tank, SV3 D24 = CH4 zone 1, SV4 D25 = CH2 zone 2, P1 D26 = CH1, P2 D27 = the 1-ch relay. See HARDWARE.md.
+  - **Phone app (edge running with the Mega, `--bench --no-refill --sensors ble --ble tanks`):** manual SV1-SV4 and P2 on/off worked, a zone run with P1 worked, Stop all worked (reported "yes to all"; times, relay-by-relay clicks and the 3 s lead were not measured).
+  - **Decision (Mostafa): no master relay.** The 1-ch relay is the P2 relay.
+  - **Open, found today:** the Pi reports undervoltage (`get_throttled=0x50000`) and the Mega's USB link dropped several times when relays switched (`Errno 5`, `can't set config`). **Not fixed.** The relay drop test (`pause` -> `EVT WATCHDOG ALLOFF`) was not finished because of it. Pi shut down afterwards until the ESPs and sensors are connected.
+- **Go-live 2026-12-21 (evening; commands and outputs seen in the planning chat, phone test reported by Mostafa):**
+  - **Backend alpha.7 built and deployed.** Image `rayye-api:0.4.0-alpha.7` built from `git archive HEAD` after pytest 135/135 and a clean `git status --short` (reported). **Alpha:** swapped from alpha.6 after a DB backup (`backup-before-alpha7.db`, 1.8 MB);
+    `/health` = `0.4.0-alpha.7`, log clean, the 4 KB tables exist and are empty (0 rows), `GET /zones/1/recommendation` answers 200 (`advisory_only` true, `validated_data_available` false, `recommended` null). Rollback container `rayye-alpha-alpha6` is still on the VM.
+    The final "thresholds and commands unchanged" re-check was not reported.
+  - **Production (`rayye-api`) now runs 0.4.0-alpha.7** (was `rayye-backend:0.3.2`; bind mount `/srv/rayye-data`:/data, `RAYYE_DB=/data/rayye.db`, 127.0.0.1:8000, owner 10001 = the container user). DB backed up first (`backup-before-0.4.db`);
+    Firebase project id + UID allowlist copied from alpha's env file; `RAYYE_DEPLOYMENT_TARGET=azure`. `/health` = 0.4.0-alpha.7 locally and at `https://rayye-api.italynorth.cloudapp.azure.com`. `rayyeport` registered (201). Old container kept as `rayye-api-0.3.2`.
+    Incident: the rollback command was run by mistake right after a good deploy (production was back on 0.3.2 for about 2 minutes); 0.4 was put back and `/health` re-checked (local + public). No data change.
+  - **Pi on production:** per-device token issued on production and installed as `~/rayye/.device_token` (copies on the VM deleted per the guide; the laptop copy delete was not confirmed). New edge code copied to the Pi (README step 1: includes the 3 s lead and the `RAYYE_ARGS` quoting fix); `edge.service.env` now `RAYYE_CLOUD=production` + `RAYYE_PROD_URL`, still `RAYYE_ARGS="--bench --no-refill"`, MV1 simulated, sensors simulated.
+    Journal: `token file: .device_token`, `Cloud heartbeat: ONLINE` every 30 s for 5+ minutes, no 401/403; stored cloud config (Z1/Z2 30/55) loaded. `check_main` / `check_service` on the Pi were not reported.
+  - **The Mega was NOT connected to the Pi** (journal: `Mega connect failed ... [Errno 2]`, `LINK DOWN`), so the 3 s lead bench test, relay mapping and everything hardware is still open.
+  - **Release APK built** (`flutter build apk --release --dart-define=RAYYE_BACKEND=api`, 50.8 MB, 493 s) and installed on the phone. **Phone test on mobile data (no laptop tunnel, no adb reverse), reported by Mostafa, no per-step details:** dashboard showed Online; manual control returned "Mega link down" (expected: no Mega); the other screens opened without errors.
+    Not tested: login from scratch, alerts and thresholds actions, a run that actually switches a relay.
+  - While sensors are simulated the Pi uploads fake readings to production too (zones about 27 % / 38 %, tanks 60 % / 80 %).
+  - **Tanks node on real hardware (2026-12-21 21:40-21:55, seen in the planning chat; the first real sensor data on the Pi):** the tanks ESP32 (COM4, build flag `-DRAYYE_NODE=3`) was flashed with the new firmware (1,089,504 B written, hash verified); serial showed `esp32-3 fw 0.2.0 role TANKS`, `advert 27 of 31 bytes`, water a = 282 / 273 / 273 mm, fert b = 65535 (invalid: the fert sensor is not connected yet).
+    A bleak scan on the Pi showed `esp32-3 fmt 1 role 2 node 3 seq 86 ch [273, 65535] rssi -65`. The Pi edge was switched to `RAYYE_ARGS="--bench --no-refill --sensors ble --ble tanks"` (soil stays simulated): journal `sensors: BLE tanks (rest simulated x30)`, status line `tanks water 93%` (273 mm with the placeholder calibration), later `100%` after the sensor was moved closer; the phone showed the reading (reported by Mostafa, no value recorded).
+    One dashboard "Offline" appeared right after the edge restart (about 37 s heartbeat gap) and cleared on an app refresh; the Pi heartbeats were ONLINE throughout.
+    **Not done:** tank calibration (still the placeholders empty 600 / full 250 mm), the fert sensor, the 4-sensor soil node (not flashed), copying the new edge code (4-channel decoder) to the Pi (the Pi still runs the 20:3x copy, which handles the tanks node only).
+  - **Tank geometry finding (2026-12-21):** the water tank is about 32 cm deep and the ultrasonic sits directly on top. The sensor treats anything under 200 mm as invalid (blind zone), so only the bottom ~10-12 cm of the tank is readable; a "full" tank would read invalid and then count as empty (blocks P1). Fix agreed in principle, not done: raise both sensors about 25 cm above the tank top (a bracket, wide opening), then expect empty about 570 mm and full about 280 mm, take the real values from the scan, and write them to the Pi's `data/ble_nodes.json` (`{"tanks": {"water": {"empty_mm": .., "full_mm": ..}, "fert": {...}}}`, loaded automatically). Mostafa's ruler points (0 % = 32 cm, 20 % = 21 cm, 100 % = 6 cm) were not on one line and are not used.
+  - **Sensors (reported by Mostafa 2026-12-21, no numbers):** the BLE tests passed. **Final layout: 2 ESP32 boards - one for both tank ultrasonics, one for ALL soil sensors** (the old esp-1 / esp-2 per-zone design and the GPIO 36 note above are superseded). Pin plan given: soil signals on GPIO 32, 33, 34, 35 (36 and 39 spare), all ADC1, sensors on 3V3, shared GND, separate 1 A 5 V supply. Code changed 2026-12-21 (see "ESP32 nodes", 4-channel soil node; offline-tested only); the Pi's `data/ble_nodes.json` is not changed yet.
 - **Hardware:** all components in hand; hands-on build almost finished.
 - **Pi bring-up 2026-12-12 (Pi + real Mega, loads disconnected, simulated sensors and MV1; no repo files changed, nothing committed):**
   - **Done and seen:** `edge/deploy/README.md` steps 1-11 and 9-10 re-run. The Mega had **no Rayye firmware** (garbled stream at 115200); flashed `firmware/mega/rayye_mega`
@@ -46,7 +72,7 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
   Legacy `edge/sync.py` (`/setup`, `/zones`, `/devices`) is not used by edge.main or the service (only the manual
   `tests/check_sync.py`); it and `tests/check_api.py` would get 401 with a per-device token. **App follow-ups:**
   alerts screen + thresholds screen against these routes: done 2026-12-06 (see App).
-- **Backend 0.4.0-alpha.7 (2026-12-11, committed and pushed per `git status` 2026-12-12, NOT deployed; alpha stays on alpha.6):** advisory recommendation
+- **Backend 0.4.0-alpha.7 (2026-12-11, committed and pushed; DEPLOYED to alpha and production 2026-12-21, see Go-live 2026-12-21):** advisory recommendation
   framework, read-only. Knowledge-base tables `kb_plant_stages`, `kb_fertigation`, `kb_soils`, `kb_sensor_calibrations` (additive,
   nothing seeded; every row has source / source_url / validated_by / validated_at / status, only `validated` rows are used),
   filled only by `backend/tools/import_knowledge_base.py` (CSV/JSON, all-or-nothing, unit checks, no source = rejected, templates
@@ -218,12 +244,33 @@ _Last updated: 2026-12-12. **Verified 2026-12-12 on real hardware (Pi + Mega, re
   `tools/bench_test.py` **34/34 pass**. Timed checks: `ALLOFF` → pump off +14 ms, valves + master off +1045 ms,
   `SET P1 1` during stop = `NAK BUSY`; link watchdog trips ~3.0 s after the last command, pump off +10 ms
   after `EVT WATCHDOG ALLOFF`, valves + master +1042 ms, `TRIPS=1`.
-- **ESP32 nodes (2026-12-01/02):** sketch `firmware/esp32/rayye_node` (fw 0.1.0), one sketch for all boards: build flags
+- **ESP32 OTA updates, fw 0.3.0 (2026-12-22, firmware chat, uncommitted; COMPILED ONLY, NOT TESTED ON HARDWARE - nothing flashed):** both roles. After each boot Wi-Fi is on
+  for 45 s (`OTA_WINDOW_MS`) with ArduinoOTA as `rayye-esp32-<N>`, then BLE-only; OTA runs in its own lower-priority task so sampling and adverts continue. BLE format and payloads unchanged.
+  Credentials in gitignored `rayye_node/secrets.h` (template `secrets.example.h`; missing = build error). Upload helper `firmware/esp32/tools/ota_upload.py`. Steps: HARDWARE.md "Firmware build and OTA update".
+  - **Size (arduino-cli 1.6.0, core 4.0.0, `PartitionScheme=min_spiffs`):** SOIL 1,757,308 B, TANKS 1,751,932 B of a 1,966,080 B slot (89 %); does not fit the default 1,310,720 B. **First flash of each board by USB with min_spiffs.**
+  - **Tests:** helper against a fake node on localhost only (upload, wrong password, wrong-node image). check_main 51/51, check_cloud 31/31, check_service 8/8. **check_ble stops at test 3 (exit 1):** it pins
+    `FW_VERSION "0.2.0"` (`edge/tests/check_ble.py`, outside this chat's files); with that string changed to 0.3.0 in memory: 20/20 (g++ host build of `buildPayload` still skipped, no g++).
+  - **NOT verified:** the longest advert gap in the window (target < 15 s; by design about 2 s; the node prints the measured value when the window closes), free heap with Wi-Fi + BLE, any real upload.
+- **ESP32 4-sensor soil node (2026-12-21, edge/firmware chat, uncommitted, OFFLINE-TESTED ONLY - nothing flashed, no packet received):**
+  fw **0.2.0**. Final layout (Mostafa): **esp32-1 = all 4 soil sensors** GPIO 32 = SM1A, 33 = SM1B (zone 1), 34 = SM2A, 35 = SM2B (zone 2), ADC_11db each,
+  same 16-sample average and 50-4050 valid range, 3V3 sensor supply; **esp32-3 = tanks, unchanged** (format 1, same pins, same packets); **esp32-2 retired**
+  (the sketch refuses `-DRAYYE_NODE=2`, it is no longer a default node on the Pi, its adverts are ignored as an unknown node). The role now follows the node number
+  (1 = soil, 3 = tanks), so the build flag is just `-DRAYYE_NODE=1|3`. Soil advert = **format 2**: 15-byte payload (uint32 seq + 4 x uint16, 0xFFFF per bad sensor);
+  whole advert 3 + 19 + 9 = **31 bytes exactly** (static_assert in the sketch + `check_ble`; name kept). Pi: `ble_protocol` decodes formats 1 and 2 and rejects unknown
+  formats / wrong lengths; `ble_config` default nodes `esp32-1` soil (SM1A, SM1B, SM2A, SM2B) + `esp32-3` tanks, `validate()` wants 4 channels for soil, 2 for tanks,
+  and no channel on two nodes; `NodeCache` drops a packet whose channel count does not match the node (e.g. a soil board still on 0.1.0). Freshness stays per sensor
+  (60 s); zone value = mean of the zone's own sensors that report (edge/main.py unchanged); a silent soil board now stops BOTH zones' soil (safe: "not reporting").
+  Calibration: one entry per sensor in `data/ble_nodes.json` (placeholders dry 2900 / wet 1300). **Tests:** check_ble 20/20 (new: 4-channel round trip, one invalid of four,
+  old format-1 tanks packet, esp32-2 ignored, unknown format rejected, 4-channel config validation, 31-byte size, one-sensor-invalid run), check_main 51/51,
+  check_cloud 31/31, check_service 8/8. The g++ host build of `buildPayload` was **skipped** (no host g++ on the laptop). **arduino-cli 1.6.0, core 4.0.0:** SOIL
+  (`-DRAYYE_NODE=1`) 1,094,541 B (83 %), TANKS (`-DRAYYE_NODE=3`) 1,089,345 B (83 %), no sketch warnings; `-DRAYYE_NODE=2` fails with the "retired" error.
+  Open: cloud soil records still carry `node_id` `esp32-<zone>` (zone 2 rows say `esp32-2`; edge/main.py `_queue_cloud_records`, a label only, kept so the cloud history keys do not change).
+- **ESP32 nodes (2026-12-01/02; superseded by the 2026-12-21 entry above for the soil board):** sketch `firmware/esp32/rayye_node` (fw 0.1.0), one sketch for all boards: build flags
   `RAYYE_ROLE=ROLE_SOIL|ROLE_TANKS`, `RAYYE_NODE=1..3` (esp32-1 Zone 1, esp32-2 Zone 2, esp32-3 tanks; ESP-4 spare = flash
   as the node it replaces). Broadcast-only BLE advert every 2 s (company id 0xFFFF): format, role, node, uint32 seq,
   2 raw channels (soil ADC / tank distance mm, 0xFFFF = invalid). Calibration stays on the Pi. **Compiles with arduino-cli
   on esp32 core 4.0.0** (data dir `D:\arduino15`; ported to the core 4.0 BLE API, needs core >= 4.0): SOIL 1,094,397 B /
-  TANKS 1,089,257 B flash (83 %), no sketch warnings. **Soil sensor A moved to GPIO 36 (VP) on 2026-12-21** (B stays on GPIO 33; `SOIL_PIN_A` in config.h, HARDWARE.md updated; not compiled since the change). The Rayye sketch itself is still not flashed. Build: `arduino-cli compile --fqbn esp32:esp32:esp32
+  TANKS 1,089,257 B flash (83 %), no sketch warnings. (The GPIO 36 / 33 per-board soil pins are superseded by the 2026-12-21 4-sensor node.) The Rayye sketch itself is still not flashed. Build: `arduino-cli compile --fqbn esp32:esp32:esp32
   --build-property "compiler.cpp.extra_flags=-DRAYYE_ROLE=ROLE_SOIL -DRAYYE_NODE=1" firmware/esp32/rayye_node`.
   **ESP32 / BLE bench tests 2026-12-17..21 (hardware chat; sketches in `firmware/esp32/ble_test`, `ultrasonic_test`, `soil_test`, `soil_ble_test`, test node 9):**
   - **Seen:** a BLE test sketch compiled with arduino-cli (core 4.0.0) and flashed to a board on COM4; its serial output showed `sent seq=0..6` (screenshot). `soil_ble_test` compiled (1,094,521 B, 83 %); the outcome of its upload was not reported.
@@ -286,7 +333,7 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 7. **Safety tests:** Pi silent -> Mega all OFF; low reservoir; stale sensor.
 8. **Install** on the bed (or bench rig), then a 48-72 h soak.
 9. **Production:** RUNBOOK section C, register `rayyeport`, per-device tokens, edge production path (`.device_token` + `RAYYE_PROD_URL`).
-10. **App without the 8001 tunnel (live demo setup):** deploy alpha.7 to alpha, then production (RUNBOOK section C with the alpha.7 image), register `rayyeport`, issue its token, set the Pi to
+10. **App without the 8001 tunnel (live demo setup) - DONE 2026-12-21 (see Go-live 2026-12-21; login from scratch and a real relay run still untested):** deploy alpha.7 to alpha, then production (RUNBOOK section C with the alpha.7 image), register `rayyeport`, issue its token, set the Pi to
     `RAYYE_CLOUD=production` with `RAYYE_PROD_URL`, and build the app with `flutter build apk --dart-define=RAYYE_BACKEND=api` (default URL is the production https one; `RAYYE_BACKEND` defaults to `sim`).
     Until then the phone needs the laptop tunnel and `adb reverse tcp:8001 tcp:8001` (adb: `D:\AndroidSDK\platform-tools\adb.exe`), and `adb reverse` is lost whenever the USB link blinks.
 11. **Docs and checks:** ~~fix the quoting of `RAYYE_ARGS`~~ (done in the repo 2026-12-18; copy `edge/deploy` to the Pi with the next update); update `docs/WALKTHROUGH.md` (manual control, thresholds, per-device tokens, Tuya driver), write the demo script, confirm CI is green on the Actions tab, housekeeping (old worktrees, private repo, Supabase).
@@ -304,7 +351,7 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 - Flow meter YF-S201C: bucket-test calibration of pulses per litre (450 used until then).
 - Valve and pump voltages/currents (relay contact rating, supply sizing).
 - Mega pin for SV1–SV4, pump 1–2, flow meter: wired 2026-12-12 as reported, per the HARDWARE.md table (D22-D27, master D28, flow D2); confirm they match line by line. MV1 is not on the Mega.
-- **Master relay and E-stop:** the master relay is not fitted (polarity untested); decide whether to add it and how the actuator supply can be cut by hand before any water.
+- **E-stop / hand switch:** no master relay (decided 2026-12-22); decide how the actuator supply can be cut by hand before any water.
 - MV1: paired in the Tuya app. Real tinytuya driver written 2026-12-06 (fake-tested only): on the Pi run the
   tinytuya wizard / `tinytuya scan` (devices.json stays on the Pi), then a hand test with `--mv1 tuya` (check data point 1
   opens/closes the valve and how long it takes; adjust `RAYYE_MV1_DPS` if not). Decide if a relay ball valve fallback is
@@ -312,7 +359,7 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 - **Delivery date** (20 Dec assumed): ask the funder for a firm date; they attend the delivery.
 - **Cloud threshold behaviour mid-run:** a changed threshold applies at once, also to an automatic run in progress; only the 600 s max run time caps a run if `high` is
   set very high. Confirm this is wanted before the first real watering.
-- Soil sensor model (2 per zone, 2 ESP32 nodes – confirmed) and calibration: dry/wet raw ADC per sensor
+- Soil sensor model (2 per zone, all 4 on ONE ESP32 esp32-1 since 2026-12-21) and calibration: dry/wet raw ADC per sensor
   (SM1A–SM2B) and empty/full distance (mm) per tank – put them in `data/ble_nodes.json` on the Pi
   (placeholders: dry 2900 / wet 1300, empty 600 / full 250 mm).
 - Ultrasonic tank sensor model (JSN-SR04T-style assumed: 5 V, ~200 mm blind zone, 3.3 V trigger OK?).
@@ -330,6 +377,6 @@ systemd unit written, app screens, MV1 driver (fake-tested), cloud thresholds (o
 - Pi shell history may still contain the alpha token – clear it.
 - 2026-12-12: the Mega's USB link to the Pi dropped once (`-71` errors, then silent); cause unknown. `RAYYE_ARGS` with spaces must be in double quotes (README/env example fixed 2026-12-18).
 - 2026-12-12: with simulated sensors the Pi uploads fake readings to alpha; ignore them (or clear them) before judging real data or the Advice card.
-- `rayyeport` is not yet registered on production; do that before the new heartbeat targets it.
+- `rayyeport` was registered on production on 2026-12-21 (see Go-live 2026-12-21). RUNBOOK C7 still says the edge refuses production: out of date, the `.device_token` + `RAYYE_PROD_URL` path works (heartbeat ONLINE).
 - Pi `.env` points at production; alpha runs use command-line overrides only (the systemd launcher refuses
   `RAYYE_CLOUD=production` unless `.device_token` + `RAYYE_PROD_URL` are set, and never sends the shared token there).

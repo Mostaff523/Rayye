@@ -41,6 +41,14 @@
   Line-based `<CMD> <id> [args]` → `ACK <id> …` / `NAK <id> <reason>`, plus `EVT` lines;
   the Pi sends something every 1 s or the Mega switches everything OFF after 3 s.
   Every Mega shutdown (ALLOFF, watchdog, max-ON) stops the pumps first and closes the valves 1 s later.
+- **ESP32 → Pi (BLE advert, firmware 0.2.0, 2026-12-21):** broadcast only, no connection; manufacturer data, company id 0xFFFF,
+  new reading set every 2 s. Payload (little-endian): format, role (1 soil / 2 tanks), node N (`esp32-<N>`), uint32 sequence, then
+  one uint16 per channel; 0xFFFF = that channel invalid. **Format 1** (11 bytes, tanks `esp32-3`): water mm, fert mm (unchanged).
+  **Format 2** (15 bytes, soil `esp32-1`): raw ADC SM1A, SM1B, SM2A, SM2B (GPIO 32, 33, 34, 35). Whole advert = flags 3 + manufacturer
+  data 4 + payload + name `esp32-N` 9 = 31 bytes for soil (the legacy limit, exactly), 27 for tanks. The Pi (`edge/edge/ble_protocol.py`)
+  drops unknown formats, a length that does not match the format and unknown roles; `ble_sensors.NodeCache` drops unknown nodes
+  (incl. the retired `esp32-2`), a wrong role and a channel count that does not match the node's config. Calibration, freshness
+  (60 s per sensor) and every decision stay on the Pi; zone moisture = mean of that zone's own sensors that report.
 - **Pi ↔ Cloud:** heartbeat, telemetry batches, `GET` command queue, `POST` command ACK.
 
 ## Cloud API v0.4 (contract, 2026-12-01)
