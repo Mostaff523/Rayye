@@ -130,5 +130,7 @@
 #define TANK_ECHO_TIMEOUT_US 30000UL   // ~5 m round trip; no echo -> invalid
 #define TANK_PINGS      5         // median of N pings per reading
 #define TANK_PING_GAP_MS 60       // let echoes die out between pings
-#define TANK_MIN_MM     200       // closer than the blind zone = not trusted -> invalid
+#ifndef TANK_MIN_MM     // may be lowered with -DTANK_MIN_MM=0 for a bench measurement only
+#define TANK_MIN_MM     40        // closer = invalid; 40 since 2026-12-23 (sensor read 5 cm in a hand test)
+#endif
 #define TANK_MAX_MM     4500
