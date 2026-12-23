@@ -2,7 +2,7 @@
 
     CommandPoller     GET  /devices/{id}/commands          every 5 s
                       POST /devices/{id}/commands/{cid}/ack
-    TelemetryUploader POST /devices/{id}/telemetry/batch   every ~10 s
+    TelemetryUploader POST /devices/{id}/telemetry/batch   every ~5 s
     ConfigPoller      GET  /devices/{id}/config            at start, then every 60 s
 
 Both run on their own threads (start_cloud_threads): a slow HTTP call must never delay the
@@ -256,7 +256,7 @@ class TelemetryUploader:
         return 0
 
 
-def start_cloud_threads(controller, client=None, command_interval=5.0, upload_interval=10.0,
+def start_cloud_threads(controller, client=None, command_interval=5.0, upload_interval=5.0,
                         config_interval=60.0):
     """Start the command poller, telemetry uploader and config poller threads (they stop with
     controller.stop()). The config is read once at start, then every config_interval s."""

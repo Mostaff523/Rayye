@@ -117,7 +117,7 @@ class Settings:
     mismatch_retry_s: float = 60.0
     reboot_limit: int = 3          # Mega reboots within reboot_window_s -> lockout
     reboot_window_s: float = 600.0
-    telemetry_s: float = 30.0
+    telemetry_s: float = 5.0
     tick_s: float = 0.2
     print_s: float = 2.0
     zones: tuple = field(default=ZONES)
@@ -1277,7 +1277,7 @@ def main(argv=None):
         _start_heartbeat_thread(controller)
         if Config.API_BASE_URL:
             from edge.cloud import start_cloud_threads
-            start_cloud_threads(controller)      # commands (5 s) + telemetry (10 s) + config (start, 60 s)
+            start_cloud_threads(controller)      # commands (5 s) + telemetry (5 s) + config (start, 60 s)
 
     try:
         controller.run(duration=args.duration, hook=hook)
