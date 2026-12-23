@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:rayye/models/plant_zone.dart';
+import 'package:rayye/screens/dashboard_screen.dart';
 import 'package:rayye/screens/tank_screen.dart';
 import 'package:rayye/services/irrigation/irrigation_service.dart';
 
@@ -11,6 +12,7 @@ class _FakeService extends IrrigationService {
   int stops = 0;
   TankRefillStatus status = TankRefillStatus.idle;
   CommandStatus stop = CommandStatus.idle;
+  double? fert;
 
   void set(TankRefillStatus s) {
     status = s;
@@ -38,9 +40,10 @@ class _FakeService extends IrrigationService {
   @override
   bool get autoMode => false;
   @override
-  SystemStatus get systemStatus => const SystemStatus(
+  SystemStatus get systemStatus => SystemStatus(
       connected: true,
       waterTankLevel: 22,
+      fertTankLevel: fert,
       totalIrrigationsToday: 0,
       waterUsedTodayLiters: 0);
   @override
@@ -86,6 +89,40 @@ void main() {
     await tester.tap(find.byKey(const Key('refill-button')));
     await tester.pump();
     expect(svc.requested, [300]);
+  });
+
+  testWidgets('shows both tanks; no fertigation reading is not 0 %',
+      (tester) async {
+    await show(tester);
+    expect(find.text('Water'), findsOneWidget);
+    expect(find.text('Fertigation'), findsOneWidget);
+    expect(find.text('22%'), findsOneWidget);
+    expect(find.text('No reading'), findsOneWidget);
+    expect(find.text('0%'), findsNothing);
+    expect(find.byKey(const Key('refill-button')), findsOneWidget);
+
+    svc.fert = 55;
+    svc.set(TankRefillStatus.idle);
+    await tester.pump();
+    expect(find.text('55%'), findsOneWidget);
+    expect(find.text('No reading'), findsNothing);
+  });
+
+  testWidgets('dashboard shows both tanks and opens the tank screen',
+      (tester) async {
+    tester.view.physicalSize = const Size(600, 1000); // the header needs room with the test font
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ChangeNotifierProvider<IrrigationService>.value(
+      value: svc,
+      child: const MaterialApp(home: DashboardScreen()),
+    ));
+    expect(find.text('Water'), findsOneWidget);
+    expect(find.text('Fertigation'), findsOneWidget);
+    expect(find.text('No reading'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('open-tank')));
+    await tester.pumpAndSettle();
+    expect(find.byType(TankScreen), findsOneWidget);
   });
 
   const refilling =

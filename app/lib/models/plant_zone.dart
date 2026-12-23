@@ -145,13 +145,16 @@ class PlantZone {
 
 class SystemStatus {
   final bool connected;
-  final double waterTankLevel;
+  /// Tank levels (%); `null` = no reading, or none recent enough.
+  final double? waterTankLevel;
+  final double? fertTankLevel;
   final int totalIrrigationsToday;
   final double waterUsedTodayLiters;
 
   const SystemStatus({
     required this.connected,
     required this.waterTankLevel,
+    this.fertTankLevel,
     required this.totalIrrigationsToday,
     required this.waterUsedTodayLiters,
   });

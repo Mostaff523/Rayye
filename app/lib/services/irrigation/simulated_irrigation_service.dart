@@ -35,6 +35,7 @@ class SimulatedIrrigationService extends IrrigationService {
     _systemStatus = const SystemStatus(
       connected: false,
       waterTankLevel: 0,
+      fertTankLevel: 80, // fixed: the fertigation tank has no refill
       totalIrrigationsToday: 0,
       waterUsedTodayLiters: 0,
     );
@@ -125,10 +126,11 @@ class SimulatedIrrigationService extends IrrigationService {
     final until = _refillUntil;
     if (until == null) return false;
     final s = _systemStatus;
-    final level = (s.waterTankLevel + 3).clamp(0, 90).toDouble();
+    final level = ((s.waterTankLevel ?? 0) + 3).clamp(0, 90).toDouble();
     _systemStatus = SystemStatus(
       connected: s.connected,
       waterTankLevel: level,
+      fertTankLevel: s.fertTankLevel,
       totalIrrigationsToday: s.totalIrrigationsToday,
       waterUsedTodayLiters: s.waterUsedTodayLiters,
     );

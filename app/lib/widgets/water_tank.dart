@@ -1,32 +1,42 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 
+/// A tank gauge. A `null` [level] draws an empty tank saying "No reading".
 class WaterTank extends StatelessWidget {
-  final double level;
+  final double? level;
+  final String label;
   final double height;
   final double width;
   const WaterTank(
-      {Key? key, required this.level, this.height = 80, this.width = 36})
+      {Key? key,
+      required this.level,
+      this.label = 'Tank',
+      this.height = 80,
+      this.width = 36})
       : super(key: key);
 
   @override
   Widget build(BuildContext context) {
-    final color = level > 40
-        ? AppTheme.water
-        : level > 20
-            ? AppTheme.amber
-            : Colors.red;
+    final level = this.level;
+    final color = level == null
+        ? AppTheme.bark
+        : level > 40
+            ? AppTheme.water
+            : level > 20
+                ? AppTheme.amber
+                : Colors.red;
     return Column(children: [
       SizedBox(
           width: width,
           height: height,
           child:
-              CustomPaint(painter: _TankPainter(level: level, color: color))),
+              CustomPaint(
+                  painter: _TankPainter(level: level ?? 0, color: color))),
       const SizedBox(height: 4),
-      Text('${level.toInt()}%',
+      Text(level == null ? 'No reading' : '${level.toInt()}%',
           style: TextStyle(
               fontSize: 11, fontWeight: FontWeight.w600, color: color)),
-      const Text('Tank', style: TextStyle(fontSize: 10, color: AppTheme.bark)),
+      Text(label, style: const TextStyle(fontSize: 10, color: AppTheme.bark)),
     ]);
   }
 }

@@ -17,6 +17,8 @@ class _FakeApi {
   String sv3State = 'off';
   double? sv3At;
   bool sv3Enabled = true;
+  int? fertLevel = 9;
+  int fertAgeS = 10; // age of the fertigation row
   int readUpTo = 0; // alerts with id <= this are read on the server
   int readAllStatus = 200;
   List<Map<String, dynamic>> extraNotifications = [];
@@ -72,8 +74,19 @@ class _FakeApi {
           {'id': 2, 'name': 'Field B', 'moisture': null, 'low': 30},
         ],
         'water_levels': [
-          {'device_id': 'rayyeport', 'sensor_id': 'tank-fert', 'level_pct': 9},
-          {'device_id': 'rayyeport', 'sensor_id': 'tank-water', 'level_pct': 63},
+          if (fertLevel != null)
+            {
+              'device_id': 'rayyeport',
+              'sensor_id': 'tank-fert',
+              'level_pct': fertLevel,
+              'received_at': nowEpoch - fertAgeS
+            },
+          {
+            'device_id': 'rayyeport',
+            'sensor_id': 'tank-water',
+            'level_pct': 63,
+            'received_at': nowEpoch - 10
+          },
         ],
       });
     }
@@ -227,6 +240,7 @@ void main() {
     expect(svc.zones[1].moisture, 0); // no reading yet, nothing to keep
     expect(svc.systemStatus.connected, isTrue);
     expect(svc.systemStatus.waterTankLevel, 63);
+    expect(svc.systemStatus.fertTankLevel, 9); // its own value
     expect(svc.systemStatus.totalIrrigationsToday, 3); // slow cycle on #0
     expect(svc.systemStatus.waterUsedTodayLiters, 12.5);
     expect(svc.zones[0].moistureHistory, [38.0, 40.0]); // oldest first
@@ -235,6 +249,29 @@ void main() {
     expect(svc.actuators[1].isOn, isNull); // never reported
     expect(svc.notifications.single['title'], 'Low water level');
     expect(svc.notifications.single['isWarning'], isTrue);
+  });
+
+  test('no tank-fert row = no reading (null), not 0', () async {
+    api.fertLevel = null;
+    await svc.refresh();
+    expect(svc.systemStatus.waterTankLevel, 63);
+    expect(svc.systemStatus.fertTankLevel, isNull);
+  });
+
+  test('a tank row older than 5 minutes = no reading', () async {
+    api.fertAgeS = 301;
+    await svc.refresh();
+    expect(svc.systemStatus.fertTankLevel, isNull);
+    expect(svc.systemStatus.waterTankLevel, 63);
+  });
+
+  test('tank levels expire while the cloud is unreachable', () async {
+    await svc.refresh();
+    api.now = api.now.add(const Duration(minutes: 4));
+    expect(svc.systemStatus.waterTankLevel, 63);
+    api.now = api.now.add(const Duration(minutes: 2));
+    expect(svc.systemStatus.waterTankLevel, isNull);
+    expect(svc.systemStatus.fertTankLevel, isNull);
   });
 
   test('Pi counts as offline when its heartbeat is old', () async {

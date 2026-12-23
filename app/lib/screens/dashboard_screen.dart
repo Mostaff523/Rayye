@@ -110,15 +110,30 @@ class DashboardScreen extends StatelessWidget {
               Expanded(
                   child: _StatCard('🪣', 'Water Used',
                       '${status.waterUsedTodayLiters}L', AppTheme.leaf)),
-              const SizedBox(width: 10),
-              GestureDetector(
-                key: const Key('open-tank'),
-                onTap: () => Navigator.push(context,
-                    MaterialPageRoute(builder: (_) => const TankScreen())),
-                child: WaterTank(
-                    level: status.waterTankLevel, height: 70, width: 28),
-              ),
             ]),
+
+            // ── Tanks ────────────────────────────────────────────────────
+            const SizedBox(height: 14),
+            GestureDetector(
+              key: const Key('open-tank'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const TankScreen())),
+              child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    WaterTank(
+                        label: 'Water',
+                        level: status.waterTankLevel,
+                        height: 70,
+                        width: 28),
+                    WaterTank(
+                        label: 'Fertigation',
+                        level: status.fertTankLevel,
+                        height: 70,
+                        width: 28),
+                  ]),
+            ),
 
             const SizedBox(height: 16),
 

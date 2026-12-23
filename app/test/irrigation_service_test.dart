@@ -31,6 +31,7 @@ void main() {
     expect(svc.zones, isEmpty);
     expect(svc.autoMode, isTrue);
     expect(svc.systemStatus.connected, isFalse);
+    expect(svc.systemStatus.fertTankLevel, 80);
   });
 
   test('add, update and remove a zone notifies listeners', () {

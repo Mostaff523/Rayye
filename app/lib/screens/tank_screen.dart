@@ -6,7 +6,8 @@ import '../theme/app_theme.dart';
 import '../widgets/status_banner.dart';
 import '../widgets/water_tank.dart';
 
-/// Water tank: level and a manual refill (P2, the well pump).
+/// Water and fertigation tank levels, and a manual refill of the water tank
+/// (P2, the well pump). The fertigation tank has no refill.
 ///
 /// "Refill tank" sends `refill_tank` with the chosen duration (capped at
 /// [IrrigationService.maxRefillSeconds]). The Pi decides: "Refilling…" means
@@ -30,20 +31,39 @@ class _TankScreenState extends State<TankScreen> {
   @override
   Widget build(BuildContext context) {
     final svc = context.watch<IrrigationService>();
-    final level = svc.systemStatus.waterTankLevel;
+    final status = svc.systemStatus;
     final refill = svc.refillStatus;
     final stop = svc.stopStatus;
 
     return Scaffold(
       backgroundColor: AppTheme.sand,
       appBar: AppBar(
-        title: const Text('Water tank'),
+        title: const Text('Tanks'),
         backgroundColor: AppTheme.moss,
         foregroundColor: Colors.white,
       ),
       body: ListView(padding: const EdgeInsets.all(20), children: [
-        Center(child: WaterTank(level: level, height: 160, width: 70)),
+        Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+          WaterTank(
+              key: const Key('tank-water'),
+              label: 'Water',
+              level: status.waterTankLevel,
+              height: 160,
+              width: 70),
+          WaterTank(
+              key: const Key('tank-fert'),
+              label: 'Fertigation',
+              level: status.fertTankLevel,
+              height: 160,
+              width: 70),
+        ]),
         const SizedBox(height: 24),
+        const Text('Water tank refill',
+            style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.soil)),
+        const SizedBox(height: 12),
         if (refill.label != null)
           StatusBanner(
               key: const Key('refill-status'),

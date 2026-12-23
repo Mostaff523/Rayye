@@ -85,6 +85,10 @@ class ApiIrrigationService extends IrrigationService {
   /// The Pi counts as connected if its last heartbeat is this recent.
   static const Duration piOnlineWithin = Duration(seconds: 90);
 
+  /// A tank level older than this is shown as "No reading" (the Pi stops
+  /// sending a tank whose sensor gives no valid value).
+  static const Duration tankStaleAfter = Duration(minutes: 5);
+
   /// How often (in refresh cycles) the slower data is fetched.
   static const int _slowEvery = 6;
 
@@ -103,7 +107,7 @@ class ApiIrrigationService extends IrrigationService {
   // ── Data shown by the screens ────────────────────────────────────────────
   SystemStatus _status = const SystemStatus(
     connected: false,
-    waterTankLevel: 0,
+    waterTankLevel: null,
     totalIrrigationsToday: 0,
     waterUsedTodayLiters: 0,
   );
@@ -161,7 +165,21 @@ class ApiIrrigationService extends IrrigationService {
   @override
   bool get autoMode => _autoMode;
   @override
-  SystemStatus get systemStatus => _status;
+  SystemStatus get systemStatus => SystemStatus(
+        connected: _status.connected,
+        // Aged on every read, so it also expires while the cloud is unreachable.
+        waterTankLevel: _freshLevel(_water),
+        fertTankLevel: _freshLevel(_fert),
+        totalIrrigationsToday: _status.totalIrrigationsToday,
+        waterUsedTodayLiters: _status.waterUsedTodayLiters,
+      );
+
+  /// Latest tank rows from `/dashboard`: level and when it was measured.
+  ({double pct, DateTime at})? _water;
+  ({double pct, DateTime at})? _fert;
+
+  double? _freshLevel(({double pct, DateTime at})? r) =>
+      r == null || _clock().difference(r.at) > tankStaleAfter ? null : r.pct;
   @override
   List<PlantZone> get zones => List.unmodifiable(_zones);
   @override
@@ -296,7 +314,7 @@ class ApiIrrigationService extends IrrigationService {
           as Map<String, dynamic>;
       _status = SystemStatus(
         connected: _status.connected,
-        waterTankLevel: _status.waterTankLevel,
+        waterTankLevel: null, // see systemStatus
         totalIrrigationsToday: (summary['watering_sessions'] as num).toInt(),
         waterUsedTodayLiters: (summary['estimated_liters'] as num).toDouble(),
       );
@@ -328,24 +346,24 @@ class ApiIrrigationService extends IrrigationService {
 
   SystemStatus _withConnected(bool connected) => SystemStatus(
         connected: connected,
-        waterTankLevel: _status.waterTankLevel,
+        waterTankLevel: null, // see systemStatus
         totalIrrigationsToday: _status.totalIrrigationsToday,
         waterUsedTodayLiters: _status.waterUsedTodayLiters,
       );
 
   void _applyDashboard(Map<String, dynamic> d) {
-    double tank = _status.waterTankLevel;
+    ({double pct, DateTime at})? water;
+    ({double pct, DateTime at})? fert;
     for (final l in (d['water_levels'] as List? ?? const [])) {
-      if (l is Map && l['sensor_id'] == 'tank-water' && l['level_pct'] is num) {
-        tank = (l['level_pct'] as num).toDouble();
-      }
+      if (l is! Map || l['level_pct'] is! num) continue;
+      final at = _fromEpoch(l['received_at']);
+      if (at == null) continue; // unknown age
+      final row = (pct: (l['level_pct'] as num).toDouble(), at: at);
+      if (l['sensor_id'] == 'tank-water') water = row;
+      if (l['sensor_id'] == 'tank-fert') fert = row;
     }
-    _status = SystemStatus(
-      connected: _status.connected,
-      waterTankLevel: tank,
-      totalIrrigationsToday: _status.totalIrrigationsToday,
-      waterUsedTodayLiters: _status.waterUsedTodayLiters,
-    );
+    _water = water;
+    _fert = fert;
 
     final previous = {for (final z in _zones) z.id: z};
     final rows = (d['zones'] as List? ?? const []).cast<Map>();
