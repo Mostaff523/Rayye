@@ -6,6 +6,9 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-23 | Rayye_project_record_2026-12-23.pdf | Project record adds the 00:52 commit and the app fertigation-tank / stale-reading session, plus the backend low-water finding | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-23 | Rayye_test_record_2026-12-23.pdf | Test record adds the five new app tests (total 499) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-23 | Rayye_session_reports_2026-12-23.md | App session report (fertigation tank, 5-minute stale rule) | – |
 | 2026-12-22 | Rayye_project_record_2026-12-22.pdf | Project record adds go-live (21 Dec late evening), ESP32 firmware 0.3.0 OTA, and the 22 Dec evening relay/OTA/undervoltage session | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-22 | Rayye_test_record_2026-12-22.pdf | Test record adds the go-live live checks, the 0.3.0 build/upload-helper checks, and the relay and first-OTA hardware checks | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-22 | Rayye_repo_map_2026-12-22.pdf / .xlsx | Repo map adds ota_window.h, secrets.example.h, .gitignore and tools/ota_upload.py; firmware 0.3.0 | – |
@@ -70,3 +73,4 @@ Notes: the .docx and .pdf exports are snapshots of the live docs on their date. 
 | 2026-12-21 late evening | Go-live recorded: alpha.7 on alpha and production, Pi on production with its device token, release APK on the phone, tanks ESP32 read by the Pi over BLE, tank blind-zone finding. Test total unchanged (494); same-day PDFs refreshed. |
 | 2026-12-22 | ESP32 firmware 0.3.0 (OTA window, secrets.h, upload helper, min_spiffs) recorded; check_ble bug still unfixed (20/20 with the fix, adverts unchanged); test total 494; 22 Dec PDFs and repo map. |
 | 2026-12-22 evening | Relays driven from the phone (map confirmed), no master relay (Mostafa), first real OTA upload, Pi undervoltage (fix not retested); check_ble line 141 still unfixed; test total 494; 22 Dec PDFs refreshed. |
+| 2026-12-23 | 00:52 commit recorded (soil node, go-live, OTA, relays, check_ble fix); app session (fert tank, 'No reading' after 5 min) recorded; test total 499; backend low-water check found to ignore which tank and how old. |

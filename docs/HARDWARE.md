@@ -104,7 +104,7 @@ One sketch for both boards (`firmware/esp32/rayye_node`, fw 0.3.0 in the repo; f
 | Fert ECHO | GPIO 35 via divider | same 10 k / 20 k divider; input-only pin |
 | Board power | USB 5 V | must also supply the two JSN modules |
 
-Mount each probe at the top of its tank, pointing down, at least 200 mm (blind zone) above the full level.
+Mount each probe at the top of its tank, pointing down. The firmware rejects readings under 40 mm (`TANK_MIN_MM`, was 200; lowered 2026-12-23 after a hand test read 5 cm). Accuracy at close range on real water is **not verified**: a false "far" echo would make a full tank look low, so keep `--no-refill` until it is.
 
 ### Firmware build and OTA update (fw 0.3.0) – **compiled only, not tested on hardware**
 After each boot the node joins Wi-Fi for 45 s (`OTA_WINDOW_MS` in `config.h`) as `rayye-esp32-<N>` and accepts a firmware upload;
