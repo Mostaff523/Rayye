@@ -265,7 +265,7 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
   lockouts with `alert: actuator_failure`. Ids `<edge uuid>-<outbox row id>`. 200 -> rows synced, `rejected` ids settled + logged;
   422 -> batch halved until the bad record is isolated and dropped.
 
-## Weather forecast (agreed 2026-12-24, not built yet)
+## Weather forecast (agreed 2026-12-24, live in backend 0.4.0-alpha.8)
 The backend fetches the forecast from Open-Meteo (no API key; data CC BY 4.0, credit it in the app) for the bed's
 location, Port Said (latitude 31.265, longitude 32.302 unless set otherwise, timezone Africa/Cairo). Information only for
 now: it does **not** change watering.
