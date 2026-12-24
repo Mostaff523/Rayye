@@ -18,6 +18,8 @@ edge/                 <- = ~/rayye on the Pi
     mega_sim.py       <- SIMULATION_MODE: Python Mega + plant model (2 tanks, 2 zones)
     soil_sleep.py     <- rules for the deep-sleeping soil node (opt-in, NOT used by edge.main yet)
     soil_sim.py       <- simulation of that node (python -m edge.soil_sim)
+    tank_demand.py    <- rules for tank readings on demand (opt-in, NOT used by edge.main yet)
+    tank_sim.py       <- simulation of that node (python -m edge.tank_sim)
   tests/              <- python -m tests.check_*
   requirements.txt
 ```
@@ -67,3 +69,21 @@ python -m tests.check_soil_sleep         # the same cases + unit checks
   10 times in 2 s, so the oldest reading stays near 3 s.
 - **Assumed numbers** (`SimSoilNode`, `SleepSettings`): 0.5 s from wake to first reading, 3 s listening, 0.3 s radio
   delay, "stay awake" valid 30 s and repeated every 0.5 s, node's own limit 30 min, sleep timer 1 % slow (5 % tested).
+
+## Tank readings on demand (simulation only)
+The tanks ESP32 stays awake and listens; it reads when the Pi asks, else every 5 minutes. No firmware or live code
+does this yet. `edge/tank_demand.py` holds the Pi's rules and `edge/tank_sim.py` tries them in fast virtual time:
+```
+python -m edge.tank_sim                  # all 11 cases: timeline + PASS/FAIL (about 26 simulated hours)
+python -m edge.tank_sim --case zone      # one case; --list shows the names; --quiet = results only
+python -m edge.tank_sim --period 120     # another idle rhythm (setting: TankSettings.period_s, default 300 s)
+python -m tests.check_tank_demand        # the same cases + unit checks
+```
+- **Same style and isolation as `edge.soil_sim`** (above): real controller, rules and decoding; simulated node, radio, Mega, plant.
+- **Start:** every P1 / P2 start gets its own request number, and only a reading that carries that number back allows it. A
+  commanded start is dropped after 15 s without an answer. Applies to zone runs, refills and P2 as a manual output.
+- **Pumping:** the request is repeated every 0.5 s and the node reads every 0.5 s. A level older than 15 s stops P1 or P2.
+- **Idle:** the node returns to 5 minutes 5 s after the last request it heard. A level counts for 660 s (one missed reading).
+- **After P2 stopped because the node went silent**, the automatic refill rests 600 s, so its 300 s cap cannot start over and over.
+- **Assumed numbers:** 0.4 s per reading of both tanks, 1.5 s node boot, 0.3 s request delay, 30 % packet loss (`packets` case),
+  tank size, drying speed. The radio part is tested with `firmware/esp32/tank_radio_test`.
