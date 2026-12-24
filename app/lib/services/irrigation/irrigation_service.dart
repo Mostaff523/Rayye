@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/weather_forecast.dart';
 import '../../models/zone_advice.dart';
 import '../../models/zone_thresholds.dart';
 
@@ -204,6 +205,12 @@ abstract class IrrigationService extends ChangeNotifier {
   /// [AdviceResult.unavailable].
   Future<AdviceResult> loadAdvice(String zoneId) async =>
       const AdviceResult.unavailable();
+
+  /// The 3-day forecast (`GET /weather`). Information only; a failure here
+  /// never changes [lastError] or the connection state. Never throws: failures
+  /// come back as [WeatherResult.error].
+  Future<WeatherResult> loadWeather() async =>
+      const WeatherResult.failed('No forecast in this mode');
 
   /// Why the data could not be refreshed (offline, signed out, server error),
   /// or `null` when the last refresh worked.

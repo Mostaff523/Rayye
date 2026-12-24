@@ -7,6 +7,7 @@ import '../services/irrigation/irrigation_service.dart';
 import '../widgets/moisture_gauge.dart';
 import '../widgets/pump_button.dart';
 import '../widgets/water_tank.dart';
+import '../widgets/weather_card.dart';
 import '../theme/app_theme.dart';
 import 'zone_detail_screen.dart';
 import 'add_zone_screen.dart';
@@ -150,6 +151,9 @@ class DashboardScreen extends StatelessWidget {
               icon: const Icon(Icons.tune),
               label: const Text('Manual control'),
             ),
+
+            const SizedBox(height: 14),
+            const WeatherCard(),
 
             const SizedBox(height: 22),
 

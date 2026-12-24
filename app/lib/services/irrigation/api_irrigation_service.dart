@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/weather_forecast.dart';
 import '../../models/zone_advice.dart';
 import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
@@ -1108,6 +1109,28 @@ class ApiIrrigationService extends IrrigationService {
       // 404 (older backend), offline, timeout, odd reply: the card shows a
       // quiet "Advice unavailable".
       return const AdviceResult.unavailable();
+    }
+  }
+
+  // ── Weather (read-only) ──────────────────────────────────────────────────
+
+  @override
+  Future<WeatherResult> loadWeather() async {
+    try {
+      final j = await _get('/weather');
+      final f = WeatherForecast.fromJson(j as Map<String, dynamic>);
+      if (f.days.isEmpty) {
+        return const WeatherResult.failed('The server sent no forecast');
+      }
+      return WeatherResult.ok(f);
+    } on ApiException catch (e) {
+      return WeatherResult.failed(switch (e.statusCode) {
+        503 => 'The server has no forecast right now',
+        404 => 'This server does not provide weather yet',
+        _ => e.message,
+      });
+    } catch (_) {
+      return const WeatherResult.failed('Unexpected reply from the server');
     }
   }
 }
