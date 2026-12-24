@@ -1,3 +1,32 @@
+# Rayye – Plan
+
+## Delivery plan (written 2026-12-24 evening)
+**Delivery:** no confirmed date; Mostafa will try for **Fri 2026-12-25 or Sat 2026-12-26**.
+**Feature freeze until delivery (planning-chat proposal):** demo with the current always-on ESP32 firmware.
+
+### Must do, in this order (needs hardware)
+- [ ] Copy the new `edge/` to the Pi, clean `edge.service.env` (old MV1 lines out, `--no-refill` back), check the journal
+- [ ] Power the ESP32 nodes away from the relay supply (they dropped out on it on 2026-12-24; laptop power worked)
+- [ ] Confirm the teammates' plumbing and wiring are ready, and that someone can cut pump power by hand (no master relay)
+- [ ] Outputs one by one, SV3/SV4 channels confirmed; relay drop test (Pi service killed -> Mega all off)
+- [ ] Tank levels read correctly; decide the refill start level (20 % decided, Pi showed 25 %)
+- [ ] First real water, watched: zone 1 and zone 2 runs from the app, stop button, then a refill
+- [ ] Soil sensors: quick dry/wet calibration
+- [ ] Demo rehearsal from the phone, start to finish
+
+### Can do without hardware
+- [ ] Demo script (what to show, what to say if something drops)
+
+### After delivery
+- Sleeping soil node: radio test for "stay awake", firmware, power source (simulation done)
+- 15 s tank limit on the live controller (measure real reading gaps first)
+- Cut-internet check of the outage log lines; sleeping-node simulation on the Pi
+- Backend redeploy with the MV1 cleanup; per-device tokens; soak test
+
+---
+
+# Earlier plan (historical)
+
 # Rayye – 3-week plan (2026-11-29 → ~2026-12-20)
 
 Funder check-in every **Thursday**. _Ticked 2026-12-12._ Fallbacks are listed at the bottom.
