@@ -6,6 +6,10 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-24 | Rayye_project_record_2026-12-24.pdf | Project record adds the 23 Dec 19:43 commits, Mega 0.4.0 (P1 needs a zone valve), the app's custom refill time and MV1's removal | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-24 | Rayye_test_record_2026-12-24.pdf | Test record adds the Mega interlock tests, the refill-field tests and the edge tests without MV1 (total 544) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-24 | Rayye_repo_map_2026-12-24.pdf / .xlsx | Repo map without mv1_tuya.py and tinytuya; Mega 0.4.0; mega_sim on 0.4.0; check_main 53 | – |
+| 2026-12-24 | Rayye_session_reports_2026-12-24.md | Three reports: app custom refill time; Mega P1 zone interlock; edge MV1 removal | – |
 | 2026-12-23 | Rayye_project_record_2026-12-23.pdf | Project record adds the 00:52 commit and the app fertigation-tank / stale-reading session, plus the backend low-water finding | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-23 | Rayye_test_record_2026-12-23.pdf | Test record adds the five new app tests (total 499) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-23 | Rayye_session_reports_2026-12-23.md | App session report (fertigation tank, 5-minute stale rule) | – |
@@ -74,3 +78,5 @@ Notes: the .docx and .pdf exports are snapshots of the live docs on their date. 
 | 2026-12-22 | ESP32 firmware 0.3.0 (OTA window, secrets.h, upload helper, min_spiffs) recorded; check_ble bug still unfixed (20/20 with the fix, adverts unchanged); test total 494; 22 Dec PDFs and repo map. |
 | 2026-12-22 evening | Relays driven from the phone (map confirmed), no master relay (Mostafa), first real OTA upload, Pi undervoltage (fix not retested); check_ble line 141 still unfixed; test total 494; 22 Dec PDFs refreshed. |
 | 2026-12-23 | 00:52 commit recorded (soil node, go-live, OTA, relays, check_ble fix); app session (fert tank, 'No reading' after 5 min) recorded; test total 499; backend low-water check found to ignore which tank and how old. |
+| 2026-12-24 | 23 Dec 19:43 commits recorded; Mega 0.4.0 (NOZONE interlock) and app refill time recorded; test total 542; relay-map disagreement and NOZONE 1 s gap flagged. |
+| 2026-12-24 afternoon | 10:49 commits recorded; MV1 removed from the system (Mostafa), simulator on Mega 0.4.0; check_main 53, total 544; leftover MV1 in the backend registry and app comments flagged; repo map 24 Dec. |
