@@ -37,6 +37,61 @@ Secrets never go in this file or in commands you type: the alpha token lives in
 | `HTTP None` after idle | keep-alive race | fixed by the retry adapter in `api_client.py` |
 | pytest "import file mismatch" | nested copy from double unzip | remove it + `__pycache__` + `.pytest_cache` |
 
+## Deploy backend 0.4.0-alpha.8 (alpha first, then production)
+
+What changes: the read-only weather routes `GET /weather` (app) and `GET /devices/{id}/weather` (Pi). Contract: ARCHITECTURE
+"Weather forecast". No DB change, no new Python package, no API key, no new required setting. It changes no watering.
+
+New needs:
+- **Outbound HTTPS from the container** to `api.open-meteo.com` and `archive-api.open-meteo.com` (step B3 checks it).
+- **Optional** location settings, only if the bed is not in Port Said. Add them to the env file, without quotes:
+  `RAYYE_WEATHER_NAME`, `RAYYE_WEATHER_LATITUDE` + `RAYYE_WEATHER_LONGITUDE` (always both), `RAYYE_WEATHER_TIMEZONE`.
+  Absent or empty = Port Said, 31.265, 32.302, Africa/Cairo. An invalid value only turns the weather routes into 503;
+  the log says `Weather disabled: ...` and everything else keeps running.
+
+Same rules as before: no token is ever typed or printed.
+
+### A. Build (laptop, after committing)
+1. Run the tests: in `backend/`, `python -m pytest tests -q -p no:cacheprovider` -> **177 passed**.
+   *Why:* never ship an image whose tests you have not seen pass. (They fake Open-Meteo, so they also pass offline.)
+2. Pack only committed files, from the repo root in PowerShell:
+   `git archive --format=tar -o "$env:TEMP\rayye-backend-alpha8.tar" HEAD backend`
+3. Copy it to the VM:
+   `scp -i "D:\Me\Uni\Senior Project\rayye.backend_key.pem" "$env:TEMP\rayye-backend-alpha8.tar" Mostaff@172.213.8.181:~/`
+4. On the VM:
+   `mkdir -p ~/rayye-build-alpha8 && tar -xf ~/rayye-backend-alpha8.tar -C ~/rayye-build-alpha8`
+   `cd ~/rayye-build-alpha8/backend && sudo docker build -t rayye-api:0.4.0-alpha.8 .`
+
+### B. Alpha (`rayye-alpha`, 127.0.0.1:8001)
+1. Save the current settings, values hidden:
+   `(umask 077; sudo docker inspect rayye-alpha --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^RAYYE_' > ~/rayye-alpha.env)`
+   *Why:* the new container must get exactly the same token, DB path and UID list. No DB backup is needed for the schema
+   (nothing changes); take one as in alpha.7 step B2 if you want it anyway.
+2. Swap containers, keeping the old one stopped for rollback:
+   `sudo docker stop rayye-alpha && sudo docker rename rayye-alpha rayye-alpha-alpha7`
+   `sudo docker run -d --name rayye-alpha --restart unless-stopped -p 127.0.0.1:8001:8000 -v rayye-alpha-data:/data --env-file ~/rayye-alpha.env rayye-api:0.4.0-alpha.8`
+   `curl -s http://127.0.0.1:8001/health` -> `"version":"0.4.0-alpha.8"`
+3. Ask for the forecast from inside the container (the shared token is used there and never shown):
+   `sudo docker exec rayye-alpha python -c "import os,urllib.request as u; print(u.urlopen(u.Request('http://127.0.0.1:8000/weather',headers={'Authorization':'Bearer '+os.environ['RAYYE_API_TOKEN']}),timeout=20).read().decode())"`
+   -> JSON with `"stale":false` and 3 days, today first. If `usual_max_c` is null, run it again after a minute (the 10-year values
+   are fetched in the background). *Why:* this proves the VM can reach both Open-Meteo hosts.
+4. If it fails: `HTTP Error 503` = Open-Meteo not reached or wrong settings, see
+   `sudo docker logs --tail 30 rayye-alpha | grep -i -E "open-meteo|weather"`. A 404 = the old image is still running.
+
+**Alpha rollback:** `sudo docker stop rayye-alpha && sudo docker rename rayye-alpha rayye-alpha-alpha8-bad && sudo docker rename rayye-alpha-alpha7 rayye-alpha && sudo docker start rayye-alpha`
+
+### C. Production (`rayye-api`, 127.0.0.1:8000), after alpha is fine
+1. Check that the mount and port still match the command in step 2 (no values printed):
+   `sudo docker inspect rayye-api --format '{{.Config.Image}} {{range .Mounts}}{{.Source}}->{{.Destination}} {{end}}{{json .HostConfig.PortBindings}}'`
+   -> `rayye-api:0.4.0-alpha.7 /srv/rayye-data->/data` and host `127.0.0.1` port `8000`. **Stop if it differs.**
+2. Same as B1 and B2 for production:
+   `(umask 077; sudo docker inspect rayye-api --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^RAYYE_' > ~/rayye-prod.env)`
+   `sudo docker stop rayye-api && sudo docker rename rayye-api rayye-api-alpha7`
+   `sudo docker run -d --name rayye-api --restart unless-stopped -p 127.0.0.1:8000:8000 -v /srv/rayye-data:/data --env-file ~/rayye-prod.env rayye-api:0.4.0-alpha.8`
+3. Check `/health` (`curl -s https://rayye-api.italynorth.cloudapp.azure.com/health` -> `0.4.0-alpha.8`), then run B3 with `rayye-api`.
+
+**Production rollback:** `sudo docker stop rayye-api && sudo docker rename rayye-api rayye-api-alpha8-bad && sudo docker rename rayye-api-alpha7 rayye-api && sudo docker start rayye-api`
+
 ## Deploy backend 0.4.0-alpha.7 (alpha only)
 
 What changes: the read-only advisory route `GET /zones/{id}/recommendation`, and the knowledge-base import tool

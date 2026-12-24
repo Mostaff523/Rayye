@@ -264,3 +264,22 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
   (`litres_total` since edge start) every 30 s; `actuator_state` on change (SV1-4, P1, P2); `event` for every logged event,
   lockouts with `alert: actuator_failure`. Ids `<edge uuid>-<outbox row id>`. 200 -> rows synced, `rejected` ids settled + logged;
   422 -> batch halved until the bad record is isolated and dropped.
+
+## Weather forecast (agreed 2026-12-24, not built yet)
+The backend fetches the forecast from Open-Meteo (no API key; data CC BY 4.0, credit it in the app) for the bed's
+location, Port Said (latitude 31.265, longitude 32.302 unless set otherwise, timezone Africa/Cairo). Information only for
+now: it does **not** change watering.
+
+`GET /weather` (app, same sign-in as the other app routes) and `GET /devices/{id}/weather` (same auth as the other device
+routes), same body:
+```json
+{"location":"Port Said","fetched_at":"<UTC ISO 8601>","stale":false,
+ "days":[{"date":"2026-12-25","weather_code":61,"temp_max_c":21.4,"usual_max_c":19.0,
+          "rain_probability_pct":70,"rain_mm":3.2,"rain_expected":true,"hot":false}]}
+```
+- 3 days, today first. `weather_code` is the WMO code Open-Meteo returns.
+- `rain_expected`: rain probability >= 50 % or rain >= 1 mm.
+- `usual_max_c`: mean daily maximum within 7 days either side of that calendar date over the previous 10 years
+  (Open-Meteo archive). `hot`: `temp_max_c >= usual_max_c + 3`. `usual_max_c` null -> `hot` false.
+- Forecast cached 1 hour. If Open-Meteo fails, serve the last good copy with `stale: true`; with none, HTTP 503.
+  A failed archive fetch never blocks the forecast. Values that are missing are null, never guessed.

@@ -1,4 +1,4 @@
-"""Rayye v0.4.0-alpha.7: database-backed SIMULATION. Never drives GPIO or serial outputs.
+"""Rayye v0.4.0-alpha.8: database-backed SIMULATION. Never drives GPIO or serial outputs.
 The cloud is monitoring-only: watering decisions belong to the Pi edge controller."""
 import asyncio
 import csv
@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from app import device_tokens, kb
 from app.firebase_auth import CertsUnavailable, FirebaseVerifier, TokenError
 
-API_VERSION = '0.4.0-alpha.7'
+API_VERSION = '0.4.0-alpha.8'
 
 # Set RAYYE_DB to a persistent mounted path when hosted on Azure.
 DB = os.getenv('RAYYE_DB', 'rayye.db')
@@ -322,6 +322,7 @@ async def lifespan(app):
         t.cancel()
         try: await t
         except asyncio.CancelledError: pass
+        await weather.close()
         with LOCK:
             for zid in list(ACTIVE): stop_one(zid,'server shutdown')
 
@@ -695,3 +696,5 @@ from app import control  # noqa: E402
 app.include_router(control.router)
 from app import advisor  # noqa: E402  (advisory recommendation, read-only)
 app.include_router(advisor.router)
+from app import weather  # noqa: E402  (Open-Meteo forecast, read-only)
+app.include_router(weather.router)

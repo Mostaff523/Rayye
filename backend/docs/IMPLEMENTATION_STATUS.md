@@ -20,7 +20,7 @@
 - Automatic monthly archiving: CLI available; cron/Task Scheduler not installed.
 - Auto water use while no tank sensor readings: system operates under software-only assumptions; do not use on hardware without validated tank-sensor interlocks.
 - Real pump simultaneous operating capacity remains unverified; software defaults to two active zones purely for simulation.
-- Weather suggestions, trained ML prediction, future forecasts, and watering schedules are postponed as requested.
+- Weather-based watering suggestions, trained ML prediction, and watering schedules are postponed as requested (a read-only weather forecast exists since v0.4.0-alpha.8).
 
 ## Important limitations and risks
 

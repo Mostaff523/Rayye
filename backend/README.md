@@ -1,4 +1,4 @@
-# Rayye Irrigation Backend v0.4.0-alpha.7 (Simulation, Azure-ready scaffold)
+# Rayye Irrigation Backend v0.4.0-alpha.8 (Simulation, Azure-ready scaffold)
 
 > **Alpha.** Builds on v0.3.1 and adds device registration for the Raspberry Pi edge controller and BLE ESP32 nodes. See `docs/IMPLEMENTATION_STATUS.md`. Sections below that mention v0.3.1 describe the inherited baseline.
 
@@ -25,7 +25,7 @@ Test with `Authorization: Bearer <token>`. For LAN use `--host 0.0.0.0` only on 
 - 2–4 valves undecided, so the number of valves and pump electrical ratings are **not** hardcoded. A capacity of 2 simultaneously active zones is the **simulated** starting setting, not proof of real pump capacity. Before any live actuation, validate pump output and permitted concurrent valve flow.
 - Every zone has configurable cooldown, max duration, daily **estimated** water allowance, growth stage, low/high moisture thresholds, plant, soil, and area. Automatic watering stops on upper threshold, timeout, stale sensor data, or daily allowance. Manual ON/OFF actions and timed watering are available. Manual sessions leave saved automatic mode unchanged.
 - Normal telemetry suggested every 15 minutes; active irrigation every 5–10 seconds. The backend's active stale threshold is 20 seconds. Without recent data, automatic watering fails safe. Emergency stop sets all zones to manual.
-- No watering scheduling. Weather and ML recommendations remain postponed. Growth-stage threshold management is implemented now.
+- No watering scheduling. The weather forecast (`GET /weather`) is information only and changes no watering; ML recommendations remain postponed. Growth-stage threshold management is implemented now.
 - Readings stored as Unix timestamps (UTC epoch seconds). User-facing report boundaries use `Africa/Cairo`, with Saturday as the weekly starting day.
 - Plant/soil starter entries are names only, not scientifically validated moisture calibration values. Configure plant growth-stage bands explicitly. Sensor calibration is critical for coir and other substrates.
 - No flow sensor: water consumption is calculated from configured nominal liters/minute times elapsed watering time and marked **estimated**.
@@ -47,6 +47,7 @@ Test with `Authorization: Bearer <token>`. For LAN use `--host 0.0.0.0` only on 
 | Notifications and read status | `GET /notifications?unread=&limit=&before_id=`, `GET /notifications/unread-count`, `POST /notifications/{id}/read`, `POST /notifications/read-all` |
 | Watering thresholds (app edits, Pi reads) | `GET/PUT /zones/{id}/thresholds`, `GET /devices/{id}/config` |
 | Advisory recommendation (read-only, changes nothing) | `GET /zones/{id}/recommendation`; knowledge import `python tools/import_knowledge_base.py` (see `knowledge_base/README.md`) |
+| Weather forecast, 3 days (read-only; Open-Meteo, CC BY 4.0) | `GET /weather` (app), `GET /devices/{id}/weather` (Pi) |
 | Per-device tokens | `python tools/issue_device_token.py issue --device <id> --out <file>` (see `docs/RUNBOOK.md`) |
 | Dashboard and aggregates | `GET /dashboard`, `GET /reports/summary?period=week` |
 | Daily/weekly/monthly CSV | `GET /exports/{kind}?period=month&date=2026-11-17` |
