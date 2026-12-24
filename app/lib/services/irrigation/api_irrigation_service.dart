@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/sensor_reading.dart';
 import '../../models/weather_forecast.dart';
 import '../../models/zone_advice.dart';
 import '../../models/zone_thresholds.dart';
@@ -366,7 +367,6 @@ class ApiIrrigationService extends IrrigationService {
     _water = water;
     _fert = fert;
 
-    final previous = {for (final z in _zones) z.id: z};
     final rows = (d['zones'] as List? ?? const []).cast<Map>();
     _autoMode = rows.any((z) => z['mode'] == 'auto');
     _zones = [
@@ -378,10 +378,9 @@ class ApiIrrigationService extends IrrigationService {
           soilType: '—',
           sensorType: 'Soil sensor',
           icon: '🌱',
-          // null = no fresh reading; keep the last value rather than show 0.
-          moisture: (z['moisture'] as num?)?.toDouble() ??
-              previous['${z['id']}']?.moisture ??
-              0,
+          // null = no fresh reading: say so, never show an old value.
+          moisture: (z['moisture'] as num?)?.toDouble() ?? 0,
+          hasReading: z['moisture'] is num,
           threshold: _lowThreshold(z),
         )),
     ];
@@ -1095,6 +1094,25 @@ class ApiIrrigationService extends IrrigationService {
       return ThresholdsResult.failed(e.message);
     } catch (_) {
       return const ThresholdsResult.failed('Unexpected reply from the server');
+    }
+  }
+
+  // ── Soil sensors (read-only) ─────────────────────────────────────────────
+
+  @override
+  Future<SensorReadingsResult> loadSensorReadings(String zoneId,
+      {bool full = false}) async {
+    try {
+      // 1000 is the backend's maximum; rows come newest first.
+      final rows = await _get(
+          '/zones/$zoneId/telemetry?limit=${full ? 1000 : 100}') as List;
+      return SensorReadingsResult.ok(SensorReading.newestPerSensor(rows,
+          expected: SensorReading.expectedFor(zoneId)));
+    } on ApiException catch (e) {
+      return SensorReadingsResult.failed(e.message);
+    } catch (_) {
+      return const SensorReadingsResult.failed(
+          'Unexpected reply from the server');
     }
   }
 

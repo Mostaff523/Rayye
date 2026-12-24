@@ -23,9 +23,10 @@ class DashboardScreen extends StatelessWidget {
     final zones = svc.zones;
     final status = svc.systemStatus;
     final activePumps = zones.where((z) => z.pumpActive).length;
-    final avgMoisture = zones.isEmpty
-        ? 0.0
-        : zones.map((z) => z.moisture).reduce((a, b) => a + b) / zones.length;
+    // Only zones with a fresh value count; `null` = none has one.
+    final read = [for (final z in zones) if (z.hasReading) z.moisture];
+    final avgMoisture =
+        read.isEmpty ? null : read.reduce((a, b) => a + b) / read.length;
 
     return Scaffold(
       backgroundColor: AppTheme.sand,
@@ -102,7 +103,10 @@ class DashboardScreen extends StatelessWidget {
             Row(children: [
               Expanded(
                   child: _StatCard('💧', 'Avg Moisture',
-                      '${avgMoisture.toStringAsFixed(0)}%', AppTheme.water)),
+                      avgMoisture == null
+                          ? '—'
+                          : '${avgMoisture.toStringAsFixed(0)}%',
+                      AppTheme.water)),
               const SizedBox(width: 10),
               Expanded(
                   child: _StatCard('⚙️', 'Active Pumps', '$activePumps',
@@ -231,6 +235,7 @@ class _ZoneCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final status = zone.status;
+    final color = zone.hasReading ? status.color : AppTheme.bark;
     return GestureDetector(
       onTap: () => Navigator.push(context,
           MaterialPageRoute(builder: (_) => ZoneDetailScreen(zoneId: zone.id))),
@@ -239,10 +244,10 @@ class _ZoneCard extends StatelessWidget {
             color: Colors.white,
             borderRadius: BorderRadius.circular(20),
             border:
-                Border.all(color: status.color.withOpacity(0.25), width: 1.5),
+                Border.all(color: color.withOpacity(0.25), width: 1.5),
             boxShadow: [
               BoxShadow(
-                  color: status.color.withOpacity(0.06),
+                  color: color.withOpacity(0.06),
                   blurRadius: 14,
                   offset: const Offset(0, 4))
             ]),
@@ -272,20 +277,24 @@ class _ZoneCard extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                    color: status.bgColor,
+                    color: zone.hasReading ? status.bgColor : AppTheme.mist,
                     borderRadius: BorderRadius.circular(20)),
-                child: Text('${status.emoji} ${status.label}',
+                child: Text(
+                    zone.hasReading
+                        ? '${status.emoji} ${status.label}'
+                        : 'No reading',
                     style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
-                        color: status.color)),
+                        color: color)),
               ),
             ]),
 
             const SizedBox(height: 14),
 
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-              MoistureGauge(value: zone.moisture, size: 96),
+              MoistureGauge(
+                  value: zone.hasReading ? zone.moisture : null, size: 96),
               Column(children: [
                 Consumer<IrrigationService>(
                     builder: (ctx, svc, _) => PumpButton(

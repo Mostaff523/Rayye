@@ -100,6 +100,10 @@ class PlantZone {
   final String sensorType;
   final String icon;
   double moisture;
+
+  /// `false` = the cloud has no fresh value; [moisture] is then meaningless
+  /// and no screen shows it.
+  final bool hasReading;
   double threshold;
   bool pumpActive;
   DateTime? lastIrrigated;
@@ -113,6 +117,7 @@ class PlantZone {
     required this.sensorType,
     required this.icon,
     required this.moisture,
+    this.hasReading = true,
     required this.threshold,
     this.pumpActive = false,
     this.lastIrrigated,
@@ -136,6 +141,7 @@ class PlantZone {
         sensorType: sensorType,
         icon: icon,
         moisture: moisture ?? this.moisture,
+        hasReading: hasReading,
         threshold: threshold ?? this.threshold,
         pumpActive: pumpActive ?? this.pumpActive,
         lastIrrigated: lastIrrigated ?? this.lastIrrigated,

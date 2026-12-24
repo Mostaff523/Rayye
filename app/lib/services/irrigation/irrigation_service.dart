@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../../models/actuator.dart';
 import '../../models/plant_zone.dart';
+import '../../models/sensor_reading.dart';
 import '../../models/weather_forecast.dart';
 import '../../models/zone_advice.dart';
 import '../../models/zone_thresholds.dart';
@@ -198,6 +199,13 @@ abstract class IrrigationService extends ChangeNotifier {
   Future<ThresholdsResult> saveThresholds(
           String zoneId, double low, double high) async =>
       const ThresholdsResult.failed('Not available');
+
+  /// Newest reading of each soil sensor in a zone
+  /// (`GET /zones/{id}/telemetry`). [full] asks for a long history (first
+  /// load), so a sensor that stopped a while ago is still found. Never throws.
+  Future<SensorReadingsResult> loadSensorReadings(String zoneId,
+          {bool full = false}) async =>
+      const SensorReadingsResult.failed('Not available');
 
   /// Read-only advice for a zone (`GET /zones/{id}/recommendation`).
   /// Sends nothing but that GET. Never throws: a missing endpoint (older

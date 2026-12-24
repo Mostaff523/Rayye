@@ -5,6 +5,7 @@ import '../services/irrigation/irrigation_service.dart';
 import '../widgets/advice_card.dart';
 import '../widgets/moisture_gauge.dart';
 import '../widgets/pump_button.dart';
+import '../widgets/sensor_readings_card.dart';
 import '../theme/app_theme.dart';
 import 'thresholds_screen.dart';
 
@@ -17,6 +18,8 @@ class ZoneDetailScreen extends StatelessWidget {
     final svc = context.watch<IrrigationService>();
     final zone = svc.zones.firstWhere((z) => z.id == zoneId);
     final status = zone.status;
+    // No fresh value: neutral colour, no dry / optimal / wet verdict.
+    final color = zone.hasReading ? status.color : AppTheme.bark;
 
     return Scaffold(
       backgroundColor: AppTheme.sand,
@@ -24,7 +27,7 @@ class ZoneDetailScreen extends StatelessWidget {
         SliverAppBar(
           expandedHeight: 200,
           pinned: true,
-          backgroundColor: status.color,
+          backgroundColor: color,
           leading: IconButton(
             icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
             onPressed: () => Navigator.pop(context),
@@ -44,7 +47,7 @@ class ZoneDetailScreen extends StatelessWidget {
                   gradient: LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
-                      colors: [status.color, status.color.withOpacity(0.7)])),
+                      colors: [color, color.withOpacity(0.7)])),
               child: Stack(children: [
                 Positioned(
                     right: -20,
@@ -81,15 +84,19 @@ class ZoneDetailScreen extends StatelessWidget {
                   child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                       children: [
-                    MoistureGauge(value: zone.moisture, size: 130),
+                    MoistureGauge(
+                        value: zone.hasReading ? zone.moisture : null,
+                        size: 130),
                     Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           _InfoRow(
                               Icons.water_drop,
                               'Moisture',
-                              '${zone.moisture.toStringAsFixed(1)}%',
-                              status.color),
+                              zone.hasReading
+                                  ? '${zone.moisture.toStringAsFixed(1)}%'
+                                  : 'No reading',
+                              color),
                           const SizedBox(height: 10),
                           _InfoRow(Icons.tune, 'Threshold',
                               '${zone.threshold.toInt()}%', AppTheme.leaf),
@@ -103,6 +110,11 @@ class ZoneDetailScreen extends StatelessWidget {
                               AppTheme.water),
                         ]),
                   ])),
+
+              const SizedBox(height: 14),
+
+              // ── Soil sensors ───────────────────────────────────────────
+              SensorReadingsCard(key: ValueKey(zone.id), zoneId: zone.id),
 
               const SizedBox(height: 14),
 

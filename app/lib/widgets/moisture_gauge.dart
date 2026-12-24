@@ -4,7 +4,8 @@ import '../models/plant_zone.dart';
 import '../theme/app_theme.dart';
 
 class MoistureGauge extends StatefulWidget {
-  final double value;
+  /// `null` = no fresh reading.
+  final double? value;
   final double size;
   final bool showLabel;
   const MoistureGauge({Key? key, required this.value, this.size = 120, this.showLabel = true})
@@ -23,19 +24,19 @@ class _MoistureGaugeState extends State<MoistureGauge> with SingleTickerProvider
   void initState() {
     super.initState();
     _ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 800));
-    _anim = Tween<double>(begin: 0, end: widget.value)
+    _anim = Tween<double>(begin: 0, end: widget.value ?? 0)
         .animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOutCubic));
     _ctrl.forward();
-    _prev = widget.value;
+    _prev = widget.value ?? 0;
   }
 
   @override
   void didUpdateWidget(MoistureGauge old) {
     super.didUpdateWidget(old);
     if (old.value != widget.value) {
-      _anim = Tween<double>(begin: _prev, end: widget.value)
+      _anim = Tween<double>(begin: _prev, end: widget.value ?? 0)
           .animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOutCubic));
-      _prev = widget.value;
+      _prev = widget.value ?? 0;
       _ctrl..reset()..forward();
     }
   }
@@ -45,7 +46,21 @@ class _MoistureGaugeState extends State<MoistureGauge> with SingleTickerProvider
 
   @override
   Widget build(BuildContext context) {
-    final status = moistureStatusFromValue(widget.value);
+    final value = widget.value;
+    if (value == null) {
+      return SizedBox(
+        width: widget.size, height: widget.size,
+        child: CustomPaint(
+          painter: _GaugePainter(value: null, status: MoistureStatus.optimal),
+          child: Center(
+            child: Text('No reading',
+                style: TextStyle(fontSize: widget.size * 0.13,
+                    fontWeight: FontWeight.w600, color: AppTheme.bark)),
+          ),
+        ),
+      );
+    }
+    final status = moistureStatusFromValue(value);
     return AnimatedBuilder(
       animation: _anim,
       builder: (_, __) => SizedBox(
@@ -69,7 +84,8 @@ class _MoistureGaugeState extends State<MoistureGauge> with SingleTickerProvider
 }
 
 class _GaugePainter extends CustomPainter {
-  final double value;
+  /// `null` draws the empty track only.
+  final double? value;
   final MoistureStatus status;
   _GaugePainter({required this.value, required this.status});
 
@@ -83,6 +99,8 @@ class _GaugePainter extends CustomPainter {
     canvas.drawArc(Rect.fromCircle(center: center, radius: radius), start, sweep, false,
         Paint()..style = PaintingStyle.stroke..strokeWidth = 10..strokeCap = StrokeCap.round
             ..color = AppTheme.mist);
+    final value = this.value;
+    if (value == null) return;
 
     canvas.drawArc(Rect.fromCircle(center: center, radius: radius), start, sweep * (value / 100), false,
         Paint()..style = PaintingStyle.stroke..strokeWidth = 10..strokeCap = StrokeCap.round

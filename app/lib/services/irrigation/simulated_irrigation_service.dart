@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import '../../models/plant_zone.dart';
+import '../../models/sensor_reading.dart';
 import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
 
@@ -248,6 +249,22 @@ class SimulatedIrrigationService extends IrrigationService {
     _highs[zoneId] = high;
     setThreshold(zoneId, low);
     return loadThresholds(zoneId);
+  }
+
+  /// Two sample sensors per zone, around the zone's simulated moisture.
+  @override
+  Future<SensorReadingsResult> loadSensorReadings(String zoneId,
+      {bool full = false}) async {
+    final idx = _zones.indexWhere((z) => z.id == zoneId);
+    if (idx == -1) return const SensorReadingsResult.failed('Unknown zone');
+    final m = _zones[idx].moisture;
+    final at = DateTime.now().subtract(const Duration(seconds: 2));
+    return SensorReadingsResult.ok([
+      SensorReading('SM${idx + 1}A',
+          moisture: (m + 1.5).clamp(0, 100).toDouble(), at: at),
+      SensorReading('SM${idx + 1}B',
+          moisture: (m - 1.5).clamp(0, 100).toDouble(), at: at),
+    ]);
   }
 
   @override
