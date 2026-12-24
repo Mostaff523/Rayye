@@ -16,6 +16,8 @@ edge/                 <- = ~/rayye on the Pi
     mega_link.py      <- Pi <-> Mega serial client (docs/SERIAL_PROTOCOL.md)
     interlocks.py     <- hydraulic layout + hard interlocks (pure functions)
     mega_sim.py       <- SIMULATION_MODE: Python Mega + plant model (2 tanks, 2 zones)
+    soil_sleep.py     <- rules for the deep-sleeping soil node (opt-in, NOT used by edge.main yet)
+    soil_sim.py       <- simulation of that node (python -m edge.soil_sim)
   tests/              <- python -m tests.check_*
   requirements.txt
 ```
@@ -43,3 +45,25 @@ Events and telemetry go to `data/sim.db`. A lockout is cleared with `--reset-loc
 < 0.5 L/min 8 s after pump start, the controller locks out. Without water or without a wired flow
 meter this always trips, so dry bench tests need `--bench` (logged as a warning at every start).
 Never use `--bench` with water in the system. (`--mega-sim` has no flow model, so it is off there too.)
+
+## Sleeping soil node (simulation only)
+Decided 2026-12-24: the soil ESP32 will deep sleep and wake every 5 minutes. No firmware or live code does
+this yet; `edge/soil_sleep.py` holds the Pi's rules and `edge/soil_sim.py` tries them in fast virtual time:
+```
+python -m edge.soil_sim                  # all 11 cases: timeline + PASS/FAIL (about 27 simulated hours)
+python -m edge.soil_sim --case request   # one case; --list shows the names
+python -m edge.soil_sim --quiet          # results only
+python -m tests.check_soil_sleep         # the same cases + unit checks
+```
+- **Real code:** controller, interlocks, Mega link, BLE decoding, tank rules, stay-awake rules. **Simulated:**
+  the node, the radio, the Mega and the plant. So it proves the logic, not the radio or the battery.
+- **Isolated:** cloud address and token are blanked, the database is in memory, and network connections,
+  database files, serial and BLE are refused by the process itself. On the Pi run it from its own folder
+  (`~/rayye-sim`), never by copying over `~/rayye`.
+- **Timeline:** starts at 06:00:00. A wake where nothing happens is one line; anything else is one line per event.
+- **Limits while watering (2026-12-24):** soil and the tank in use must have a reading at most 15 s old, else the
+  pump stops (idle: 660 s and 60 s). A run starts only on readings at most 10 s old. The live controller still uses 60 s.
+- **Packet loss:** the `packets` case drops 30 % of all single packets (assumed, not measured). Each reading is sent about
+  10 times in 2 s, so the oldest reading stays near 3 s.
+- **Assumed numbers** (`SimSoilNode`, `SleepSettings`): 0.5 s from wake to first reading, 3 s listening, 0.3 s radio
+  delay, "stay awake" valid 30 s and repeated every 0.5 s, node's own limit 30 min, sleep timer 1 % slow (5 % tested).
