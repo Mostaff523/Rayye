@@ -130,11 +130,13 @@ class DashboardScreen extends StatelessWidget {
                     WaterTank(
                         label: 'Water',
                         level: status.waterTankLevel,
+                        age: status.waterTankAge,
                         height: 70,
                         width: 28),
                     WaterTank(
                         label: 'Fertigation',
                         level: status.fertTankLevel,
+                        age: status.fertTankAge,
                         height: 70,
                         width: 28),
                   ]),

@@ -87,10 +87,6 @@ class ApiIrrigationService extends IrrigationService {
   /// The Pi counts as connected if its last heartbeat is this recent.
   static const Duration piOnlineWithin = Duration(seconds: 90);
 
-  /// A tank level older than this is shown as "No reading" (the Pi stops
-  /// sending a tank whose sensor gives no valid value).
-  static const Duration tankStaleAfter = Duration(minutes: 5);
-
   /// How often (in refresh cycles) the slower data is fetched.
   static const int _slowEvery = 6;
 
@@ -169,19 +165,28 @@ class ApiIrrigationService extends IrrigationService {
   @override
   SystemStatus get systemStatus => SystemStatus(
         connected: _status.connected,
-        // Aged on every read, so it also expires while the cloud is unreachable.
-        waterTankLevel: _freshLevel(_water),
-        fertTankLevel: _freshLevel(_fert),
+        // Aged on every read, so the age also grows while the cloud is
+        // unreachable.
+        waterTankLevel: _water?.pct,
+        fertTankLevel: _fert?.pct,
+        waterTankAge: _ageOf(_water),
+        fertTankAge: _ageOf(_fert),
         totalIrrigationsToday: _status.totalIrrigationsToday,
         waterUsedTodayLiters: _status.waterUsedTodayLiters,
       );
 
-  /// Latest tank rows from `/dashboard`: level and when it was measured.
+  /// Last known tank rows from `/dashboard`: level and `received_at`. For a Pi
+  /// upload that is the Pi's clock when it queued the value, not when the
+  /// sensor measured it (up to about a minute earlier).
   ({double pct, DateTime at})? _water;
   ({double pct, DateTime at})? _fert;
 
-  double? _freshLevel(({double pct, DateTime at})? r) =>
-      r == null || _clock().difference(r.at) > tankStaleAfter ? null : r.pct;
+  /// Never negative (the phone and Pi clocks differ a little).
+  Duration? _ageOf(({double pct, DateTime at})? r) {
+    if (r == null) return null;
+    final d = _clock().difference(r.at);
+    return d.isNegative ? Duration.zero : d;
+  }
   @override
   List<PlantZone> get zones => List.unmodifiable(_zones);
   @override
@@ -361,11 +366,19 @@ class ApiIrrigationService extends IrrigationService {
       final at = _fromEpoch(l['received_at']);
       if (at == null) continue; // unknown age
       final row = (pct: (l['level_pct'] as num).toDouble(), at: at);
-      if (l['sensor_id'] == 'tank-water') water = row;
-      if (l['sensor_id'] == 'tank-fert') fert = row;
+      // The server sends one row per device and sensor: keep the newest.
+      if (l['sensor_id'] == 'tank-water' &&
+          (water == null || at.isAfter(water.at))) {
+        water = row;
+      }
+      if (l['sensor_id'] == 'tank-fert' &&
+          (fert == null || at.isAfter(fert.at))) {
+        fert = row;
+      }
     }
-    _water = water;
-    _fert = fert;
+    // A reply without a tank does not erase its last known level.
+    _water = water ?? _water;
+    _fert = fert ?? _fert;
 
     final rows = (d['zones'] as List? ?? const []).cast<Map>();
     _autoMode = rows.any((z) => z['mode'] == 'auto');

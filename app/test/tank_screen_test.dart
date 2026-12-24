@@ -5,6 +5,8 @@ import 'package:rayye/models/plant_zone.dart';
 import 'package:rayye/screens/dashboard_screen.dart';
 import 'package:rayye/screens/tank_screen.dart';
 import 'package:rayye/services/irrigation/irrigation_service.dart';
+import 'package:rayye/theme/app_theme.dart';
+import 'package:rayye/widgets/water_tank.dart';
 
 /// Records refill and stop requests; the statuses are set by the test.
 class _FakeService extends IrrigationService {
@@ -13,6 +15,7 @@ class _FakeService extends IrrigationService {
   TankRefillStatus status = TankRefillStatus.idle;
   CommandStatus stop = CommandStatus.idle;
   double? fert;
+  Duration? waterAge, fertAge;
 
   void set(TankRefillStatus s) {
     status = s;
@@ -44,6 +47,8 @@ class _FakeService extends IrrigationService {
       connected: true,
       waterTankLevel: 22,
       fertTankLevel: fert,
+      waterTankAge: waterAge,
+      fertTankAge: fertAge,
       totalIrrigationsToday: 0,
       waterUsedTodayLiters: 0);
   @override
@@ -219,6 +224,51 @@ void main() {
     await tester.tap(find.byKey(const Key('open-tank')));
     await tester.pumpAndSettle();
     expect(find.byType(TankScreen), findsOneWidget);
+  });
+
+  testWidgets('a level shows its age; only an old one is marked and greyed',
+      (tester) async {
+    svc.fert = 62;
+    svc.waterAge = const Duration(seconds: 5);
+    svc.fertAge = const Duration(minutes: 14);
+    await show(tester);
+
+    Color? colorOf(String text) =>
+        tester.widget<Text>(find.text(text)).style!.color;
+    Finder inTank(String tank, String text) => find.descendant(
+        of: find.byKey(Key('tank-$tank')), matching: find.text(text));
+
+    expect(inTank('water', '22%, 5 s ago'), findsOneWidget);
+    expect(inTank('water', 'Old reading'), findsNothing);
+    expect(inTank('fert', '62%, 14 min ago'), findsOneWidget);
+    expect(inTank('fert', 'Old reading'), findsOneWidget);
+    expect(colorOf('22%, 5 s ago'), AppTheme.amber);
+    expect(colorOf('62%, 14 min ago'), AppTheme.bark);
+
+    // The same value turns old as it ages.
+    svc.waterAge = WaterTank.oldAfter + const Duration(seconds: 1);
+    svc.set(TankRefillStatus.idle);
+    await tester.pump();
+    expect(inTank('water', 'Old reading'), findsOneWidget);
+    expect(colorOf('22%, 1 min ago'), AppTheme.bark);
+    expect(find.text('No reading'), findsNothing);
+  });
+
+  testWidgets('dashboard shows old levels with their age',
+      (tester) async {
+    svc.fert = 100;
+    svc.waterAge = const Duration(minutes: 59);
+    svc.fertAge = const Duration(days: 400);
+    tester.view.physicalSize = const Size(600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ChangeNotifierProvider<IrrigationService>.value(
+      value: svc,
+      child: const MaterialApp(home: DashboardScreen()),
+    ));
+    expect(find.text('22%, 59 min ago'), findsOneWidget);
+    expect(find.text('100%, 400 d ago'), findsOneWidget);
+    expect(find.text('Old reading'), findsNWidgets(2));
   });
 
   const refilling =

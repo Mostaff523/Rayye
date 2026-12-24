@@ -114,13 +114,6 @@ class _SensorReadingsCardState extends State<SensorReadingsCard> {
     _load();
   }
 
-  static String _ago(Duration d) {
-    if (d.inSeconds < 60) return '${d.inSeconds} s ago';
-    if (d.inMinutes < 60) return '${d.inMinutes} min ago';
-    if (d.inHours < 24) return '${d.inHours} h ago';
-    return '${d.inDays} d ago';
-  }
-
   Widget _row(SensorReading r, DateTime now) {
     final missing = r.isMissing;
     final stale = r.isStale(now);
@@ -128,8 +121,8 @@ class _SensorReadingsCardState extends State<SensorReadingsCard> {
     final note = missing
         ? 'No recent reading'
         : stale
-            ? 'Old reading, ${_ago(r.age(now)!)}'
-            : _ago(r.age(now)!);
+            ? 'Old reading, ${SensorReading.agoText(r.age(now)!)}'
+            : SensorReading.agoText(r.age(now)!);
     return Padding(
       key: Key('sensor-${r.sensorId}'),
       padding: const EdgeInsets.only(bottom: 10),

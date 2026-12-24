@@ -256,22 +256,44 @@ void main() {
     await svc.refresh();
     expect(svc.systemStatus.waterTankLevel, 63);
     expect(svc.systemStatus.fertTankLevel, isNull);
+    expect(svc.systemStatus.fertTankAge, isNull);
   });
 
-  test('a tank row older than 5 minutes = no reading', () async {
-    api.fertAgeS = 301;
+  test('an old tank row keeps its level and reports its age', () async {
+    api.fertAgeS = 14 * 60;
     await svc.refresh();
-    expect(svc.systemStatus.fertTankLevel, isNull);
+    expect(svc.systemStatus.fertTankLevel, 9);
+    expect(svc.systemStatus.fertTankAge, const Duration(minutes: 14));
     expect(svc.systemStatus.waterTankLevel, 63);
+    expect(svc.systemStatus.waterTankAge, const Duration(seconds: 10));
   });
 
-  test('tank levels expire while the cloud is unreachable', () async {
+  test('tank ages grow while the cloud is unreachable', () async {
     await svc.refresh();
-    api.now = api.now.add(const Duration(minutes: 4));
+    api.fail401Times = 100;
+    api.now = api.now.add(const Duration(days: 2));
+    await svc.refresh();
+    expect(svc.lastError, isNotNull);
     expect(svc.systemStatus.waterTankLevel, 63);
-    api.now = api.now.add(const Duration(minutes: 2));
-    expect(svc.systemStatus.waterTankLevel, isNull);
-    expect(svc.systemStatus.fertTankLevel, isNull);
+    expect(svc.systemStatus.fertTankLevel, 9);
+    expect(svc.systemStatus.waterTankAge,
+        const Duration(days: 2, seconds: 10));
+  });
+
+  test('a later reply without a tank keeps its last known level', () async {
+    await svc.refresh();
+    api.fertLevel = null;
+    api.now = api.now.add(const Duration(minutes: 3));
+    await svc.refresh();
+    expect(svc.systemStatus.fertTankLevel, 9);
+    expect(svc.systemStatus.fertTankAge,
+        const Duration(minutes: 3, seconds: 10));
+  });
+
+  test('a tank stamp ahead of the phone clock is 0 s old', () async {
+    api.fertAgeS = -30;
+    await svc.refresh();
+    expect(svc.systemStatus.fertTankAge, Duration.zero);
   });
 
   test('Pi counts as offline when its heartbeat is old', () async {

@@ -15,6 +15,14 @@ class SensorReading {
   /// one missed wake is fine and two are not.
   static const Duration staleAfter = Duration(minutes: 11);
 
+  /// "14 min ago" for an age.
+  static String agoText(Duration d) {
+    if (d.inSeconds < 60) return '${d.inSeconds} s ago';
+    if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+    if (d.inHours < 24) return '${d.inHours} h ago';
+    return '${d.inDays} d ago';
+  }
+
   bool get isMissing => at == null || moisture == null;
 
   /// Time since the reading; never negative (the phone and Pi clocks differ a

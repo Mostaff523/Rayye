@@ -151,9 +151,14 @@ class PlantZone {
 
 class SystemStatus {
   final bool connected;
-  /// Tank levels (%); `null` = no reading, or none recent enough.
+  /// Last known tank levels (%), however old; `null` = never had a reading.
   final double? waterTankLevel;
   final double? fertTankLevel;
+
+  /// Time since each level was stamped by the Pi; `null` = not known (the
+  /// simulator). See [WaterTank.oldAfter] for when a level counts as old.
+  final Duration? waterTankAge;
+  final Duration? fertTankAge;
   final int totalIrrigationsToday;
   final double waterUsedTodayLiters;
 
@@ -161,6 +166,8 @@ class SystemStatus {
     required this.connected,
     required this.waterTankLevel,
     this.fertTankLevel,
+    this.waterTankAge,
+    this.fertTankAge,
     required this.totalIrrigationsToday,
     required this.waterUsedTodayLiters,
   });
