@@ -91,6 +91,102 @@ void main() {
     expect(svc.requested, [300]);
   });
 
+  final field = find.byKey(const Key('refill-custom-field'));
+  final button = find.byKey(const Key('refill-button'));
+
+  // A 360 x 640 phone; an overflow there fails the test.
+  void phone(WidgetTester tester) {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+  }
+
+  Future<void> type(WidgetTester tester, String text) async {
+    await tester.scrollUntilVisible(field, 100,
+        scrollable: find.byType(Scrollable).first);
+    await tester.enterText(field, text);
+    await tester.pump();
+  }
+
+  Future<void> tapRefill(WidgetTester tester) async {
+    await tester.ensureVisible(button);
+    await tester.pump();
+    await tester.tap(button);
+    await tester.pump();
+  }
+
+  bool selected(WidgetTester tester, int s) =>
+      tester.widget<ChoiceChip>(find.byKey(Key('refill-$s'))).selected;
+
+  testWidgets('a typed time is sent; typing and presets replace each other',
+      (tester) async {
+    phone(tester);
+    await show(tester);
+    await type(tester, '90');
+    expect(selected(tester, 60), isFalse);
+    await tapRefill(tester);
+    expect(svc.requested, [90]);
+    expect(find.textContaining('for up to 90 s'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('refill-120')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('refill-120')));
+    await tester.pump();
+    expect(selected(tester, 120), isTrue);
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    await tapRefill(tester);
+    expect(svc.requested, [90, 120]);
+  });
+
+  testWidgets('accepts 1 and 300 s', (tester) async {
+    phone(tester);
+    await show(tester);
+    for (final v in ['1', '300']) {
+      await type(tester, v);
+      await tapRefill(tester);
+    }
+    expect(svc.requested, [1, 300]);
+  });
+
+  testWidgets('out of range or not a number shows an error and sends nothing',
+      (tester) async {
+    phone(tester);
+    await show(tester);
+    const bad = {
+      '0': 'Too short: at least 1 s',
+      '301': 'Too long: at most 300 s (5 min)',
+      '99999999999999999999': 'Too long: at most 300 s (5 min)',
+      '-5': 'Whole seconds only, e.g. 90',
+      '1.5': 'Whole seconds only, e.g. 90',
+      '': 'Enter a time in seconds (1-300)',
+    };
+    await type(tester, '5'); // so that clearing the field is a change
+    for (final e in bad.entries) {
+      await type(tester, e.key);
+      expect(find.text(e.value), findsOneWidget, reason: '"${e.key}"');
+      expect(tester.widget<TextField>(field).controller!.text, e.key);
+      await tapRefill(tester);
+    }
+    expect(svc.requested, isEmpty);
+  });
+
+  testWidgets('a Pi rejection stays on screen after a typed refill at 360 px',
+      (tester) async {
+    const why = 'Rejected: P2 refill is turned off on the Pi '
+        '(--no-refill / refill.enabled=false)';
+    phone(tester);
+    await show(tester);
+    await type(tester, '45');
+    await tapRefill(tester);
+    svc.set(const TankRefillStatus(label: why, warning: true));
+    await tester.pumpAndSettle();
+
+    final rect = tester.getRect(find.text(why));
+    expect(rect.top, greaterThanOrEqualTo(kToolbarHeight));
+    expect(rect.bottom, lessThanOrEqualTo(640));
+    expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
+  });
+
   testWidgets('shows both tanks; no fertigation reading is not 0 %',
       (tester) async {
     await show(tester);

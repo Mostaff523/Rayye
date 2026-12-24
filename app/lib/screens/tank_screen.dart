@@ -9,8 +9,10 @@ import '../widgets/water_tank.dart';
 /// Water and fertigation tank levels, and a manual refill of the water tank
 /// (P2, the well pump). The fertigation tank has no refill.
 ///
-/// "Refill tank" sends `refill_tank` with the chosen duration (capped at
-/// [IrrigationService.maxRefillSeconds]). The Pi decides: "Refilling…" means
+/// "Refill tank" sends `refill_tank` with the chosen duration: one of the
+/// presets or a typed number of seconds (1 to
+/// [IrrigationService.maxRefillSeconds]; anything else shows an error and
+/// disables the button). The Pi decides: "Refilling…" means
 /// P2 started, not that the tank is full; it may stop early (tank full) or
 /// refuse (e.g. during a zone run) - that is shown as a warning.
 ///
@@ -24,9 +26,20 @@ class TankScreen extends StatefulWidget {
 }
 
 class _TankScreenState extends State<TankScreen> {
-  int _seconds = 60;
+  /// The selected preset, or `null` while the custom field is the active one.
+  int? _preset = 60;
+  final _custom = TextEditingController();
 
-  String _fmt(int s) => s < 60 ? '$s s' : '${s ~/ 60} min';
+  @override
+  void dispose() {
+    _custom.dispose();
+    super.dispose();
+  }
+
+  String _fmt(int s) => s < 60 || s % 60 != 0 ? '$s s' : '${s ~/ 60} min';
+
+  ManualDuration get _typed => ManualDuration.parse(_custom.text,
+      max: IrrigationService.maxRefillSeconds);
 
   @override
   Widget build(BuildContext context) {
@@ -34,6 +47,8 @@ class _TankScreenState extends State<TankScreen> {
     final status = svc.systemStatus;
     final refill = svc.refillStatus;
     final stop = svc.stopStatus;
+    // Seconds to send: the preset, or the valid typed value; `null` = none.
+    final seconds = _preset ?? _typed.seconds;
 
     return Scaffold(
       backgroundColor: AppTheme.sand,
@@ -94,24 +109,52 @@ class _TankScreenState extends State<TankScreen> {
             ChoiceChip(
               key: Key('refill-$s'),
               label: Text(_fmt(s)),
-              selected: _seconds == s,
+              selected: _preset == s,
               onSelected: refill.busy
                   ? null
-                  : (_) => setState(() => _seconds = s),
+                  : (_) => setState(() {
+                        _preset = s;
+                        _custom.clear();
+                      }),
             ),
         ]),
-        const SizedBox(height: 20),
+        const SizedBox(height: 12),
+        TextField(
+          key: const Key('refill-custom-field'),
+          controller: _custom,
+          enabled: !refill.busy,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(
+            labelText: 'Or type a time in seconds',
+            helperText: '${IrrigationService.minManualSeconds}-'
+                '${IrrigationService.maxRefillSeconds} s',
+            errorText: _preset == null ? _typed.error : null,
+            errorMaxLines: 2,
+            isDense: true,
+            filled: true,
+            fillColor: Colors.white,
+            border: const OutlineInputBorder(),
+          ),
+          // Typing makes the custom value the active one; a preset tap clears it.
+          onChanged: (_) => setState(() => _preset = null),
+        ),
+        const SizedBox(height: 16),
         ElevatedButton.icon(
           key: const Key('refill-button'),
-          onPressed: refill.busy
+          onPressed: refill.busy || seconds == null
               ? null
-              : () => svc.refillTank(durationS: _seconds),
+              : () {
+                  // Close the keyboard so the Pi's answer is not hidden.
+                  FocusScope.of(context).unfocus();
+                  svc.refillTank(durationS: seconds);
+                },
           icon: const Icon(Icons.water),
           label: const Text('Refill tank'),
         ),
         const SizedBox(height: 12),
         Text(
-          'Runs the well pump (P2) for up to ${_fmt(_seconds)} '
+          'Runs the well pump (P2) for '
+          '${seconds == null ? 'the chosen time' : 'up to ${_fmt(seconds)}'} '
           '(max ${_fmt(IrrigationService.maxRefillSeconds)}). The Pi may stop '
           'it early when the tank is full, or refuse it during a zone run.',
           style: const TextStyle(fontSize: 12, color: AppTheme.bark),

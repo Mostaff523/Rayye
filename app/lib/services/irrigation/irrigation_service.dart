@@ -72,8 +72,9 @@ class ActuatorRun {
   static const idle = ActuatorRun();
 }
 
-/// A typed manual run time (whole seconds), checked against what the cloud
-/// and the Pi accept (`set_actuator` duration_s 1-600).
+/// A typed run time (whole seconds), checked against what the cloud and the Pi
+/// accept: `set_actuator` duration_s 1-600 (the default), or up to
+/// [IrrigationService.maxRefillSeconds] for `refill_tank`.
 class ManualDuration {
   final int? seconds;
 
@@ -81,21 +82,22 @@ class ManualDuration {
   final String? error;
   const ManualDuration._(this.seconds, this.error);
 
-  static ManualDuration parse(String text) {
+  static ManualDuration parse(String text,
+      {int max = IrrigationService.maxManualSeconds}) {
     final t = text.trim();
     if (t.isEmpty) {
-      return const ManualDuration._(
+      return ManualDuration._(
           null,
           'Enter a time in seconds '
-          '(${IrrigationService.minManualSeconds}-${IrrigationService.maxManualSeconds})');
+          '(${IrrigationService.minManualSeconds}-$max)');
     }
     if (!RegExp(r'^\d+$').hasMatch(t)) {
       return const ManualDuration._(null, 'Whole seconds only, e.g. 90');
     }
     final n = int.tryParse(t);
-    if (n == null || n > IrrigationService.maxManualSeconds) {
-      return const ManualDuration._(null,
-          'Too long: at most ${IrrigationService.maxManualSeconds} s (10 min)');
+    if (n == null || n > max) {
+      return ManualDuration._(
+          null, 'Too long: at most $max s (${max ~/ 60} min)');
     }
     if (n < IrrigationService.minManualSeconds) {
       return const ManualDuration._(
