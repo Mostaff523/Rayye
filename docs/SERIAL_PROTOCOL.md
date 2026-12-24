@@ -1,10 +1,11 @@
 # Rayye – Pi ↔ Mega serial protocol (PROTO=2)
 
 _Finalised 2026-11-30 (PROTO=1); PROTO=2 on 2026-12-01 with Mega firmware 0.3.0 adds the safe
-shutdown order (§5). This is the contract between
+shutdown order (§5). Firmware 0.4.0 (2026-12-24) adds the zone interlock, still PROTO=2. This is the contract between
 `firmware/mega/rayye_mega/` and `edge/`. Change both sides together and bump `PROTO`._
 
-The Mega only switches outputs. The Pi decides everything (DECISIONS.md).
+The Mega only switches outputs. The Pi decides everything (DECISIONS.md). One rule is also enforced
+on the Mega as a backstop: P1 needs an open zone valve (§5, zone interlock).
 
 ## 1. Link
 - USB serial, **115200 baud, 8N1**. ASCII lines ending in `\n` (`\r` is ignored).
@@ -21,16 +22,16 @@ uniqueness. Use a counter (e.g. `c1`, `c2`, …).
 | Command | Reply on success | Effect |
 |---|---|---|
 | `PING <id>` | `ACK <id> PONG` | Feeds the link watchdog |
-| `SET <id> <output> 1` | `ACK <id> SV1=1` | Output ON (master relay first, 50 ms settle). Refused with `BUSY` during a safe shutdown |
-| `SET <id> <output> 0` | `ACK <id> SV1=0` | Output OFF at once; clears that output's MAXON latch. Always accepted |
+| `SET <id> <output> 1` | `ACK <id> SV1=1` | Output ON (master relay first, 50 ms settle). Refused with `BUSY` during a safe shutdown, and for P1 with `NOZONE` while SV3 and SV4 are both OFF |
+| `SET <id> <output> 0` | `ACK <id> SV1=0` | Output OFF at once; clears that output's MAXON latch. Always accepted. If it closes the last open zone valve while P1 is ON, P1 goes OFF first (`EVT NOZONE P1`) |
 | `ALLOFF <id>` | `ACK <id> ALLOFF` | **Safe shutdown** (§5): pumps OFF now, valves + master up to 1 s later. ACKed at once. Clears every MAXON latch |
 | `STATUS <id>` | `ACK <id> SV1=0 … UP=56789` (see §4) | Report only |
-| `VERSION <id>` | `ACK <id> FW=0.3.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW OUTPUTS=SV1,SV2,SV3,SV4,P1,P2` | Report only |
+| `VERSION <id>` | `ACK <id> FW=0.4.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW OUTPUTS=SV1,SV2,SV3,SV4,P1,P2` | Report only |
 
 Outputs: `SV1 SV2 SV3 SV4 P1 P2`. `MASTER` is switched by the Mega itself and cannot be SET.
 MV1 is the Tuya valve; the Pi drives it over Wi-Fi (`edge/mv1_tuya.py`), not through the Mega.
 
-**Every well-formed command feeds the link watchdog**, including a `SET` refused with `MAXON` or `BUSY`.
+**Every well-formed command feeds the link watchdog**, including a `SET` refused with `MAXON`, `BUSY` or `NOZONE`.
 NAKs for malformed lines (`BADCMD BADOUT BADVAL BADARGS BADID TOOLONG`) do **not** feed it.
 
 ## 3. Replies (Mega → Pi)
@@ -50,6 +51,7 @@ as a set of `KEY=VALUE` pairs, never by position; new keys may be added in a lat
 | `BADARGS` | Missing or extra arguments | Bug in edge – log |
 | `MAXON` | `SET x 1` refused: x hit its max-ON cap (§5) | Alert; do not retry until `SET x 0` |
 | `BUSY` | `SET x 1` refused: a safe shutdown is in progress (`STOPPING=1`) | Wait for `STOPPING=0` (≤ 1 s), then decide again |
+| `NOZONE` | `SET P1 1` refused: SV3 and SV4 are both OFF (§5). Checked after `MAXON` and `BUSY` | The Pi's view of the valves is wrong: alert, read `STATUS`, open a zone valve before trying again |
 | `BADID` | No usable id – sent as `NAK - BADID` | Bug in edge – log |
 | `TOOLONG` | Line over 64 chars – sent as `NAK - TOOLONG` | Bug in edge – log |
 
@@ -57,9 +59,10 @@ as a set of `KEY=VALUE` pairs, never by position; new keys may be added in a lat
 
 | Event | Meaning | Pi should |
 |---|---|---|
-| `EVT BOOT <reason> FW=0.3.0 PROTO=2` | Mega (re)started, everything OFF. `reason` = `POWERON RESET BROWNOUT WDT UNKNOWN` | Re-handshake (§6). Log `WDT`/`BROWNOUT` as alerts |
+| `EVT BOOT <reason> FW=0.4.0 PROTO=2` | Mega (re)started, everything OFF. `reason` = `POWERON RESET BROWNOUT WDT UNKNOWN` | Re-handshake (§6). Log `WDT`/`BROWNOUT` as alerts |
 | `EVT WATCHDOG ALLOFF` | No well-formed command for > 3 s; safe shutdown started | Alert; once `STOPPING=0`, re-send any SET still wanted |
 | `EVT MAXON <output>` | Output was ON for its max time (30 min): it is latched and the **whole system** shuts down in safe order | Alert; `SET <output> 0` once handled |
+| `EVT NOZONE P1` | A `SET` closed the last open zone valve while P1 was ON: P1 was switched OFF first, then the valve. Sent before that SET's `ACK`. Nothing is latched | Alert, read `STATUS`; the Pi should have stopped P1 itself |
 
 `reason` is informational only: the Mega bootloader may clear the reset flags, so `UNKNOWN`
 is normal. Do not build logic on it.
@@ -90,7 +93,8 @@ is normal. Do not build logic on it.
 | Max-ON latch | After the cap, `SET x 1` gets `NAK <id> MAXON` until `SET x 0` or `ALLOFF`. Survives a watchdog trip; cleared by a reboot |
 | Repeat SET | Idempotent; re-sending `SET x 1` does **not** restart the max-ON timer |
 | After BOOT / WATCHDOG | Everything is OFF (after the run-down). The Mega restores nothing |
-| Normal operation | The Mega does **not** enforce pump/valve order for single `SET` commands: when the Pi closes valves itself it must stop the pumps first and wait 1 s |
+| Zone interlock (0.4.0) | P1 can only be ON while SV3 or SV4 is ON. `SET P1 1` with both OFF → `NAK <id> NOZONE`. `SET` of the last open zone valve to 0 while P1 is ON → P1 OFF, `EVT NOZONE P1`, valve OFF **straight after** (no 1 s run-down), `ACK`. Any other output stays as it is; P2 is not affected. Safe shutdowns are unchanged and never send `NOZONE` |
+| Normal operation | Apart from the zone interlock the Mega does **not** enforce pump/valve order for single `SET` commands: when the Pi closes valves itself it must stop the pumps first and wait 1 s |
 
 The latch exists so a Pi that re-sends its desired state every second (a reconcile loop) cannot
 defeat the cap. The Pi's own run-time limits must stay well below 30 min.
@@ -116,30 +120,35 @@ defeat the cap. The Pi's own run-time limits must stay well below 30 min.
 Name mapping (the Pi decides; full layout and interlocks in HARDWARE.md): `SV1` = water tank
 outlet, `SV2` = fertigation tank outlet, `SV3` = Zone 1, `SV4` = Zone 2, `P1` = centrifugal main
 pump, `P2` = submersible well pump refilling the water tank (assumption). The protocol does not
-change: the interlocks live on the Pi (`edge/edge/interlocks.py`).
+change: the interlocks live on the Pi (`edge/edge/interlocks.py`); the Mega
+repeats only the zone rule for P1 (§5).
 
 ## 7. Example session
 ```
-<< EVT BOOT POWERON FW=0.3.0 PROTO=2
+<< EVT BOOT POWERON FW=0.4.0 PROTO=2
 >> VERSION c1
-<< ACK c1 FW=0.3.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW OUTPUTS=SV1,SV2,SV3,SV4,P1,P2
+<< ACK c1 FW=0.4.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW OUTPUTS=SV1,SV2,SV3,SV4,P1,P2
 >> ALLOFF c2
 << ACK c2 ALLOFF
 >> SET c3 SV1 1
 << ACK c3 SV1=1
 >> SET c4 P1 1
-<< ACK c4 P1=1
->> PING c5
-<< ACK c5 PONG
->> STATUS c6
-<< ACK c6 SV1=1 SV2=0 SV3=0 SV4=0 P1=1 P2=0 MASTER=1 TRIPS=0 MAXON=- STOPPING=0 FLOW=212 UP=8431
->> ALLOFF c7
-<< ACK c7 ALLOFF                  (P1 OFF now; SV1 + master OFF 1 s later)
->> SET c8 P1 1
-<< NAK c8 BUSY
+<< NAK c4 NOZONE                  (SV3 and SV4 are both OFF)
+>> SET c5 SV3 1
+<< ACK c5 SV3=1
+>> SET c6 P1 1
+<< ACK c6 P1=1
+>> PING c7
+<< ACK c7 PONG
+>> STATUS c8
+<< ACK c8 SV1=1 SV2=0 SV3=1 SV4=0 P1=1 P2=0 MASTER=1 TRIPS=0 MAXON=- STOPPING=0 FLOW=212 UP=8431
+>> ALLOFF c9
+<< ACK c9 ALLOFF                  (P1 OFF now; SV1, SV3 + master OFF 1 s later)
+>> SET c10 P1 1
+<< NAK c10 BUSY
    … 1 s later …
->> STATUS c9
-<< ACK c9 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=0 MAXON=- STOPPING=0 FLOW=230 UP=9502
+>> STATUS c11
+<< ACK c11 SV1=0 SV2=0 SV3=0 SV4=0 P1=0 P2=0 MASTER=0 TRIPS=0 MAXON=- STOPPING=0 FLOW=230 UP=9502
    … Pi goes silent …
 << EVT WATCHDOG ALLOFF
 ```
@@ -147,6 +156,7 @@ change: the interlocks live on the Pi (`edge/edge/interlocks.py`).
 ## Changes
 | PROTO | Firmware | Change |
 |---|---|---|
+| 2 | 0.4.0 | Zone interlock for P1: new `NAK NOZONE` and `EVT NOZONE P1`. PROTO stays 2: message formats are unchanged, and `edge/` handles both through its generic NAK / EVT paths (a refused `SET P1 1` → lockout, the event → warning + `STATUS`) |
 | 2 | 0.3.0 | Safe shutdown order for `ALLOFF`, link watchdog and max-ON (pumps → 1 s → valves → master). Max-ON on any output now shuts the whole system down. New `NAK BUSY`, STATUS `STOPPING` |
 | 1 | 0.2.0 | First frozen version. Added `PROTO`, `FW=` in BOOT/VERSION, `OUTPUTS=`, `MASTER=` polarity, `TRIPS` (replaces `LINK`, which always read OK), MAXON latch + `NAK MAXON` |
 | – | 0.1.0 | Draft (README only) |

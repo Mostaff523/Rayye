@@ -6,7 +6,8 @@
 
 Wire LEDs (5V -> 330 ohm -> LED -> pin, mimics active-LOW) or the relay board to D22-D28 first.
 Watch the LEDs while it runs: each output lights with the master (D28), then goes off.
-Takes about 17 s. Exit code 0 = all checks passed.
+P1 needs a zone valve (firmware 0.4.0+), so SV3 is ON whenever P1 is.
+Takes about 18 s. Exit code 0 = all checks passed.
 """
 import sys
 import time
@@ -17,6 +18,7 @@ port = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM0"
 s = serial.Serial(port, 115200, timeout=0.5)
 n = 0
 failures = 0
+events = []      # EVT lines seen while waiting for replies
 
 
 def readline(timeout=1.0):
@@ -41,6 +43,7 @@ def cmd(text):
         if not line:
             return ""
         if line.startswith("EVT"):
+            events.append(line)
             print(f"      (event: {line})")
             continue
         words = line.split()
@@ -70,18 +73,34 @@ if "PROTO=2" not in cmd("VERSION"):
 check("alloff", cmd("ALLOFF"), "ACK ALLOFF")
 
 for out in ["SV1", "SV2", "SV3", "SV4", "P1", "P2"]:
+    if out == "P1":                      # zone interlock: refused alone, allowed with SV3
+        check("SET P1 1 with no zone valve", cmd("SET P1 1"), "NAK NOZONE")
+        check("  SV3 on for P1", cmd("SET SV3 1"), "ACK SV3=1")
     check(f"SET {out} 1", cmd(f"SET {out} 1"), f"ACK {out}=1")
     st = status()
     check(f"  {out} + MASTER on in STATUS", f"{st.get(out)}{st.get('MASTER')}", "11")
     time.sleep(0.5)
     check(f"SET {out} 0", cmd(f"SET {out} 0"), f"ACK {out}=0")
+    if out == "P1":
+        cmd("SET SV3 0")
 
 check("bad output", cmd("SET SV9 1"), "NAK BADOUT")
 check("bad value", cmd("SET SV1 2"), "NAK BADVAL")
 check("bad command", cmd("FOO"), "NAK BADCMD")
 
-print("      safe shutdown: P1 LED goes OFF first, SV1 + master LEDs ~1 s later ...")
+print("      zone interlock: closing SV3 (the last zone valve) must switch P1 OFF too ...")
+cmd("SET SV3 1")
+cmd("SET P1 1")
+time.sleep(0.5)
+events.clear()
+check("SET SV3 0 with P1 on", cmd("SET SV3 0"), "ACK SV3=0")
+check("  event", " | ".join(events), "EVT NOZONE P1")
+st = status()
+check("  P1 and SV3 OFF", f"P1={st.get('P1')} SV3={st.get('SV3')}", "P1=0 SV3=0")
+
+print("      safe shutdown: P1 LED goes OFF first, SV1 + SV3 + master LEDs ~1 s later ...")
 cmd("SET SV1 1")
+cmd("SET SV3 1")
 cmd("SET P1 1")
 check("ALLOFF", cmd("ALLOFF"), "ACK ALLOFF")
 st = status()

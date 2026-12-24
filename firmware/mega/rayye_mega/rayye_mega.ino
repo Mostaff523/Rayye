@@ -10,6 +10,8 @@
 //     until the Pi sends SET <out> 0 or ALLOFF.
 //   * Safe shutdown (ALLOFF, link watchdog, max-ON): pumps OFF first, valves
 //     PUMP_RUNDOWN_MS after the last pump stopped, then the master relay.
+//   * Zone interlock: P1 can only be ON while SV3 or SV4 is ON. SET P1 1 with
+//     both OFF -> NAK NOZONE; SET <last zone valve> 0 -> P1 OFF first.
 //
 // Protocol: docs/SERIAL_PROTOCOL.md (the contract with edge/). Wiring: config.h.
 // Built on firmware/mega/mega_watchdog_reference.ino.
@@ -96,6 +98,26 @@ void setOutput(uint8_t i, bool on) {
     digitalWrite(OUTPUTS[i].pin, levelFor(false, OUTPUTS[i].activeLow));
     outputOn[i] = false;
     if (!anyOutputOn()) writeMaster(false); // load off first, then the supply
+  }
+}
+
+// Zone interlock: is any zone valve ON, other than output `except` (-1 = none)?
+bool zoneOpen(int8_t except) {
+  for (uint8_t i = 0; i < OUTPUT_COUNT; i++)
+    if (OUTPUTS[i].isZoneValve && outputOn[i] && (int8_t)i != except) return true;
+  return false;
+}
+
+// Zone interlock: zone valve `idx` is about to go OFF by a SET. If it is the last
+// one open, switch OFF every output that needs a zone (P1) first and report it.
+// Safe shutdowns do not come through here: they stop the pumps themselves.
+void stopPumpsBeforeLastZone(int8_t idx) {
+  if (!OUTPUTS[idx].isZoneValve || zoneOpen(idx)) return;
+  for (uint8_t i = 0; i < OUTPUT_COUNT; i++) {
+    if (!OUTPUTS[i].needsZone || !outputOn[i]) continue;
+    setOutput(i, false);
+    Serial.print(F("EVT NOZONE "));
+    Serial.println(OUTPUTS[i].name);
   }
 }
 
@@ -254,7 +276,11 @@ void handleLine(char *line) {
     feedLinkWatchdog();                    // well-formed: the Pi is alive
     if (on && maxOnLatched[idx]) { sendNak(id, "MAXON"); return; }
     if (on && stopping)          { sendNak(id, "BUSY");  return; }
-    if (!on) maxOnLatched[idx] = false;    // SET x 0 = the Pi has seen the cap
+    if (on && OUTPUTS[idx].needsZone && !zoneOpen(-1)) { sendNak(id, "NOZONE"); return; }
+    if (!on) {
+      maxOnLatched[idx] = false;           // SET x 0 = the Pi has seen the cap
+      stopPumpsBeforeLastZone(idx);
+    }
     setOutput(idx, on);
     sendAckStart(id);
     Serial.print(' ');

@@ -45,7 +45,9 @@ Tank rules (edge, not hard interlocks; placeholder numbers in `edge/edge/tank_ru
 The Pi checks every `SET x 1` against these before sending it, and checks the state the Mega
 reports every tick. A breach (stuck relay, wiring fault) → P1 OFF + lockout. A relay the Pi
 did not command is only seen through STATUS, so detection takes up to ~1.2 s while pumping.
-The Mega does **not** enforce these (it only switches outputs; see DECISIONS.md).
+The Mega also enforces **rule 4** itself since firmware 0.4.0 (written 2026-12-24, **not flashed yet**): `SET P1 1` with SV3 and SV4
+both off is refused (`NAK NOZONE`), and closing the last open zone valve switches P1 off first (`EVT NOZONE P1`). Rules 1-3 are
+enforced by the Pi only. See SERIAL_PROTOCOL.md §5.
 
 Start order: SV1/SV2 + SV3/SV4 ON and MV1 open → P1 ON, **at least 3 s after the last valve ON command and only once MV1
 is confirmed open** (whichever is later; `Settings.p1_lead_s`, decided 2026-12-18). This holds for every P1 start (automatic
@@ -59,12 +61,12 @@ watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop ever
 |---|---|---|---|---|---|
 | SV1 | water tank outlet → P1 | solenoid | D22 | 6-ch CH5 | flyback diode across coil |
 | SV2 | fertigation tank outlet → P1 | solenoid | D23 | 6-ch CH6 | flyback diode across coil |
-| SV3 | Zone 1 valve | solenoid | D24 | 6-ch CH4 | flyback diode across coil |
-| SV4 | Zone 2 valve | solenoid | D25 | 6-ch CH2 | flyback diode across coil |
+| SV3 | Zone 1 valve | solenoid | D25 | 6-ch CH2 | flyback diode across coil |
+| SV4 | Zone 2 valve | solenoid | D24 | 6-ch CH4 | flyback diode across coil |
 | P1 | centrifugal main pump | pump | D26 | 6-ch CH1 | check current vs contact rating |
 | P2 | submersible well pump, refills the water tank (assumption) | pump | D27 | 1-ch relay | check current vs contact rating |
 | Master | **not used** (decided 2026-12-22); D28 unconnected | – | – | – | firmware still toggles D28, harmless |
-| – | CH3 unused (SV4 was first listed on IN3, reported on CH2) | – | – | – | |
+| – | CH3 unused | – | – | – | |
 | MV1 | main line after P1 | Tuya smart motorised valve | – | – | Pi controls it locally over Wi-Fi (tinytuya) |
 | Flow meter | after MV1 | input | D2 (interrupt) | – | YF-S201C |
 

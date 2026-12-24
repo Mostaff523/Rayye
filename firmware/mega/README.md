@@ -20,7 +20,7 @@ The Mega only switches outputs. The Pi decides everything (docs/DECISIONS.md).
   Mega's pins float for ~1–2 s while the bootloader runs.
 - **Valve / pump voltages and currents** – unknown. Needed to size the supplies and check the
   pump current against the relay contact rating.
-- **Pin map** – taken from HARDWARE.md "Output map (proposed 2026-11-30)": SV1–SV4 = D22–D25,
+- **Pin map** – taken from HARDWARE.md "Output map (proposed 2026-11-30)": SV1 = D22, SV2 = D23, SV3 = D25, SV4 = D24,
   P1 = D26, P2 = D27, master = D28, flow meter = D2. Confirm when wired.
 - **Max ON time** – 30 min hard cap per output (`VALVE_MAX_ON_MS`, `PUMP_MAX_ON_MS`). Tune later.
 
@@ -31,7 +31,7 @@ That file is the contract with `edge/`; keep it and the firmware in step and bum
 
 Quick reference: `PING`, `SET <out> <0|1>`, `ALLOFF`, `STATUS`, `VERSION`, each as
 `<CMD> <id> [args]` → `ACK <id> …` / `NAK <id> <reason>`; events `EVT BOOT`, `EVT WATCHDOG ALLOFF`,
-`EVT MAXON <out>`. Outputs `SV1 SV2 SV3 SV4 P1 P2`.
+`EVT MAXON <out>`, `EVT NOZONE P1`. Outputs `SV1 SV2 SV3 SV4 P1 P2`.
 
 ## Safety behaviour
 1. **Boot:** every output pin is written OFF before it is made an output; master relay OFF.
@@ -49,6 +49,10 @@ Quick reference: `PING`, `SET <out> <0|1>`, `ALLOFF`, `STATUS`, `VERSION`, each 
    `PUMP_RUNDOWN_MS` (1 s, from the last pump stop) → SV1–SV4 OFF → master OFF. Non-blocking;
    during the wait `STATUS` shows `STOPPING=1` and `SET x 1` gets `NAK <id> BUSY`.
    A hardware-watchdog reset or power loss still drops everything at once.
+7. **Zone interlock (0.4.0):** P1 can only be ON while SV3 or SV4 is ON. `SET P1 1` with both OFF gets
+   `NAK <id> NOZONE`. `SET` of the last open zone valve to 0 while P1 is ON switches P1 OFF first, then the
+   valve straight after (no 1 s wait), and sends `EVT NOZONE P1`. Which outputs are zone valves and which
+   need one is set in the `OUTPUTS` table in `config.h`.
 
 Status LED (D13 "L"): slow 1 Hz blink = link OK; fast 5 Hz blink = waiting for the Pi or link lost.
 
@@ -59,11 +63,12 @@ Do this for D22–D28 (D28 = master).
 
 1. Upload `rayye_mega`. Close the Arduino IDE Serial Monitor.
 2. `pip install pyserial`, then `python bench.py COM5` (your port).
-3. Expect `<< EVT BOOT ... FW=0.3.0 PROTO=2` and all 7 LEDs OFF. On-board L LED blinks fast, then slowly
+3. Expect `<< EVT BOOT ... FW=0.4.0 PROTO=2` and all 7 LEDs OFF. On-board L LED blinks fast, then slowly
    once pings start.
 4. `SET SV1 1` → SV1 LED and master LED ON. `SET SV1 0` → both OFF.
-5. `SET SV2 1`, `SET P1 1` → both on, master on. `SET SV2 0` → master stays on (P1 still on).
-6. `SET SV2 1` again, then `ALLOFF` → P1 LED OFF at once, SV2 LED and master LED OFF about 1 s
+5. `SET SV2 1`, `SET P1 1` → `NAK ... NOZONE`, P1 LED stays OFF. `SET SV3 1`, `SET P1 1` → P1 on.
+   `SET SV2 0` → SV2 off, P1 and master stay on. `SET SV3 0` → `EVT NOZONE P1`, P1, SV3 and master OFF.
+6. `SET SV2 1`, `SET SV3 1`, `SET P1 1`, then `ALLOFF` → P1 LED OFF at once, SV2, SV3 and master LEDs OFF about 1 s
    later (safe shutdown order). `SET P1 1` straight after `ALLOFF` → `NAK ... BUSY`.
 7. `SET SV1 1`, `SET P2 1`, then `pause` → within ~3 s: `EVT WATCHDOG ALLOFF`, P2 LED OFF,
    SV1 + master LEDs OFF 1 s later, L LED fast.
@@ -88,7 +93,7 @@ g++ -std=c++17 -Wall -Wextra -Istubs -I../rayye_mega -x c++ test_protocol.cpp -o
 ./test_protocol
 ```
 It checks every rule in docs/SERIAL_PROTOCOL.md (boot state, each command, every NAK, master
-relay order, link-watchdog boundary, max-ON cap and latch) against stubbed Arduino functions.
+relay order, link-watchdog boundary, max-ON cap and latch, zone interlock) against stubbed Arduino functions.
 It does not replace the LED bench test.
 
 ## Mega simulator (no board)

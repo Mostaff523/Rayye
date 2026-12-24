@@ -7,6 +7,8 @@
 #include <string>
 #include <deque>
 #include <map>
+#include <utility>
+#include <vector>
 #define HIGH 1
 #define LOW 0
 #define OUTPUT 1
@@ -24,7 +26,8 @@ extern unsigned long fakeMillis;
 extern std::map<int,int> pinLevel;
 inline unsigned long millis(){return fakeMillis;}
 inline void delay(unsigned long ms){fakeMillis+=ms;}
-inline void digitalWrite(int p,int v){pinLevel[p]=v;}
+inline std::vector<std::pair<int,int>> pinWrites;   // relay pins only, in order (tests check the switching order)
+inline void digitalWrite(int p,int v){pinLevel[p]=v; if(p!=LED_BUILTIN) pinWrites.push_back({p,v});}
 inline void pinMode(int,int){}
 inline int digitalPinToInterrupt(int p){return p;}
 inline void attachInterrupt(int,void(*)(),int){}

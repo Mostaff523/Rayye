@@ -33,7 +33,7 @@ std::string tick() { Serial.out.clear(); loop(); return Serial.out; }
 // active-LOW (config.h default): ON = LOW, OFF = HIGH
 bool on(int pin)  { return pinLevel[pin] == LOW; }
 bool off(int pin) { return pinLevel[pin] == HIGH; }
-const int SV1 = 22, SV2 = 23, SV3 = 24, P1 = 26, P2 = 27, MASTER = 28;
+const int SV1 = 22, SV2 = 23, SV3 = 25, SV4 = 24, P1 = 26, P2 = 27, MASTER = 28;
 
 bool stopping1(const std::string &id) {
   return send("STATUS " + id).find(" STOPPING=1 ") != std::string::npos;
@@ -63,7 +63,7 @@ int main() {
   // --- boot -----------------------------------------------------------------
   captureResetFlags();
   setup();
-  CHECK_EQ("boot event", Serial.out, "EVT BOOT POWERON FW=0.3.0 PROTO=2\n");
+  CHECK_EQ("boot event", Serial.out, "EVT BOOT POWERON FW=0.4.0 PROTO=2\n");
   bool allOffAtBoot = true;
   for (int p = 22; p <= 28; p++) allOffAtBoot &= off(p);
   CHECK("all outputs + master OFF at boot", allOffAtBoot);
@@ -73,7 +73,7 @@ int main() {
 
   // --- handshake ------------------------------------------------------------
   CHECK_EQ("VERSION", send("VERSION v1"),
-           "ACK v1 FW=0.3.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW "
+           "ACK v1 FW=0.4.0 PROTO=2 RELAY6=ACTIVE_LOW MASTER=ACTIVE_LOW "
            "OUTPUTS=SV1,SV2,SV3,SV4,P1,P2\n");
   CHECK_EQ("PING", send("PING a1"), "ACK a1 PONG\n");
   CHECK_EQ("STATUS idle", statusNoUp("s1"),
@@ -83,11 +83,14 @@ int main() {
   CHECK_EQ("SET SV1 1", send("SET a2 SV1 1"), "ACK a2 SV1=1\n");
   CHECK("SV1 and master ON", on(SV1) && on(MASTER));
   CHECK_EQ("SET is idempotent", send("SET a3 SV1 1"), "ACK a3 SV1=1\n");
+  send("SET a3b SV3 1");                        // P1 needs a zone valve
   CHECK_EQ("lower-case command/output", send("set a4 p1 1"), "ACK a4 P1=1\n");
   CHECK_EQ("SET SV1 0", send("SET a5 SV1 0"), "ACK a5 SV1=0\n");
   CHECK("master stays ON while P1 is ON", off(SV1) && on(P1) && on(MASTER));
   CHECK_EQ("SET P1 0", send("SET a6 P1 0"), "ACK a6 P1=0\n");
-  CHECK("master drops with the last output", off(P1) && off(MASTER));
+  CHECK("master stays ON while SV3 is ON", off(P1) && on(SV3) && on(MASTER));
+  send("SET a6b SV3 0");
+  CHECK("master drops with the last output", off(SV3) && off(MASTER));
   CHECK_EQ("CRLF line ending", send("PING a7\r"), "ACK a7 PONG\n");
   CHECK_EQ("ALLOFF", send("ALLOFF a8"), "ACK a8 ALLOFF\n");
 
@@ -109,12 +112,12 @@ int main() {
   CHECK_EQ("blank line ignored", send(""), "");
 
   // --- link watchdog ----------------------------------------------------------
-  send("SET w1 P1 1");                          // includes the 50 ms master settle
+  send("SET w1 P2 1");                          // includes the 50 ms master settle
   fakeMillis = lastValidCmdMs + 3000;
   CHECK_EQ("no trip at exactly 3000 ms", tick(), "");
   fakeMillis += 1;
   CHECK_EQ("trip after 3000 ms", tick(), "EVT WATCHDOG ALLOFF\n");
-  CHECK("trip: P1 and master OFF", off(P1) && off(MASTER));
+  CHECK("trip: P2 and master OFF", off(P2) && off(MASTER));
   fakeMillis += 5000;
   CHECK_EQ("trip reported once", tick(), "");
   CHECK_EQ("TRIPS counts the trip", statusNoUp("w2"),
@@ -177,7 +180,7 @@ int main() {
   CHECK("valves-only ALLOFF closes at once", off(SV1) && off(MASTER) && !stopping1("o11"));
 
   // The Pi stopped P1 400 ms before ALLOFF: valves wait the remaining 600 ms.
-  send("SET r1 SV2 1"); send("SET r2 P1 1"); send("SET r3 P1 0");
+  send("SET r1 SV2 1"); send("SET r1b SV3 1"); send("SET r2 P1 1"); send("SET r3 P1 0");
   fakeMillis += 400;
   send("ALLOFF r4");
   fakeMillis += 599; tick();
@@ -210,17 +213,86 @@ int main() {
   fakeMillis += 1000; tick();
   CHECK("max-ON: valves + master OFF 1 s later", off(SV2) && off(SV3) && off(MASTER));
   CHECK("only SV2 latched", send("STATUS h4").find(" MAXON=SV2 ") != std::string::npos);
+  send("SET h4b SV3 1");
   CHECK_EQ("P1 not latched", send("SET h5 P1 1"), "ACK h5 P1=1\n");
   CHECK_EQ("SV2 still latched", send("SET h6 SV2 1"), "NAK h6 MAXON\n");
 
   // Max-ON on a pump: pump OFF at once, valve 1 s later.
-  send("ALLOFF h7");
+  send("ALLOFF h7"); fakeMillis += 1000; tick();   // let the P1 run-down finish
   send("SET i1 P2 1"); fakeMillis += 1000; send("SET i2 SV4 1");
   CHECK_EQ("cap on P2 reported once", pingUntilEvent(1900), "EVT MAXON P2\n");
-  CHECK("pump cap: P2 OFF at once, valve still ON", off(P2) && on(25) && on(MASTER));
+  CHECK("pump cap: P2 OFF at once, valve still ON", off(P2) && on(24) && on(MASTER));
   fakeMillis += 1000; tick();
-  CHECK("pump cap: valve + master OFF 1 s later", off(25) && off(MASTER));
+  CHECK("pump cap: valve + master OFF 1 s later", off(24) && off(MASTER));
   send("ALLOFF i3");
+
+  // --- zone interlock: P1 only while SV3 or SV4 is ON -------------------------
+  CHECK_EQ("P1 refused, everything OFF", send("SET n1 P1 1"), "NAK n1 NOZONE\n");
+  CHECK("refused P1: P1 and master stay OFF", off(P1) && off(MASTER));
+  send("SET n2 SV1 1");
+  CHECK_EQ("P1 refused with only a source valve", send("SET n3 P1 1"), "NAK n3 NOZONE\n");
+  CHECK("refused P1 leaves the others alone", off(P1) && on(SV1) && on(MASTER));
+  CHECK_EQ("SET P1 0 always accepted", send("SET n4 P1 0"), "ACK n4 P1=0\n");
+  CHECK_EQ("P2 needs no zone valve", send("SET n5 P2 1"), "ACK n5 P2=1\n");
+  send("SET n6 SV3 1");
+  CHECK_EQ("P1 accepted with SV3", send("SET n7 P1 1"), "ACK n7 P1=1\n");
+  send("SET n8 SV4 1");
+  CHECK_EQ("closing SV3 with SV4 open: no event", send("SET n9 SV3 0"), "ACK n9 SV3=0\n");
+  CHECK("P1 keeps running on SV4", on(P1) && off(SV3) && on(SV4));
+  pinWrites.clear();
+  CHECK_EQ("closing the last zone: event, then ACK", send("SET n10 SV4 0"),
+           "EVT NOZONE P1\nACK n10 SV4=0\n");
+  CHECK("P1 and SV4 OFF", off(P1) && off(SV4));
+  CHECK("P1 was switched OFF before SV4", pinWrites.size() >= 2 &&
+        pinWrites[0] == std::make_pair(P1, HIGH) && pinWrites[1] == std::make_pair(SV4, HIGH));
+  CHECK("P2, SV1 and master untouched", on(P2) && on(SV1) && on(MASTER));
+  CHECK("STATUS: P1=0, no latch, not stopping", statusNoUp("n11").find(
+        "SV1=1 SV2=0 SV3=0 SV4=0 P1=0 P2=1 MASTER=1 TRIPS=3 MAXON=- STOPPING=0") != std::string::npos);
+  CHECK_EQ("P1 refused again", send("SET n12 P1 1"), "NAK n12 NOZONE\n");
+  send("SET n13 SV4 1");
+  CHECK_EQ("P1 accepted with SV4", send("SET n14 P1 1"), "ACK n14 P1=1\n");
+  CHECK_EQ("closing an already closed zone: P1 stays", send("SET n15 SV3 0"), "ACK n15 SV3=0\n");
+  CHECK("P1 still ON", on(P1) && on(SV4));
+  send("SET n16 P1 0");
+  CHECK_EQ("last zone closed with P1 OFF: no event", send("SET n17 SV4 0"), "ACK n17 SV4=0\n");
+  send("ALLOFF n18"); fakeMillis += 1000; tick();
+
+  // The interlock stop starts the pump run-down: ALLOFF still holds SV1 for 1 s.
+  send("SET n20 SV1 1"); send("SET n21 SV3 1"); send("SET n22 P1 1"); send("SET n23 SV3 0");
+  send("ALLOFF n24");
+  fakeMillis += 999; tick();
+  CHECK("run-down counts from the interlock stop", on(SV1));
+  fakeMillis += 1; tick();
+  CHECK("SV1 + master OFF after the run-down", off(SV1) && off(MASTER));
+
+  // Safe shutdowns keep their order and do not report NOZONE. BUSY and MAXON win.
+  send("SET n30 SV3 1"); send("SET n31 P1 1");
+  CHECK_EQ("ALLOFF: no NOZONE event", send("ALLOFF n32"), "ACK n32 ALLOFF\n");
+  CHECK("ALLOFF: P1 OFF, SV3 waits", off(P1) && on(SV3));
+  CHECK_EQ("SET SV3 0 while stopping: no event", send("SET n33 SV3 0"), "ACK n33 SV3=0\n");
+  send("SET n34 SV3 1"); fakeMillis += 1000; tick();
+  send("SET n35 SV3 1"); send("SET n36 P1 1");
+  fakeMillis = lastValidCmdMs + 3001;
+  CHECK_EQ("watchdog with P1: no NOZONE event", tick(), "EVT WATCHDOG ALLOFF\n");
+  CHECK("watchdog: P1 OFF first", off(P1) && on(SV3));
+  CHECK_EQ("BUSY wins over NOZONE", send("SET n37 P1 1"), "NAK n37 BUSY\n");
+  fakeMillis += 1000;
+  CHECK_EQ("valves close quietly after the run-down", tick(), "");
+  CHECK("watchdog: SV3 + master OFF 1 s later", off(SV3) && off(MASTER));
+  send("SET n40 SV3 1"); fakeMillis += 1000; send("SET n41 P1 1");
+  CHECK_EQ("cap on the only zone valve: MAXON, no NOZONE", pingUntilEvent(1900), "EVT MAXON SV3\n");
+  CHECK("zone cap: P1 OFF first", off(P1) && on(SV3));
+  fakeMillis += 1000; tick();
+  CHECK("zone cap: SV3 + master OFF 1 s later", off(SV3) && off(MASTER));
+  send("ALLOFF n42");
+  send("SET n43 SV3 1"); send("SET n44 P1 1"); fakeMillis += 1000; send("SET n45 SV4 1");
+  for (int k = 0; k < 1801; k++) { fakeMillis += 1000; send("PING q"); }
+  CHECK_EQ("MAXON wins over NOZONE", send("SET n46 P1 1"), "NAK n46 MAXON\n");
+  send("ALLOFF n47");
+
+  // A NOZONE refusal is a well-formed command: it feeds the link watchdog.
+  fakeMillis += 2000; send("SET n50 P1 1"); fakeMillis += 2000;
+  CHECK_EQ("NAK NOZONE feeds the watchdog", tick(), "");
 
   // --- flow meter ---------------------------------------------------------------
   onFlowPulse(); onFlowPulse(); onFlowPulse();
