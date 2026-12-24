@@ -9,8 +9,8 @@
 `edge/edge/service.py` turns the env file into the `edge.main` command line, reads the cloud
 token itself (never in a unit file, a command or the journal – the journal only names the file):
 `~/rayye/.device_token` (this Pi's own per-device token) when that file exists, else
-`~/rayye/.alpha_token` (shared token, alpha only). It forces `SIMULATION_MODE=true` (MV1 stays
-simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=production` unless
+`~/rayye/.alpha_token` (shared token, alpha only). It forces `SIMULATION_MODE=true`
+and refuses `RAYYE_CLOUD=production` unless
 `~/rayye/.device_token` exists **and** `RAYYE_PROD_URL` is set to an https URL (step 13).
 
 > **Watering thresholds from the app:** with a cloud on, the edge reads `GET /devices/{id}/config`
@@ -25,10 +25,10 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
 > `LOCKED OUT (kept from an earlier run)` and nothing waters until the cloud `reset_lockout`
 > command or, by hand, `sudo systemctl stop rayye-edge` then one run with `--reset-lockout`
 > (step 6 command + `RAYYE_ARGS="--reset-lockout"` for that run only), then `start` again.
-> **MV1 is simulated by default.** `RAYYE_MV1=tuya` in `edge.service.env` drives the real Tuya
-> valve: id + local key come from `~/rayye/devices.json` (tinytuya wizard, Pi only, never copied
-> into the repo or printed). Until the real valve has been tested by hand, run with no water in
-> the pipes (bench / soak test).
+> **MV1 was removed (2026-12-24):** it must sit unpowered in the OPEN position. Old `RAYYE_MV1*` /
+> `RAYYE_TUYA_DEVICES` lines in `edge.service.env` are ignored (the journal names them) and can be
+> deleted. A `--mv1…` or `--tuya-devices` flag inside `RAYYE_ARGS` must be deleted: it is now an
+> unknown flag (exit code 2). A lockout stored for an MV1 failure is cleared like any other.
 > **No-flow (dry-pump) check is ON** with a real Mega port: on a dry bench the first pump run
 > locks out ("no flow"). For a dry bench / soak test add `--bench` to `RAYYE_ARGS`, and
 > **remove it before any water goes in**.
@@ -46,7 +46,7 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
    scp -r edge/edge edge/tests edge/deploy edge/requirements.txt mostaff523@<pi-ip>:~/rayye/
    ```
 2. **Install the Python packages** into the venv. `requirements.txt` has everything the
-   service needs: `pyserial` (real Mega), `bleak` (BLE sensors) and `tinytuya` (real MV1).
+   service needs: `pyserial` (real Mega) and `bleak` (BLE sensors).
    ```
    cd ~/rayye && source .venv/bin/activate
    pip install -r requirements.txt
@@ -82,13 +82,13 @@ simulated unless `RAYYE_MV1=tuya`, see below) and refuses `RAYYE_CLOUD=productio
    sudo systemctl daemon-reload
    ```
 8. **Start it and watch the log.** The first line is `rayye-edge: python -m edge.main …`,
-   then `Mega link up (FW=0.3.0 PROTO=2)` and a status line every 60 s.
+   then `Mega link up (FW=0.4.0 PROTO=2)` (`FW=0.3.0` until the Mega is reflashed) and a status line every 60 s.
    ```
    sudo systemctl start rayye-edge
    journalctl -u rayye-edge -f
    ```
 9. **Check the stop path:** `stop` sends SIGTERM → the journal shows P1/P2 OFF, 1 s later
-   valves OFF, MV1 closed, `Controller stopped`.
+   valves OFF, `Controller stopped`.
    ```
    sudo systemctl stop rayye-edge
    ```

@@ -18,7 +18,7 @@
 
 ## Physical system
 - 2 × 1 m plant bed over a water reservoir; Field A and Field B.
-- Outputs: SV1–SV4 solenoid valves, MV1 (Tuya smart motorised valve), 2 pumps.
+- Outputs: SV1–SV4 solenoid valves, 2 pumps. (MV1 was removed 2026-12-24.)
 - Inputs: soil moisture (ESP32 nodes), flow meter, reservoir level.
 
 ## Responsibilities
@@ -95,7 +95,7 @@ Fixed set, seeded on start; mirrors HARDWARE.md. The state is **what the Pi last
 | SV4 | solenoid | mega | Zone 2 valve | 2 |
 | P1 | pump | mega | main pump | – |
 | P2 | pump | mega | well pump, refills water tank (assumption) | – |
-| MV1 | motorised-valve | tuya | main line after P1 | – |
+| MV1 | motorised-valve | tuya | removed 2026-12-24; the backend registry row is still there, cleanup pending | – |
 
 - `GET /actuators` → `[{"id":"SV1","kind":"solenoid","controller":"mega","role":"…","zone_id":null,"enabled":true,"state":"on"|"off"|null,"state_at":<t>|null,"state_received_at":<t>|null}]`
 - `GET /actuators/{id}` → one record, 404 if unknown.
@@ -257,10 +257,10 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
 - **ACK meaning:** `done` for `water_zone` = the run **started** (not finished); `rejected` = the Pi refused (lockout, tank empty,
   rain, link down, busy, interlock, unknown zone); `failed` = edge error / restart / control loop busy.
 - **Cloud cap = Pi cap:** the cloud rejects `duration_s` > 600 (422), same as the Pi's `max_run_s` (600 s -> `rejected`).
-  `set_actuator` works for SV1-SV4 and P2 only; **P1 and MV1 are refused** (they only run inside a zone run); the Pi checks
+  `set_actuator` works for SV1-SV4 and P2 only; **P1 is refused** (it only runs inside a zone run); the Pi checks
   the hard interlocks against the real output state. A commanded run ignores wet soil; every safety stop still applies.
   `stop_all` stops the run and manual outputs in the safe shutdown order.
 - **Records sent:** `soil_moisture` (zone, node `esp32-<zone>`, sensor) / `tank_level` (`tank-water`, `tank-fert`) / `flow`
-  (`litres_total` since edge start) every 30 s; `actuator_state` on change (SV1-4, P1, P2, MV1); `event` for every logged event,
+  (`litres_total` since edge start) every 30 s; `actuator_state` on change (SV1-4, P1, P2); `event` for every logged event,
   lockouts with `alert: actuator_failure`. Ids `<edge uuid>-<outbox row id>`. 200 -> rows synced, `rejected` ids settled + logged;
   422 -> batch halved until the bad record is isolated and dropped.

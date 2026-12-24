@@ -1,16 +1,17 @@
 """SIMULATION_MODE stand-ins: a Python Mega and a tiny plant-bed model.
 
-SimulatedMega behaves like firmware 0.3.0 (PROTO=2, rayye_mega.ino): boot OFF,
+SimulatedMega behaves like firmware 0.4.0 (PROTO=2, rayye_mega.ino): boot OFF,
 EVT BOOT after the port opens, link watchdog (3 s), MAXON cap + latch, master
 relay, FLOW pulse counter, STATUS/VERSION replies, and the safe shutdown used by
 ALLOFF / watchdog / max-ON (pumps OFF -> 1 s after the last pump stop -> valves
-OFF -> master OFF; STOPPING=1 and NAK BUSY meanwhile). It is a *transport* for
+OFF -> master OFF; STOPPING=1 and NAK BUSY meanwhile), and the zone interlock (P1 only
+with SV3 or SV4 on: NAK NOZONE / EVT NOZONE P1). It is a *transport* for
 MegaLink, so edge code cannot tell it from the USB port. `transitions` logs every
 output change so the checks can prove no valve closed under a running pump.
 
 World is the plant: water + fertigation tanks, P2 refill, soil moisture (2 sensors
-per zone), rain, and flow (P1 on + one source valve + MV1 open + a zone valve open ->
-water flows). It feeds the Mega's FLOW counter, stands in for the ESP32 soil nodes
+per zone), rain, and flow (P1 on + one source valve + a zone valve open -> water
+flows). It feeds the Mega's FLOW counter, stands in for the ESP32 soil nodes
 and the ultrasonic tank sensors, and records any interlock breach.
 
 Both run on a clock (now()/sleep()), so the checks can use FakeClock and run
@@ -22,7 +23,7 @@ import random
 from edge.interlocks import MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, ZONE_VALVES, violations
 from edge.mega_link import OUTPUTS, PUMPS
 
-FW = "0.3.0"
+FW = "0.4.0"
 LINK_TIMEOUT_S = 3.0
 MAX_ON_S = 30 * 60
 BOOT_DELAY_S = 1.5        # bootloader time after the DTR reset
@@ -190,6 +191,17 @@ class SimulatedMega:
             if not self.any_on:
                 self.master = False
 
+    def _zone_open(self, but=None):
+        """Is any zone valve ON, other than `but`?"""
+        return any(self.outputs[v] for v in ZONE_VALVES if v != but)
+
+    def _stop_pump_before_last_zone(self, name):
+        """A SET is about to close zone valve `name`. If it is the last one open, P1 goes OFF
+        first (no 1 s run-down). Safe shutdowns do not come through here."""
+        if name in ZONE_VALVES and not self._zone_open(but=name) and self.outputs[MAIN_PUMP]:
+            self._set(MAIN_PUMP, False)
+            self._send(f"EVT NOZONE {MAIN_PUMP}")
+
     def _start_safe_shutdown(self):
         """Step 1: pumps OFF now; valves follow in _service_shutdown()."""
         for name in PUMPS:
@@ -243,8 +255,11 @@ class SimulatedMega:
                 return self._send(f"NAK {cid} MAXON")
             if on and self.stopping:
                 return self._send(f"NAK {cid} BUSY")
+            if on and name == MAIN_PUMP and not self._zone_open():
+                return self._send(f"NAK {cid} NOZONE")
             if not on:
                 self.latched[name] = False
+                self._stop_pump_before_last_zone(name)
             self._set(name, on)
             self._send(f"ACK {cid} {name}={args[1]}")
 
@@ -281,8 +296,8 @@ class World:
     """The plant (docs/HARDWARE.md):
 
         water tank -SV1-+
-                        +-> P1 -> MV1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
-        fert. tank -SV2-+                            +-SV4-> Zone 2 (SM2A, SM2B)
+                        +-> P1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
+        fert. tank -SV2-+                     +-SV4-> Zone 2 (SM2A, SM2B)
         well -> P2 -> water tank (refill)
 
     speed > 1 makes soil and tanks change faster (protocol timing stays real).
@@ -290,12 +305,11 @@ class World:
     checks assert it stays empty, independently of what the controller thinks.
     """
 
-    def __init__(self, clock, mega, mv1, sensor_valves, speed=1.0, seed=None,
+    def __init__(self, clock, mega, sensor_valves, speed=1.0, seed=None,
                  moisture=None, tanks=None, tank_litres=None, nominal_lpm=6.0,
                  refill_lpm=4.0, dry_pct_per_min=0.3, wet_pct_per_min=2.0):
         self.clock = clock
         self.mega = mega
-        self.mv1 = mv1
         self.sensor_valves = dict(sensor_valves)   # {"SM1A": "SV3", ...}
         self.speed = speed
         self.rng = random.Random(seed)
@@ -321,7 +335,7 @@ class World:
     def flow_lpm(self):
         out = self.outputs()
         sources = self._sources(out)
-        if (self.pipe_blocked or not out.get(MAIN_PUMP) or self.mv1.state != "open"
+        if (self.pipe_blocked or not out.get(MAIN_PUMP)
                 or not any(out.get(v) for v in ZONE_VALVES) or not sources
                 or any(self.tanks[s] <= 0 for s in sources)):
             return 0.0
@@ -333,7 +347,7 @@ class World:
         self._last = now
         out = self.outputs()
 
-        broken = violations(out, self.mv1.state == "open")
+        broken = violations(out)
         if broken and (not self.breaches or self.breaches[-1][1] != broken):
             self.breaches.append((now, broken))
 

@@ -15,7 +15,7 @@ Funder (QUATTRONIX): technical support only, no equipment; they attend the deliv
 
 ## Week 2 – by Thu 2026-12-10
 - [ ] ESP32 + Pi BLE receiver: final layout 2 boards (esp32-1 = 4 soil sensors on GPIO 32-35, esp32-3 = both tank ultrasonics; esp32-2 retired). Firmware 0.2.0 and the Pi decoder for the 4-sensor soil node are done 2026-12-21 (offline tests only: check_ble 20/20, both roles compile). BLE tests reported passed by Mostafa (no numbers). Still to do: flash the Rayye sketch, see the 4-channel packet on the Pi, calibrate, a `--sensors ble` run
-- [ ] Relays wired to SV1–SV4, pumps, MV1; manual test of each output (2026-12-12: coils click from the Mega, no loads, channel mapping and P1 not confirmed; master relay not fitted; separate 5 V coil supply and the soak still to do) | 2026-12-22: channel mapping done and every output (SV1-SV4, P2, P1 via a zone run) driven from the phone app; no master relay; Pi undervoltage and USB drops open; relay drop test not finished
+- [ ] Relays wired to SV1–SV4, pumps (MV1 removed 2026-12-24); manual test of each output (2026-12-12: coils click from the Mega, no loads, channel mapping and P1 not confirmed; master relay not fitted; separate 5 V coil supply and the soak still to do) | 2026-12-22: channel mapping done and every output (SV1-SV4, P2, P1 via a zone run) driven from the phone app; no master relay; Pi undervoltage and USB drops open; relay drop test not finished
 - [x] Backend v0.4 (alpha.4, PR #5): actuators, command queue with ACK, telemetry batches from the Pi,
       Firebase ID-token verification – merged and deployed to the alpha container (alpha.5 on 2026-12-02; production still 0.3.2)
 - [x] Edge cloud client for v0.4: command poller + telemetry uploader (PR #7, offline tests only)
@@ -40,7 +40,7 @@ Funder (QUATTRONIX): technical support only, no equipment; they attend the deliv
 
 ## Fallbacks (decided in advance)
 - BLE unreliable → ESP32 sends to the Pi over Wi-Fi.
-- MV1 (Tuya) unreliable → plain 12 V motorised ball valve via a relay.
+- ~~MV1 (Tuya) unreliable → 12 V ball valve via a relay~~: MV1 removed from the design 2026-12-24.
 - Flutter late → 3 screens only: live dashboard, manual control, alerts.
 - Bed install late → bench-rig demo, bed as final step.
 

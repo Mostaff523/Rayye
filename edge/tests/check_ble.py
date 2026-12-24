@@ -404,8 +404,7 @@ class VirtualNodes:
 def make(folder, name="t", cfg=None, replace_set=("soil", "tanks"), settings=None, **kwargs):
     clock = FakeClock()
     storage = Storage(Path(folder) / f"{name}.db")
-    controller, mega, world = build_simulation(clock, settings or Settings(print_s=1e9), storage, mv1_travel_s=0,
-                                               mv1_async=False, **kwargs)
+    controller, mega, world = build_simulation(clock, settings or Settings(print_s=1e9), storage, **kwargs)
     cfg = cfg or BleConfig()
     cache = NodeCache(cfg, clock=clock.now)
     install(controller, cfg, cache=cache, replace=replace_set)

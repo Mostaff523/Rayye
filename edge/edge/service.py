@@ -17,12 +17,11 @@ token, alpha.6) when that file exists, else ~/rayye/.alpha_token (shared token, 
     RAYYE_DB=data/edge.db     SQLite log (relative to ~/rayye)
     RAYYE_STATUS_S=60         status line in the journal every N s (edge.main default is 2 s)
     RAYYE_ALPHA_URL           override the alpha URL (default http://127.0.0.1:8001)
-    RAYYE_MV1=sim             sim | tuya - read by edge.main itself (with RAYYE_TUYA_DEVICES,
-                              RAYYE_MV1_NAME, RAYYE_MV1_IP, RAYYE_MV1_DPS); the Tuya id + key
-                              stay in devices.json and never reach a command line
+    RAYYE_MV1*, RAYYE_TUYA_DEVICES   ignored (MV1 was removed 2026-12-24): an old env file still
+                              starts; the journal names the settings that can be deleted
 
 SIMULATION_MODE is forced to true: edge.main refuses SIMULATION_MODE=false for now; the real
-parts are chosen one by one (--port, --sensors ble in RAYYE_ARGS, RAYYE_MV1=tuya).
+parts are chosen one by one (--port, --sensors ble in RAYYE_ARGS).
 """
 
 import functools
@@ -37,6 +36,8 @@ DEVICE_TOKEN_FILE = ".device_token"
 ALPHA_TOKEN_FILE = ".alpha_token"
 # Flags the service sets itself, or that only make sense in a test run.
 RESERVED_FLAGS = ("--port", "--db", "--cloud", "--duration", "--scenario", "--mega-sim")
+# Settings of the removed MV1 valve: old env files may still have them. Never an error.
+OBSOLETE_ENV = ("RAYYE_MV1", "RAYYE_MV1_NAME", "RAYYE_MV1_IP", "RAYYE_MV1_DPS", "RAYYE_TUYA_DEVICES")
 
 
 class ServiceConfigError(Exception):
@@ -131,6 +132,10 @@ def main():
         token_note = f" | token file: {DEVICE_TOKEN_FILE if production else token_path(BASE_DIR).name}"
     print("rayye-edge: python -m edge.main " + " ".join(shlex.quote(a) for a in argv)
           + f" | cloud: {updates.get('API_BASE_URL', 'off')}{token_note} | status every {status_s:g} s", flush=True)
+    obsolete = [name for name in OBSOLETE_ENV if name in os.environ]
+    if obsolete:                    # names only, never the values
+        print(f"rayye-edge: ignored, MV1 was removed (delete from edge.service.env): {', '.join(obsolete)}",
+              flush=True)
     return edge_main.main(argv)
 
 

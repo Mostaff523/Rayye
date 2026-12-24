@@ -433,7 +433,7 @@ def t_stop_all(folder):
     assert a[3][1] == "done" and "nothing was running" in a[3][2]
     n = names(mega)
     assert n.index("P1 0") < n.index("SV3 0"), "safe order: pump before valves"
-    assert c.phase == "idle" and not mega.any_on and c.mv1.state == "closed" and c.lockout is None
+    assert c.phase == "idle" and not mega.any_on and c.lockout is None
     # a command-ended run is not followed by a soak period
     assert c.last_run_end.get("1") is None
 
@@ -473,7 +473,8 @@ def t_set_actuator(folder):
     assert a[1][1] == "done" and a[2][1] == "done" and a[4][1] == "done", a
     assert a[7][1] == "rejected" and "interlock" in a[7][2], "SV1 while SV2 is on"
     assert a[3][1] == "rejected" and "water_zone" in a[3][2]
-    assert a[5][1] == "rejected" and a[6][1] == "rejected"
+    assert a[5][1] == "rejected" and "unknown or unsupported" in a[5][2], "MV1 was removed 2026-12-24"
+    assert a[6][1] == "rejected"
     assert a[9][1] == "rejected" and "manual outputs" in a[9][2]
     n = names(mega)
     assert "P1 1" not in n
@@ -519,7 +520,8 @@ def t_records_queued(folder):
     assert all(d["node_id"] in ("esp32-1", "esp32-2") and d["zone_id"] in (1, 2) for d in soil)
     assert {r["data"]["sensor_id"] for r in rows if r["kind"] == "tank_level"} == {"tank-water", "tank-fert"}
     states = [(r["data"]["actuator"], r["data"]["on"]) for r in rows if r["kind"] == "actuator_state"]
-    assert ("P1", True) in states and ("P1", False) in states and ("MV1", True) in states
+    assert ("P1", True) in states and ("P1", False) in states
+    assert {name for name, _ in states} == {"SV1", "SV2", "SV3", "SV4", "P1", "P2"}, "MV1 is never reported"
     assert states.count(("P1", True)) == 1, "state records are written on change only"
     assert any(r["kind"] == "event" and r["data"]["severity"] == "info" for r in rows)
     ids = [r["id"] for r in rows]

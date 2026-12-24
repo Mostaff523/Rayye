@@ -5,8 +5,8 @@ Runs in virtual time (FakeClock), so minutes of simulated operation take ~1 s.
 
 Hydraulics under test (docs/HARDWARE.md):
     water tank -SV1-+
-                    +-> P1 -> MV1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
-    fert. tank -SV2-+                            +-SV4-> Zone 2 (SM2A, SM2B)
+                    +-> P1 -> flow meter -+-SV3-> Zone 1 (SM1A, SM1B)
+    fert. tank -SV2-+                     +-SV4-> Zone 2 (SM2A, SM2B)
 Every run also asserts (unless the test injects a fault):
   * World saw no interlock breach, and
   * the Mega never closed a valve while a pump ran or within 1 s of the last pump stop
@@ -32,8 +32,7 @@ def make(folder, name="t", **kwargs):
     clock = FakeClock()
     storage = Storage(Path(folder) / f"{name}.db")
     settings = kwargs.pop("settings", None) or Settings(print_s=1e9)
-    controller, mega, world = build_simulation(clock, settings, storage, mv1_travel_s=0,
-                                               mv1_async=False, **kwargs)
+    controller, mega, world = build_simulation(clock, settings, storage, **kwargs)
     return clock, controller, mega, world, storage
 
 
@@ -103,34 +102,27 @@ def check(title, fn):
 def t_interlock_rules(folder):
     off = {n: False for n in ("SV1", "SV2", "SV3", "SV4", "P1", "P2")}
     path = dict(off, SV1=True, SV3=True)
-    assert violations(dict(path, P1=True), mv1_open=True) == []
-    assert violations(dict(off, SV1=True, SV2=True), mv1_open=False) == ["SV1 and SV2 open together"]
-    assert "P1 on with 0 source valves open" in violations(dict(off, SV3=True, P1=True), True)
-    assert "P1 on with 2 source valves open" in violations(dict(path, SV2=True, P1=True), True)
-    assert violations(dict(path, P1=True), mv1_open=False) == ["P1 on with MV1 not open"]
-    assert violations(dict(off, SV1=True, P1=True), True) == ["P1 on with no zone valve open"]
-    assert violations(dict(path, SV4=True, P1=True), True) == [], "both zones is allowed"
+    assert violations(dict(path, P1=True)) == []
+    assert violations(dict(off, SV1=True, SV2=True)) == ["SV1 and SV2 open together"]
+    assert "P1 on with 0 source valves open" in violations(dict(off, SV3=True, P1=True))
+    assert "P1 on with 2 source valves open" in violations(dict(path, SV2=True, P1=True))
+    assert violations(dict(off, SV1=True, P1=True)) == ["P1 on with no zone valve open"]
+    assert violations(dict(path, SV4=True, P1=True)) == [], "both zones is allowed"
     # Switching ON is checked, the rest is not.
-    assert check_switch_on(dict(off, SV1=True), False, "SV2") == "SV1 and SV2 open together"
-    assert check_switch_on(path, True, "P1") is None
-    assert "MV1" in check_switch_on(path, False, "P1")
-    assert check_switch_on(dict(off, SV1=True), True, "P1") == "P1 on with no zone valve open"
-    assert check_switch_on(off, False, "SV3") is None
-    assert check_switch_on(off, False, "P2") is None, "P2 has no interlock yet (TBD)"
+    assert check_switch_on(dict(off, SV1=True), "SV2") == "SV1 and SV2 open together"
+    assert check_switch_on(path, "P1") is None
+    assert check_switch_on(dict(off, SV1=True), "P1") == "P1 on with no zone valve open"
+    assert check_switch_on(off, "SV3") is None
+    assert check_switch_on(off, "P2") is None, "P2 has no interlock yet (TBD)"
 
 
 # --------------------------------------------------------------------------- runs
 def t_normal(folder):
     clock, c, mega, world, storage = make(folder)
-    mv1_opened = []
-    real_open = c.mv1.valve.open
-    c.mv1.valve.open = lambda: (mv1_opened.append(clock.now()), real_open())[1]
-
     run(c, clock, 40, world=world)
     s = sets(mega)
     n = [x for _, x in s]
     assert n[:3] == ["SV1 1", "SV3 1", "P1 1"], n
-    assert mv1_opened and mv1_opened[0] <= s[2][0], "MV1 must open before P1"
     t_p_off = s[n.index("P1 0")][0]
     for valve in ("SV3 0", "SV1 0"):
         assert n.index("P1 0") < n.index(valve), "pump off before valves off"
@@ -140,7 +132,7 @@ def t_normal(folder):
     assert min(world.moisture["SM1A"], world.moisture["SM1B"]) >= 40.0, world.moisture
     assert "SV4 1" not in n and "SV2 1" not in n, "zone 2 not dry, source = water"
     assert world.litres_used["fert"] == 0 and world.litres_used["water"] > 0
-    assert not mega.any_on and c.mv1.state == "closed" and c.phase == "idle"
+    assert not mega.any_on and c.phase == "idle"
     assert c.lockout is None
     assert any("run finished (wet" in e for e in events(storage)), events(storage)
     assert mega.trips == 0, "keep-alive must never let the Mega watchdog trip"
@@ -519,238 +511,6 @@ def t_stop_all_holds_auto_refill(folder):
     assert any("P2 refill OFF: cloud stop_all" in e for e in events(storage)), events(storage)
 
 
-# --------------------------------------------------------------------------- MV1 (Tuya)
-# FAKE values only - the real id / local key live in devices.json on the Pi.
-FAKE_ID, FAKE_KEY = "fakeDevId0123456789", "fakeLocalKey!0123"
-
-
-class FakeTuyaDevice:
-    """Stands in for tinytuya.OutletDevice. mode: ok | slow (dps follows after 3 reads) |
-    stuck (never moves) | offline (tinytuya error dicts) | raise (exceptions quoting the secrets)."""
-    instances = []
-
-    def __init__(self, dev_id, address=None, local_key="", version=3.1, **kwargs):
-        self.args = {"id": dev_id, "address": address, "key": local_key, "version": version, **kwargs}
-        self.mode, self.dps, self.target, self.reads, self.sets = "ok", {"1": True}, None, 0, []
-        FakeTuyaDevice.instances.append(self)
-
-    def set_socketTimeout(self, s):
-        self.args["socket_timeout"] = s
-
-    def set_socketRetryLimit(self, n):
-        self.args["retry_limit"] = n
-
-    def set_value(self, index, value, nowait=False):
-        self.sets.append((index, value))
-        if self.mode == "raise":
-            raise OSError(f"socket to {self.args['id']} failed, key {self.args['key']}")
-        if self.mode == "offline":
-            return {"Error": "Network Error: Device Unreachable", "Err": "905", "Payload": None}
-        if self.mode == "ok":
-            self.dps[index] = value
-        elif self.mode == "slow":
-            self.target, self.reads = (index, value), 0
-        return {"dps": dict(self.dps)}
-
-    def status(self, nowait=False):
-        if self.mode == "raise":
-            raise OSError(f"status {self.args['id']}/{self.args['key']}")
-        if self.mode == "offline":
-            return {"Error": "Network Error: Device Unreachable", "Err": "905", "Payload": None}
-        self.reads += 1
-        if self.mode == "slow" and self.target and self.reads >= 3:
-            self.dps[self.target[0]] = self.target[1]
-        return {"devId": self.args["id"], "dps": dict(self.dps)}
-
-
-FAKE_TINYTUYA = SimpleNamespace(OutletDevice=FakeTuyaDevice)
-
-
-class VirtualTime:
-    """Driver-local time: its polling sleeps must not move the controller's FakeClock
-    (in production the driver runs in MV1Control's worker thread)."""
-    def __init__(self):
-        self.t = 0.0
-
-    def now(self):
-        return self.t
-
-    def sleep(self, s):
-        self.t += s
-
-
-def devices_file(folder, devices, filename="devices.json"):
-    import json
-    path = Path(folder) / filename
-    path.write_text(json.dumps(devices), encoding="utf-8")
-    return path
-
-
-class LogCapture(logging.Handler):
-    def __init__(self):
-        super().__init__(level=logging.DEBUG)
-        self.lines = []
-
-    def emit(self, record):
-        self.lines.append(record.getMessage())
-
-    def __enter__(self):
-        self._levels = {n: logging.getLogger(n).level for n in ("rayye.mv1", "rayye.main")}
-        for n in self._levels:
-            logging.getLogger(n).setLevel(logging.DEBUG)
-        root = logging.getLogger()
-        self._handlers, root.handlers = root.handlers, [self]   # capture only, print nothing
-        return self
-
-    def __exit__(self, *exc):
-        logging.getLogger().handlers = self._handlers
-        for n, level in self._levels.items():
-            logging.getLogger(n).setLevel(level)
-
-
-def no_secrets(*texts):
-    for text in texts:
-        assert FAKE_ID not in str(text) and FAKE_KEY not in str(text), f"secret leaked: {text}"
-
-
-def tuya_valve(folder, mode="ok", **kwargs):
-    from edge.mv1_tuya import make_mv1
-    vt = VirtualTime()
-    path = devices_file(folder, [{"name": "Garden valve", "id": FAKE_ID, "key": FAKE_KEY,
-                                  "ip": "192.168.1.50", "version": "3.4"}])
-    valve = make_mv1("tuya", devices_path=path, tinytuya_module=FAKE_TINYTUYA,
-                     sleep=vt.sleep, monotonic=vt.now, **kwargs)
-    FakeTuyaDevice.instances[-1].mode = mode
-    return valve, FakeTuyaDevice.instances[-1], vt
-
-
-def t_mv1_tuya_driver(folder):
-    from edge.mv1_tuya import MV1ConfigError, MV1Error, load_tuya_device
-    with LogCapture() as logs:
-        # devices.json: one device -> picked; ip / version taken from it; socket limits set.
-        valve, dev, vt = tuya_valve(folder)
-        assert dev.args["id"] == FAKE_ID and dev.args["key"] == FAKE_KEY and dev.args["address"] == "192.168.1.50"
-        assert dev.args["version"] == 3.4 and dev.args["retry_limit"] == 1 and dev.args["connection_retry_limit"] == 1
-        assert valve.state == "unknown" and not valve.simulated, "never assume a position"
-        assert valve.read_state() == "open", "state read: dps 1 True = open"
-        assert valve.close() and valve.state == "closed" and dev.sets[-1] == ("1", False)
-        assert valve.open() and valve.state == "open" and dev.sets[-1] == ("1", True)
-        # Slow valve: confirmed once the data point follows (polls, no failure).
-        dev.mode = "slow"
-        assert valve.close() and valve.state == "closed" and vt.t >= 2.0
-        # Stuck valve: no confirmation within the travel timeout -> MV1Error, state unknown,
-        # the set command was re-sent while waiting.
-        dev.mode, vt.t, n_sets = "stuck", 0.0, len(dev.sets)
-        try:
-            valve.open()
-            raise AssertionError("expected MV1Error")
-        except MV1Error as error:
-            assert "not confirmed 'open' within 15 s" in str(error) and "still False" in str(error), error
-            stuck_msg = str(error)
-        assert valve.state == "unknown" and 15.0 <= vt.t <= 16.5, vt.t
-        assert len(dev.sets) - n_sets >= 3, "re-sent every 5 s"
-        # Offline: tinytuya error dict -> MV1Error with the error text + code; read -> unknown.
-        dev.mode = "offline"
-        try:
-            valve.close()
-            raise AssertionError("expected MV1Error")
-        except MV1Error as error:
-            assert "Device Unreachable (Err 905)" in str(error), error
-            offline_msg = str(error)
-        assert valve.read_state() == "unknown"
-        # Exceptions that quote the id / key are redacted.
-        dev.mode = "raise"
-        try:
-            valve.open()
-            raise AssertionError("expected MV1Error")
-        except MV1Error as error:
-            assert "OSError" in str(error) and "***" in str(error), error
-            raise_msg = str(error)
-        no_secrets(stuck_msg, offline_msg, raise_msg, repr(valve), valve.status(), *logs.lines)
-        # Several devices: --mv1-name picks one (case-insensitive); otherwise a clear error.
-        two = devices_file(folder, [{"name": "Lamp", "id": "x1", "key": "k1"},
-                                    {"name": "MV1 valve", "id": FAKE_ID, "key": FAKE_KEY}], "two.json")
-        assert load_tuya_device(two, name="mv1 VALVE")["id"] == FAKE_ID
-        assert load_tuya_device(two, name="mv1 VALVE")["ip"] == "" and \
-            load_tuya_device(two, name="mv1 VALVE")["version"] == 3.3
-        errors = []
-        for path, name in ((two, None), (two, "Pump"), (Path(folder) / "missing.json", None),
-                           (devices_file(folder, [{"name": "MV1", "id": FAKE_ID}], "nokey.json"), None)):
-            try:
-                load_tuya_device(path, name=name)
-                raise AssertionError("expected MV1ConfigError")
-            except MV1ConfigError as error:
-                errors.append(str(error))
-        assert "holds 2 devices" in errors[0] and "0 devices named 'Pump'" in errors[1], errors
-        assert "not found" in errors[2] and "no id or no local key" in errors[3], errors
-        no_secrets(*errors)
-        # No ip in devices.json -> tinytuya auto-discovery; RAYYE_MV1_IP override wins.
-        valve2, dev2, _ = tuya_valve(folder, address="10.0.0.9")
-        assert dev2.args["address"] == "10.0.0.9"
-
-
-def t_mv1_tuya_run_and_failure(folder):
-    # Real driver (fake tinytuya) behind MV1Control: a normal run opens it before P1 and
-    # closes it after the valves; a valve that never confirms 'open' -> MV1 failure lockout,
-    # P1 never ON. No id / key in events, logs or the status line.
-    dry = {"SM1A": 20, "SM1B": 20, "SM2A": 60, "SM2B": 60}
-    with LogCapture() as logs:
-        valve, dev, _ = tuya_valve(folder)
-        dev.dps["1"] = False
-        clock, c, mega, world, storage = make(folder, valve=valve, moisture=dry)
-        run(c, clock, 120, world=world)
-        assert "P1 1" in names(mega) and c.lockout is None, (names(mega), c.lockout)
-        # unknown at start -> closed while idle; open for the run; closed after it (+ at shutdown)
-        assert dev.sets[:3] == [("1", False), ("1", True), ("1", False)], dev.sets
-        assert valve.state == "closed"
-        ok_lines = events(storage) + [c.status_line()]
-
-        valve, dev, _ = tuya_valve(folder, mode="stuck")
-        dev.dps["1"] = False
-        clock, c, mega, world, storage = make(folder, name="t2", valve=valve, moisture=dry)
-        run(c, clock, 30, world=world)
-        assert c.lockout and "MV1 did not reach 'open'" in c.lockout and "not confirmed" in c.lockout, c.lockout
-        assert "P1 1" not in names(mega), names(mega)
-        assert any("LOCKOUT: MV1" in e for e in events(storage)), events(storage)
-        no_secrets(*ok_lines, *events(storage), c.status_line(), *logs.lines)
-
-
-def t_main_mv1_select(folder):
-    # main(): --mv1 tuya with devices.json -> real driver (fake tinytuya), id/key never printed;
-    # missing devices.json -> exit 2 (config error, systemd does not retry); default stays sim.
-    import contextlib
-    import io
-    import sys
-    import edge.main as m
-    path = devices_file(folder, [{"name": "MV1", "id": FAKE_ID, "key": FAKE_KEY, "ip": "192.168.1.50"}])
-    real = sys.modules.get("tinytuya")
-    sys.modules["tinytuya"] = FAKE_TINYTUYA
-    try:
-        with LogCapture() as logs:
-            c, mega, out, warnings = run_main_dry(folder, ["--mega-sim", "unused", "--mv1", "tuya",
-                                                           "--tuya-devices", str(path)])
-        assert not c.mv1.valve.simulated and c.s.mv1_driver == "tuya"
-        assert "MV1: tuya (real)" in out, out
-        assert any("MV1 (tuya) state at start: open" in e for e in events(Storage(Path(folder) / "dry.db")))
-        assert "P1 1" in names(mega) and c.mv1.state == "closed", "run happened, MV1 closed at shutdown"
-        no_secrets(out, *warnings, *logs.lines, *events(Storage(Path(folder) / "dry.db")))
-        err = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(err):
-                m.main(["--mv1", "tuya", "--tuya-devices", str(Path(folder) / "nope.json"),
-                        "--db", str(Path(folder) / "x.db"), "--duration", "0"])
-            raise AssertionError("expected exit 2")
-        except SystemExit as exit_:
-            assert exit_.code == 2 and "Tuya devices file not found" in err.getvalue(), err.getvalue()
-    finally:
-        if real is None:
-            sys.modules.pop("tinytuya", None)
-        else:
-            sys.modules["tinytuya"] = real
-    c, mega, out, warnings = run_main_dry(folder, ["--mega-sim", "unused"])
-    assert c.mv1.valve.simulated and "MV1: simulated" in out
-
-
 def t_status_line_after_shutdown(folder):
     # Link not up yet -> LINK DOWN; after a normal shutdown -> STOPPED, not LINK DOWN.
     clock, c, mega, world, storage = make(folder, moisture=WET)
@@ -814,6 +574,46 @@ def t_lockout_persists_main(folder):
         m.SerialTransport = real_serial
 
 
+def t_old_mv1_lockout(folder):
+    # A lockout stored by an older version for an MV1 failure: still loaded, still blocks
+    # watering, and both reset paths clear it.
+    old = "MV1 did not reach 'open': not confirmed 'open' within 15 s (data point still False)"
+    dry = {"SM1A": 10, "SM1B": 10, "SM2A": 10, "SM2B": 10}
+    Storage(Path(folder) / "old.db").set_setting("controller_lockout", old)
+    clock, c, mega, world, storage = make(folder, name="old", moisture=dry)
+    assert c.lockout == old and "LOCKOUT: MV1" in c.status_line()
+    assert startup_lockout(c, False, simulation_mode=True, real_port="/dev/ttyACM0") == "kept"
+    run(c, clock, 20, world=world)
+    assert ons(mega) == [], "locked out: nothing switched on"
+    clock, c, mega, world, storage = make(folder, name="old", moisture=dry)
+    result, detail = c.execute_command({"id": "x", "type": "reset_lockout", "args": {}})
+    assert result == "done" and old in detail and c.lockout is None, detail
+    assert storage.get_setting("controller_lockout") is None
+    run(c, clock, 20, world=world)
+    assert "P1 1" in names(mega) and c.lockout is None, "waters again after the reset"
+    storage.set_setting("controller_lockout", old)
+    clock, c, mega, world, storage = make(folder, name="old")
+    assert startup_lockout(c, True, simulation_mode=True, real_port="/dev/ttyACM0") == "reset"
+    assert storage.get_setting("controller_lockout") is None
+
+
+def t_main_old_mv1_env(folder):
+    # An env file written before MV1 was removed (even with a missing devices.json or a bad
+    # value) must not stop edge.main.
+    import os
+    old = {"RAYYE_MV1": "tuya", "RAYYE_MV1_NAME": "MV1", "RAYYE_MV1_IP": "192.0.2.1", "RAYYE_MV1_DPS": "x",
+           "RAYYE_TUYA_DEVICES": str(Path(folder) / "missing.json")}
+    real_env = dict(os.environ)
+    try:
+        os.environ.update(old)
+        c, mega, out, warnings = run_main_dry(folder, ["--port", "COM99", "--bench"])
+    finally:
+        os.environ.clear()
+        os.environ.update(real_env)
+    assert "P1 1" in names(mega) and c.lockout is None, (names(mega), c.lockout)
+    assert "MV1" not in out, out
+
+
 def run_main_dry(folder, argv):
     """edge.main.main(argv) in virtual time with a DRY Mega (FLOW stays 0) behind --port / --mega-sim.
     Returns (controller, mega, stdout, warnings logged by rayye.main)."""
@@ -826,7 +626,7 @@ def run_main_dry(folder, argv):
     seen, warnings = {}, []
 
     def build(*args, **kwargs):
-        controller, sim_mega, world = build_simulation(*args, mv1_travel_s=0, mv1_async=False, **kwargs)
+        controller, sim_mega, world = build_simulation(*args, **kwargs)
         seen["controller"] = controller
         return controller, sim_mega, world
 
@@ -898,14 +698,14 @@ def t_interlock_breach(folder):
     p1_off = [t for t, x in sets(mega) if x == "P1 0"][0]
     # A relay the Pi did not command is only seen via STATUS (every 1 s while pumping).
     assert p1_off - first_breach <= 1.5, f"P1 off {p1_off - first_breach:.2f} s after the breach"
-    assert not mega.any_on and c.mv1.state == "closed"
+    assert not mega.any_on
 
 
 def t_noflow(folder):
     clock, c, mega, world, storage = make(folder)
     run(c, clock, 60, "noflow", mega, world)
     assert c.lockout and "no flow" in c.lockout, c.lockout
-    assert not mega.any_on and c.mv1.state == "closed"
+    assert not mega.any_on
     assert storage.get_setting("controller_lockout") == c.lockout
 
 
@@ -992,7 +792,7 @@ def t_proto_mismatch(folder):
 
 
 def t_mega_safe_shutdown(folder):
-    # Firmware 0.3.0 behaviour of the Python Mega (mirrors host_test/test_protocol.cpp).
+    # Safe shutdown (firmware >= 0.3.0) of the Python Mega (mirrors host_test/test_protocol.cpp).
     clock = FakeClock()
     mega = SimulatedMega(clock)
     link = MegaLink(lambda: mega, clock=clock)
@@ -1018,6 +818,99 @@ def t_mega_safe_shutdown(folder):
     assert link.set_output("SV2", True).ok
     link.command("ALLOFF")
     assert not mega.any_on and not mega.stopping
+
+
+def t_mega_zone_interlock(folder):
+    # Firmware 0.4.0 rule in the Python Mega (docs/SERIAL_PROTOCOL.md section 5).
+    clock = FakeClock()
+    mega = SimulatedMega(clock)
+    link = MegaLink(lambda: mega, clock=clock)
+    link.connect()
+
+    def nozone_events():
+        return [line for _, line in mega.sent if line.startswith("EVT NOZONE")]
+
+    assert link.set_output("SV1", True).ok
+    reply = link.set_output("P1", True)
+    assert not reply.ok and reply.reason == "NOZONE" and not mega.outputs["P1"]
+    assert link.set_output("P2", True).ok, "P2 needs no zone valve"
+    for zone, other in (("SV3", "SV4"), ("SV4", "SV3")):
+        assert link.set_output(zone, True).ok and link.set_output("P1", True).ok
+        # Not the last open zone valve: P1 keeps running.
+        assert link.set_output(other, True).ok and link.set_output(other, False).ok
+        assert mega.outputs["P1"], "one zone valve is still open"
+        n_events, n_sent, n_moves = len(nozone_events()), len(mega.sent), len(mega.transitions)
+        assert link.set_output(zone, False).ok, "SET x 0 is always accepted"
+        assert [(o, on) for _, o, on in mega.transitions[n_moves:]] == [("P1", False), (zone, False)]
+        assert nozone_events()[n_events:] == ["EVT NOZONE P1"]
+        sent = [line for _, line in mega.sent[n_sent:]]
+        assert sent[0] == "EVT NOZONE P1" and sent[1].endswith(f"{zone}=0"), f"EVT before the ACK: {sent}"
+        assert mega.outputs["SV1"] and mega.outputs["P2"], "other outputs stay as they are"
+        # Closing a zone valve with P1 off reports nothing.
+        assert link.set_output(zone, True).ok and link.set_output(zone, False).ok
+        assert len(nozone_events()) == n_events + 1
+    # A safe shutdown keeps its own order (1 s run-down) and never sends NOZONE; BUSY comes first.
+    assert link.set_output("SV3", True).ok and link.set_output("P1", True).ok
+    n_events = len(nozone_events())
+    assert link.command("ALLOFF").ok and mega.outputs["SV3"]
+    assert link.set_output("P1", True).reason == "BUSY"
+    assert link.wait_stopped(2.0) and not mega.any_on and len(nozone_events()) == n_events
+    # MAXON is checked before NOZONE.
+    mega.latched["P1"] = True
+    assert link.set_output("P1", True).reason == "MAXON"
+
+
+def t_nozone_event_mid_run(folder):
+    # The zone valve gets a SET 0 under a running P1 (the Pi's own code never does this): the
+    # Mega stops P1 first, the Pi warns, reads STATUS and restores the run with a new 3 s lead.
+    clock, c, mega, world, storage = make(folder)
+    fired = []
+
+    def hook(ctl):
+        if not fired and ctl.phase == "running" and clock.now() - ctl.run_started > 3:
+            fired.append(clock.now())
+            assert ctl.link.set_output("SV3", False).ok
+            assert not mega.outputs["P1"] and not mega.outputs["SV3"]
+    c.run(duration=40, hook=hook)      # not run(): the valve closes with no 1 s run-down here
+    assert fired and world.breaches == [], world.breaches
+    ev = events(storage)
+    assert any("NOZONE P1" in e for e in ev), ev
+    assert c.lockout is None and any("run finished (wet" in e for e in ev), (c.lockout, ev)
+    gaps = lead_gaps(mega)
+    assert len(gaps) == 2 and all(LEAD <= g < LEAD + 0.5 for g in gaps), gaps
+
+
+def t_nozone_nak_lockout(folder):
+    # The Mega's zone valves are off but the Pi believes SV3 is on: SET P1 1 is refused.
+    clock, c, mega, world, storage = make(folder)
+    c.s.status_running_s = 60.0        # no STATUS in between: the Pi keeps its wrong view
+
+    def hook(ctl):
+        if ctl.phase == "opening" and mega.outputs["SV3"]:
+            mega._set("SV3", False)
+    run(c, clock, 20, world=world, hook=hook)
+    assert c.lockout == "Mega refused SET P1 1: NOZONE", c.lockout
+    assert p1_on_times(mega) == [] and not mega.any_on
+
+
+def t_path_timeout(folder):
+    # The zone valve is ACKed but never stays on: P1 never starts, lockout after 35 s + the lead.
+    clock, c, mega, world, storage = make(folder, moisture={k: 20.0 for k in WET}, speed=1.0)
+    opened, locked = [], []
+
+    def hook(ctl):
+        if ctl.phase == "opening" and not opened:
+            opened.append(clock.now())
+        if ctl.lockout and not locked:
+            locked.append(clock.now())
+        for valve in ("SV3", "SV4"):
+            if mega.outputs[valve]:
+                mega._set(valve, False)
+                ctl.link.state[valve] = False
+    run(c, clock, 60, world=world, hook=hook)
+    assert c.lockout and "water path did not open in time" in c.lockout, c.lockout
+    assert 37.5 <= locked[0] - opened[0] <= 39.0, (opened, locked)
+    assert p1_on_times(mega) == [] and not mega.any_on
 
 
 def t_busy_handled(folder):
@@ -1058,7 +951,7 @@ def t_link_unit(folder):
     mega = SimulatedMega(clock)
     link = MegaLink(lambda: mega, clock=clock)
     link.connect()
-    assert link.ready and link.version["PROTO"] == "2" and link.version["FW"] == "0.3.0"
+    assert link.ready and link.version["PROTO"] == "2" and link.version["FW"] == "0.4.0"
     assert link.set_output("SV3", True).ok and link.state["SV3"]
     mega.mute(5)
     try:
@@ -1070,8 +963,8 @@ def t_link_unit(folder):
 
 
 # --------------------------------------------------------------------------- P1 lead (2026-12-18)
-# Valves open first, P1 only Settings.p1_lead_s (3 s) after the LAST path-valve ON command and
-# not before MV1 is confirmed open. An abort during the lead never switches P1 on.
+# Valves open first, P1 only Settings.p1_lead_s (3 s) after the LAST path-valve ON
+# command. An abort during the lead never switches P1 on.
 LEAD = Settings().p1_lead_s
 PATH_VALVES = ("SV1", "SV2", "SV3", "SV4")
 
@@ -1130,9 +1023,6 @@ def t_p1_lead_command(folder):
     # water_zone: same lead; the commanded duration counts from P1 ON; stop order unchanged.
     clock, c, mega, world, storage = make(folder, moisture=WET)
     world.tank_litres["fert"] = 2000.0             # big enough not to run empty in 20 s
-    closes = []
-    real_close = c.mv1.valve.close
-    c.mv1.valve.close = lambda: (closes.append(clock.now()), real_close())[1]
     water = {"id": "w", "type": "water_zone", "args": {"zone_id": 2, "duration_s": 20, "source": "fert"}}
     hook = steps(clock, [(1, lambda ctl: ctl.execute_command(water))])
     run(c, clock, 40, world=world, hook=hook)
@@ -1147,8 +1037,7 @@ def t_p1_lead_command(folder):
     for valve in ("SV4 0", "SV2 0"):
         gap = s[n.index(valve)][0] - t_off
         assert 1.0 <= gap < 1.5, f"stop order: P1 off -> 1 s -> {valve} (was {gap:.2f} s)"
-    assert closes and closes[-1] >= s[n.index("SV2 0")][0], "MV1 closes after the valves"
-    assert not mega.any_on and c.mv1.state == "closed" and c.phase == "idle" and c.lockout is None
+    assert not mega.any_on and c.phase == "idle" and c.lockout is None
 
 
 def _abort_during_lead(folder, name, at, abort):
@@ -1177,8 +1066,8 @@ def _abort_during_lead(folder, name, at, abort):
     assert not [t for t in p1_on_times(mega) if t <= max(closed)], name
     assert all(LEAD <= g < LEAD + 0.5 for g in lead_gaps(mega)), (name, lead_gaps(mega))
     ev = events(storage)
-    assert any("Zone 1: run finished (" in e for e in ev), (name, ev)   # valves off, MV1 closed
-    assert not mega.any_on and c.mv1.state == "closed", name
+    assert any("Zone 1: run finished (" in e for e in ev), (name, ev)   # valves off
+    assert not mega.any_on, name
     return c, storage, fired
 
 
@@ -1206,58 +1095,6 @@ def t_p1_lead_abort(folder):
         assert c.lockout is None and any("stopping - rain" in e for e in events(storage)), events(storage)
         c, storage, _ = _abort_during_lead(folder, f"lock{at}", at, lambda ctl, w: ctl.set_lockout("test lockout"))
         assert c.lockout == "test lockout", "only the lockout itself, nothing added by the abort"
-
-
-class SlowMV1:
-    """Simulated MV1 confirming 'open' only `delay` s (virtual time) after the open request."""
-    simulated, driver = True, "sim"
-
-    def __init__(self, clock, delay):
-        self.clock, self.delay, self._target, self.requested_at = clock, delay, "closed", None
-
-    @property
-    def state(self):
-        if self._target != "open":
-            return "closed"
-        return "open" if self.clock.now() >= self.requested_at + self.delay else "opening"
-
-    def open(self):
-        self._target, self.requested_at = "open", self.clock.now()
-        return True
-
-    def close(self):
-        self._target = "closed"
-        return True
-
-    def read_state(self):
-        return self.state
-
-    def status(self):
-        return {"id": "MV1", "state": self.state, "simulated": True, "driver": self.driver}
-
-
-def t_p1_lead_slow_mv1(folder):
-    # MV1 confirms 6 s after the request: P1 waits for MV1 (later than the 3 s lead).
-    clock = FakeClock()
-    valve = SlowMV1(clock, delay=6.0)
-    storage = Storage(Path(folder) / "slow.db")
-    c, mega, world = build_simulation(clock, Settings(print_s=1e9), storage, valve=valve, mv1_async=False)
-    run(c, clock, 40, world=world)
-    s = sets(mega)
-    t_valves = max(t for t, x in s if x in ("SV1 1", "SV3 1"))
-    t_p1 = next(t for t, x in s if x == "P1 1")
-    first_open = min(t for t, x in s if x == "SV1 1")
-    assert t_p1 - t_valves >= LEAD + 2.0, f"P1 {t_p1 - t_valves:.2f} s after the valves: MV1 decides"
-    assert 5.5 <= t_p1 - first_open < 6.5, f"P1 right after MV1 confirms (was {t_p1 - first_open:.2f})"
-    assert c.lockout is None and any("run finished (wet" in e for e in events(storage)), events(storage)
-    # MV1 confirms at 1 s (faster than the lead): the 3 s lead decides.
-    clock = FakeClock()
-    valve = SlowMV1(clock, delay=1.0)
-    storage = Storage(Path(folder) / "fast.db")
-    c, mega, world = build_simulation(clock, Settings(print_s=1e9), storage, valve=valve, mv1_async=False)
-    run(c, clock, 40, world=world)
-    gaps = lead_gaps(mega)
-    assert gaps and LEAD <= gaps[0] < LEAD + 0.5, gaps
 
 
 def t_p1_lead_p2_unchanged(folder):
@@ -1295,7 +1132,7 @@ def t_p1_lead_restore(folder):
 
 TESTS = [
     ("Interlock rules (pure functions)", t_interlock_rules),
-    ("Normal run: SV1 + SV3 + MV1 -> P1, stop when wet", t_normal),
+    ("Normal run: SV1 + SV3 -> P1, stop when wet", t_normal),
     ("Two dry zones: driest first, one at a time", t_two_zones),
     ("Fertigation source: SV2 instead of SV1", t_fert_source),
     ("Scheduled source by hour", t_schedule_source),
@@ -1335,14 +1172,16 @@ TESTS = [
     ("NAK BUSY mid-run -> no lockout, restore after STOPPING=0", t_busy_handled),
     ("Run end stops P1 and P2, then 1 s, then valves", t_pi_stop_order_with_refill),
     ("MegaLink timeout -> LinkDown", t_link_unit),
-    ("MV1 Tuya driver (fake tinytuya): devices.json, confirm, timeout, errors, no secrets", t_mv1_tuya_driver),
-    ("MV1 Tuya driver in a run: opens before P1; no confirmation -> MV1 lockout", t_mv1_tuya_run_and_failure),
-    ("main() --mv1 tuya / sim selection; missing devices.json -> exit 2", t_main_mv1_select),
+    ("Firmware 0.4.0 zone interlock: NAK NOZONE, EVT NOZONE P1", t_mega_zone_interlock),
+    ("EVT NOZONE P1 mid-run -> warning, run restored, no lockout", t_nozone_event_mid_run),
+    ("NAK NOZONE on the P1 start -> lockout, P1 never on", t_nozone_nak_lockout),
+    ("Water path never opens -> lockout, P1 never on", t_path_timeout),
+    ("Lockout stored for an MV1 failure still loads and can be reset", t_old_mv1_lockout),
+    ("main() ignores old RAYYE_MV1* / RAYYE_TUYA_DEVICES settings", t_main_old_mv1_env),
     ("Status line after a normal shutdown says STOPPED, not LINK DOWN", t_status_line_after_shutdown),
     ("P1 lead: automatic run, P1 only 3 s after the valves", t_p1_lead_auto),
     ("P1 lead: water_zone, duration from P1 ON, stop order unchanged", t_p1_lead_command),
     ("P1 lead: abort at 1 s / 2.9 s (stop_all, tank, wet, rain, lockout) -> no P1", t_p1_lead_abort),
-    ("P1 lead: slow MV1 confirm decides; fast MV1 -> 3 s lead decides", t_p1_lead_slow_mv1),
     ("P1 lead: P2 refill / refill_tank / set_actuator P2 start at once", t_p1_lead_p2_unchanged),
     ("P1 lead: restore after a Mega watchdog trip waits 3 s too", t_p1_lead_restore),
 ]

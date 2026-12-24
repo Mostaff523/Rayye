@@ -130,6 +130,14 @@ def t_main_wiring(base):
             assert service.main() == 0
         assert seen["sim"] == "true" and seen["print_s"] == 30.0, seen
         assert seen["argv"][-2:] == ["--source", "fert"] and "cloud: off" in out.getvalue()
+        assert "MV1" not in out.getvalue()
+        # An env file from before MV1 was removed: starts, names the settings, not their values.
+        os.environ.update({"RAYYE_MV1": "tuya", "RAYYE_TUYA_DEVICES": "/old/devices.json"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert service.main() == 0
+        assert "ignored, MV1 was removed" in out.getvalue(), out.getvalue()
+        assert "RAYYE_MV1, RAYYE_TUYA_DEVICES" in out.getvalue() and "/old/" not in out.getvalue(), out.getvalue()
         os.environ["RAYYE_CLOUD"] = "production"
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -168,7 +176,7 @@ def t_unit_files(base):
     assert s["ExecStart"] == "/home/mostaff523/rayye/.venv/bin/python -m edge.service"
     assert s["WorkingDirectory"] == "/home/mostaff523/rayye" and s["User"] == "mostaff523"
     assert s["EnvironmentFile"] == "/home/mostaff523/rayye/edge.service.env"
-    assert s["KillSignal"] == "SIGTERM" and int(s["TimeoutStopSec"]) >= 35, "room for safe stop + MV1"
+    assert s["KillSignal"] == "SIGTERM" and int(s["TimeoutStopSec"]) >= 35, "room for the safe stop"
     assert s["Restart"] == "on-failure" and s["RestartPreventExitStatus"] == "2"
     assert "Install" in u and u["Install"]["WantedBy"] == "multi-user.target"
     t = unit("rayye-alpha-tunnel.service")["Service"]
@@ -183,8 +191,7 @@ def t_unit_files(base):
         if line.strip() and not line.lstrip().startswith("#"):
             key, _, value = line.partition("=")
             env[key.strip()] = value.strip()
-    assert set(env) == {"RAYYE_PORT", "RAYYE_CLOUD", "RAYYE_ARGS", "RAYYE_MV1", "RAYYE_DB", "RAYYE_STATUS_S"}, env
-    assert env["RAYYE_MV1"] == "sim", "real MV1 is opt-in"
+    assert set(env) == {"RAYYE_PORT", "RAYYE_CLOUD", "RAYYE_ARGS", "RAYYE_DB", "RAYYE_STATUS_S"}, env
     argv, updates, _ = build(env, base)
     assert argv[:2] == ["--port", "/dev/ttyACM0"] and "API_TOKEN" not in updates
     # Every value - and every commented RAYYE_ARGS example - must be ONE shell word, because
@@ -213,7 +220,7 @@ TESTS = [
     ("Production only with .device_token + RAYYE_CLOUD=production + https URL", t_production_gate),
     ("--bench only via RAYYE_ARGS (off by default)", t_bench_flag),
     ("Bad settings -> config error (exit 2, no restart)", t_bad_settings),
-    ("main(): env before edge.main, SIMULATION_MODE forced, quiet status", t_main_wiring),
+    ("main(): env before edge.main, SIMULATION_MODE forced, quiet status, old MV1 settings ignored", t_main_wiring),
     ("Unit files + example env", t_unit_files),
 ]
 

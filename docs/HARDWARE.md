@@ -18,7 +18,7 @@ _Fill in the TBDs; firmware and `edge/main.py` depend on them._
 ## Hydraulic layout (confirmed by Mostafa 2026-11-30)
 ```
  water tank ──SV1──┐
-                   ├──► P1 (centrifugal main pump) ──► MV1 ──► flow meter ──┬──SV3──► Zone 1
+                   ├──► P1 (centrifugal main pump) ──► flow meter ──────────┬──SV3──► Zone 1
  fert. tank ──SV2──┘                                                        └──SV4──► Zone 2
 
  simulated well ──► P2 (submersible) ──► water tank        (P2 role: assumption – confirm)
@@ -26,12 +26,14 @@ _Fill in the TBDs; firmware and `edge/main.py` depend on them._
 Fertigation: the trigger is TBD; the source (SV1 or SV2) is chosen manually or by a schedule
 for now (`python -m edge.main --source water|fert|schedule`).
 
+MV1 (Tuya motorised valve) was removed from the design on 2026-12-24: it stays in the line, unpowered and open, or is taken out.
+
 ## Hard interlocks (enforced by the Pi, `edge/edge/interlocks.py`)
 | # | Rule |
 |---|---|
 | 1 | SV1 (water tank) and SV2 (fertigation tank) are **never open together** |
 | 2 | P1 runs only with **exactly one** source valve open (SV1 or SV2) |
-| 3 | P1 runs only with **MV1 open** |
+| 3 | _Removed 2026-12-24 with MV1_ |
 | 4 | P1 runs only with **at least one zone valve** open (SV3 or SV4) |
 | – | Further interlocks: TBD |
 
@@ -45,15 +47,13 @@ Tank rules (edge, not hard interlocks; placeholder numbers in `edge/edge/tank_ru
 The Pi checks every `SET x 1` against these before sending it, and checks the state the Mega
 reports every tick. A breach (stuck relay, wiring fault) → P1 OFF + lockout. A relay the Pi
 did not command is only seen through STATUS, so detection takes up to ~1.2 s while pumping.
-The Mega also enforces **rule 4** itself since firmware 0.4.0 (written 2026-12-24, **not flashed yet**): `SET P1 1` with SV3 and SV4
-both off is refused (`NAK NOZONE`), and closing the last open zone valve switches P1 off first (`EVT NOZONE P1`). Rules 1-3 are
+The Mega also enforces **rule 4** itself since firmware 0.4.0 (written 2026-12-24, on the board (the Pi reported FW=0.4.0 on 2026-12-24); `bench_test.py` not yet run on it): `SET P1 1` with SV3 and SV4
+both off is refused (`NAK NOZONE`), and closing the last open zone valve switches P1 off first (`EVT NOZONE P1`). Rules 1-2 are
 enforced by the Pi only. See SERIAL_PROTOCOL.md §5.
 
-Start order: SV1/SV2 + SV3/SV4 ON and MV1 open → P1 ON, **at least 3 s after the last valve ON command and only once MV1
-is confirmed open** (whichever is later; `Settings.p1_lead_s`, decided 2026-12-18). This holds for every P1 start (automatic
+Start order: SV1/SV2 + SV3/SV4 ON → P1 ON, **at least 3 s after the last valve ON command** (`Settings.p1_lead_s`, decided 2026-12-18). This holds for every P1 start (automatic
 run, `water_zone`, restore after a Mega reboot / watchdog trip). A stop during those 3 s means P1 never starts. P2 has no
-valves and starts at once. Stop: P1 + P2 OFF → 1 s → valves OFF →
-MV1 closed – the same order the Mega uses for its own safe shutdown (PROTO=2: ALLOFF, link
+valves and starts at once. Stop: P1 + P2 OFF → 1 s → valves OFF – the same order the Mega uses for its own safe shutdown (PROTO=2: ALLOFF, link
 watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop everything at once.
 
 ## Output map (wired and click-tested 2026-12-22: each output from the phone app, reported by Mostafa; no loads, pumps unpowered)
@@ -67,8 +67,7 @@ watchdog, max-ON). Power loss / E-stop / hardware-watchdog reset still drop ever
 | P2 | submersible well pump, refills the water tank (assumption) | pump | D27 | 1-ch relay | check current vs contact rating |
 | Master | **not used** (decided 2026-12-22); D28 unconnected | – | – | – | firmware still toggles D28, harmless |
 | – | CH3 unused | – | – | – | |
-| MV1 | main line after P1 | Tuya smart motorised valve | – | – | Pi controls it locally over Wi-Fi (tinytuya) |
-| Flow meter | after MV1 | input | D2 (interrupt) | – | YF-S201C |
+| Flow meter | after P1 | input | D2 (interrupt) | – | YF-S201C |
 
 ## Inputs
 | Sensor | Model | Connected to | Notes |
