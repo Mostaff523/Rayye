@@ -10,10 +10,11 @@ execute = controller.execute_command (the threaded hand-off has its own test).
 
 import logging
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from edge.cloud import CONFIG_KEY, CommandPoller, ConfigPoller, TelemetryUploader
+from edge.cloud import CONFIG_KEY, CommandPoller, ConfigPoller, LinkLog, TelemetryUploader
 from edge.main import Settings
 from edge.storage import Storage
 from tests.check_main import events, make, names, run, sets
@@ -658,6 +659,172 @@ def t_end_to_end(folder):
     assert len(cloud.seen_ids) == total, "every record arrived exactly once"
 
 
+
+# ------------------------------------------------------------------ outages visible in the journal
+@contextmanager
+def journal():
+    """What rayye.cloud writes at the normal log level (INFO), as "LEVEL message" lines."""
+    lines, logger = [], logging.getLogger("rayye.cloud")
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            lines.append(f"{record.levelname} {record.getMessage()}")
+    handler, old = Keep(), (logger.level, logger.propagate)
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    try:
+        yield lines
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old[0])
+        logger.propagate = old[1]
+
+
+class Ticks:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def every_5s(ticks, seconds, fn):
+    for _ in range(int(seconds / 5)):
+        fn()
+        ticks.t += 5
+
+
+def t_poll_outage_visible(folder):
+    storage, cloud, ticks = storage_at(folder), FakeCloud(), Ticks()
+    poller = CommandPoller(cloud, storage, lambda c: ("done", ""))
+    poller.link.clock = ticks
+    with journal() as lines:
+        every_5s(ticks, 60, poller.poll_once)
+        assert lines == [], "a working link logs nothing"
+        cloud.get_status = 401
+        every_5s(ticks, 720, poller.poll_once)          # 12 min down, 144 polls
+        assert len(lines) == 3, lines                   # start + reminders at 5 and 10 min
+        assert lines[0].startswith("WARNING Command polls failing: HTTP 401"), lines
+        assert lines[1].startswith("WARNING Command polls still failing after 5 min 00 s (61 attempts): HTTP 401"), lines
+        assert "after 10 min 00 s" in lines[2], lines
+        cloud.get_status = 200
+        every_5s(ticks, 60, poller.poll_once)
+        assert lines[3:] == ["INFO Command polls working again after 12 min 00 s (144 failed attempts)"], lines
+        cloud.get_commands = lambda: reply(200, None)   # HTTP 200 but no command list
+        every_5s(ticks, 120, poller.poll_once)
+        assert len(lines) == 5 and "failing: unexpected response" in lines[4], lines
+
+
+def t_flapping_link(folder):
+    # Every other poll fails for 10 min: not a line per poll, and the hidden ones are counted.
+    ticks = Ticks()
+    link = LinkLog("X", ticks)
+    with journal() as lines:
+        for i in range(120):
+            link.failed("HTTP 503") if i % 2 == 0 else link.ok()
+            ticks.t += 5
+    assert 10 <= len(lines) <= 22, (len(lines), lines)
+    assert "short interruption(s) before this not logged" in lines[2], lines
+    # An outage that starts inside the quiet minute is still announced once that minute is over.
+    ticks = Ticks()
+    link = LinkLog("X", ticks)
+    with journal() as lines:
+        link.failed("a"), link.ok()
+        every_5s(ticks, 90, lambda: link.failed("b"))
+    assert len(lines) == 3 and lines[2] == "WARNING X failing: b", lines
+
+
+def t_ack_outage_visible(folder):
+    storage, cloud, ticks = storage_at(folder), FakeCloud(), Ticks()
+    poller = CommandPoller(cloud, storage, lambda c: ("done", "ok"))
+    poller.link.clock = poller.ack_link.clock = ticks
+    cloud.commands, cloud.ack_status = [cmd(7, "stop_all")], 500
+    with journal() as lines:
+        every_5s(ticks, 400, poller.poll_once)
+        assert len(lines) == 2 and lines[0].startswith("WARNING Command ACKs failing: command 7: HTTP 500"), lines
+        assert "still failing after 5 min 00 s" in lines[1], lines
+        cloud.ack_status = 200
+        poller.poll_once()
+        assert lines[2:] == ["INFO Command ACKs working again after 6 min 40 s (80 failed attempts)"], lines
+        # The command expires in the cloud while its ACK fails: said once, not left open for hours.
+        ticks.t += 600
+        cloud.commands, cloud.ack_status = [cmd(8, "stop_all")], 500
+        every_5s(ticks, 100, poller.poll_once)
+        cloud.commands = []
+        every_5s(ticks, 1000, poller.poll_once)
+        assert len(lines) == 5 and "no longer re-sent (command 8 not listed any more" in lines[4], lines
+    assert poller.unacked == set() and storage.get_command(8)["acked"] == 0
+
+
+def t_upload_and_config_outage_visible(folder):
+    clock, c, mega, world, storage = make(folder)
+    cloud, ticks = FakeCloud(), Ticks()
+    fill(storage, 4)
+    up, conf = TelemetryUploader(cloud, storage), ConfigPoller(cloud, storage, c)
+    up.link.clock = conf.link.clock = ticks
+    with journal() as lines:
+        cloud.batch_reply = lambda r: {"success": False, "status_code": None, "data": None, "error": "Request timed out"}
+        every_5s(ticks, 400, up.upload_once)
+        assert len(lines) == 2 and "Telemetry uploads failing: Request timed out - " in lines[0], lines
+        assert "records stay queued" in lines[0] and "still failing after 5 min 00 s" in lines[1], lines
+        cloud.batch_reply = None
+        up.upload_once()
+        assert len(lines) == 3 and lines[2].startswith("INFO Telemetry uploads working again after 6 min 40 s"), lines
+        del lines[:]
+        cloud.config_status = 503
+        conf.poll_once(), conf.poll_once()
+        cloud.config, cloud.config_status = config("cafe000000000001", (1, 25, 60)), 200
+        ticks.t += 120
+        conf.poll_once()
+        assert len(lines) == 2 and "Cloud config polls failing: HTTP 503" in lines[0], lines
+        assert "Cloud config polls working again after 2 min 00 s" in lines[1], lines
+
+
+def t_no_token_in_errors(folder):
+    # A header error quotes the header, token included: neither the client nor the log may pass it on.
+    from edge.api_client import APIClient, redact
+    from edge.config import Config
+    old = Config.API_BASE_URL, Config.API_TOKEN
+    fake = "rdt_not-a-real-token"
+    try:
+        Config.API_BASE_URL, Config.API_TOKEN = "http://127.0.0.1:9", fake + "\n"
+        client = APIClient()
+        with journal() as lines:
+            CommandPoller(client, storage_at(folder), None).poll_once()
+        error = client.get_commands()["error"]
+        assert "header" in error and fake not in error, error
+        assert len(lines) == 1 and "Command polls failing" in lines[0] and fake not in lines[0], lines
+        Config.API_TOKEN = fake                          # real client, nothing listening: the cause is shown
+        with journal() as lines:
+            CommandPoller(APIClient(), storage_at(folder), None).poll_once()
+        assert len(lines) == 1 and "failing: NewConnectionError" in lines[0] and "Max retries" not in lines[0], lines
+        assert fake not in redact(f"{{'Authorization': 'Bearer {fake}'}}")
+    finally:
+        Config.API_BASE_URL, Config.API_TOKEN = old
+
+
+def t_cloud_thread_crash_is_an_outage(folder):
+    # An exception in a cloud thread: one line, not one per cycle, and the thread lives on.
+    import time
+    from edge.cloud import start_cloud_threads
+    clock, c, mega, world, storage = make(folder)
+    cloud, calls = FakeCloud(), []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("boom")
+    cloud.get_commands = boom
+    with journal() as lines:
+        start_cloud_threads(c, client=cloud, command_interval=0.01, upload_interval=60, config_interval=60)
+        deadline = time.monotonic() + 5
+        while len(calls) < 5 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        c.stop()
+    mine = [line for line in lines if "Command polls" in line]
+    assert len(calls) >= 5 and mine == ["WARNING Command polls failing: RuntimeError: boom"], (len(calls), lines)
+
+
 TESTS = [
     ("Command comes back un-ACKed: only re-ACKed, never executed twice", t_exactly_once),
     ("Pi restart between polls: same stored result is re-ACKed", t_survives_restart),
@@ -690,6 +857,12 @@ TESTS = [
     ("Config: restart without cloud uses the stored config", t_config_restart_uses_stored),
     ("Config: low/high move the automatic start/stop; max run time still applies", t_config_moves_start_and_stop),
     ("Config thread: first read at start, then every 60 s", t_config_thread_reads_at_start),
+    ("Journal: poll outage = start, 5 min reminders, recovery; no line per poll", t_poll_outage_visible),
+    ("Journal: flapping link is rate-limited and counted", t_flapping_link),
+    ("Journal: ACK outage, also when the command expires meanwhile", t_ack_outage_visible),
+    ("Journal: telemetry upload and config poll outages", t_upload_and_config_outage_visible),
+    ("Journal: the token never appears in an error", t_no_token_in_errors),
+    ("Journal: exception in a cloud thread = one line, thread goes on", t_cloud_thread_crash_is_an_outage),
 ]
 
 

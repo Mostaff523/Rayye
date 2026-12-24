@@ -3,8 +3,8 @@
 /// [isOn] is what the Pi last reported - never what someone asked for.
 /// `null` means the Pi has not reported this actuator yet.
 class ActuatorState {
-  final String id; // SV1..SV4, P1, P2, MV1
-  final String kind; // solenoid | pump | motorised-valve
+  final String id; // SV1..SV4, P1, P2
+  final String kind; // solenoid | pump
   final String role;
   final int? zoneId;
   final bool enabled;

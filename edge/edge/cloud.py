@@ -17,10 +17,81 @@ without a result (the Pi restarted mid-command) is ACKed "failed" and never run 
 import logging
 import math
 import threading
+import time
+
+from edge.api_client import redact
 
 log = logging.getLogger("rayye.cloud")
 
 ACK_RESULTS = ("done", "rejected", "failed")
+
+
+# ------------------------------------------------------------------ link failures in the journal
+def reason_of(reply):
+    """Why a request failed, as one short line without the token."""
+    code, error = reply["status_code"], reply["error"]
+    if code is None:             # requests wraps the real cause: "... (Caused by <cause>)"
+        return (error or "no answer").split("(Caused by ")[-1]
+    return f"HTTP {code} ({error})" if error else f"HTTP {code}"
+
+
+def duration(seconds):
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s // 3600} h {s % 3600 // 60:02d} min"
+
+
+class LinkLog:
+    """Shows at the normal log level that one kind of cloud request keeps failing, without a line
+    per request: a WARNING when it starts failing, a reminder every REMIND_S, one INFO line when it
+    works again. If the link flaps, a new failure is announced at least HOLD_S after the previous
+    line; interruptions that ended before that are counted and named in the next failure line."""
+
+    REMIND_S = 300.0
+    HOLD_S = 60.0
+
+    def __init__(self, what, clock=time.monotonic):
+        self.what = what
+        self.clock = clock
+        self.since = None            # first failure of the current outage (None = working)
+        self.attempts = 0
+        self.announced = False
+        self.unlogged = 0            # short interruptions held back since the last failure line
+        self.last_line = None
+
+    def failed(self, reason):
+        now = self.clock()
+        if self.since is None:
+            self.since, self.attempts, self.announced = now, 0, False
+        self.attempts += 1
+        wait = self.REMIND_S if self.announced else self.HOLD_S
+        if self.last_line is not None and now - self.last_line < wait:
+            return
+        reason = " ".join(redact(reason).split())[:300]
+        if self.announced:
+            log.warning("%s still failing after %s (%d attempts): %s",
+                        self.what, duration(now - self.since), self.attempts, reason)
+        else:
+            extra = f" ({self.unlogged} short interruption(s) before this not logged)" if self.unlogged else ""
+            log.warning("%s failing: %s%s", self.what, reason, extra)
+            self.announced, self.unlogged = True, 0
+        self.last_line = now
+
+    def ok(self, outcome="working again"):
+        if self.since is None:
+            return
+        now = self.clock()
+        if self.announced:
+            log.info("%s %s after %s (%d failed attempts)",
+                     self.what, outcome, duration(now - self.since), self.attempts)
+            self.last_line = now
+        else:
+            self.unlogged += 1
+        self.since = None
+
 
 # ------------------------------------------------------------------ watering thresholds
 # docs/ARCHITECTURE.md "Watering thresholds": per zone, low = the Pi starts an AUTOMATIC run
@@ -94,13 +165,15 @@ class ConfigPoller:
         self.version = stored.get("version") if isinstance(stored, dict) else None
         self.rejected_version = None
         self._last_reject = None       # (version, reason): log a repeated rejection only once
+        self.link = LinkLog("Cloud config polls")
 
     def poll_once(self):
         """Returns "accepted" | "unchanged" | "rejected" | "unreachable"."""
         reply = self.client.get_config()
         if not reply["success"]:
-            log.debug("Config poll failed: %s - keeping the current thresholds", reply["error"] or reply["status_code"])
+            self.link.failed(f"{reason_of(reply)} - keeping the current thresholds")
             return "unreachable"
+        self.link.ok()
         data = reply["data"]
         version = data.get("version") if isinstance(data, dict) else None
         if version is not None and version in (self.version, self.rejected_version):
@@ -136,24 +209,38 @@ class CommandPoller:
         self.storage = storage
         self.execute = execute
         self.in_flight = set()
+        self.link = LinkLog("Command polls")
+        self.ack_link = LinkLog("Command ACKs")
+        self.unacked = set()           # ids whose ACK failed and is re-sent while the cloud lists them
 
     def poll_once(self):
         """One GET + execute/ACK of everything it returned. Returns the number of commands seen."""
         reply = self.client.get_commands()
         if not reply["success"]:
-            log.debug("Command poll failed: %s", reply["error"] or reply["status_code"])
+            self.link.failed(reason_of(reply))
             return 0
         data = reply["data"]
         commands = data.get("commands") if isinstance(data, dict) else None
         if not isinstance(commands, list):
-            log.warning("Command poll: unexpected response")
+            self.link.failed("unexpected response (no command list)")
             return 0
+        self.link.ok()
+        self._forget_unlisted(commands)
         for command in commands:
             try:
                 self._handle(command)
             except Exception as error:  # noqa: BLE001 - one bad command must not block the rest
                 log.exception("Command handling failed (%r): %s", command, error)
         return len(commands)
+
+    def _forget_unlisted(self, commands):
+        """An ACK is re-sent only while the cloud lists its command. Once it is gone there is nothing
+        left to retry, so end the ACK outage here instead of leaving it open until the next command."""
+        gone = self.unacked - {c.get("id") for c in commands if isinstance(c, dict)}
+        self.unacked -= gone
+        if gone and not self.unacked:
+            self.ack_link.ok(f"no longer re-sent (command {', '.join(sorted(map(str, gone)))} not listed any more: "
+                             f"expired, or an ACK did arrive)")
 
     def _handle(self, command):
         if not isinstance(command, dict) or command.get("id") is None or not command.get("type"):
@@ -191,15 +278,19 @@ class CommandPoller:
     def _ack(self, cid, result, detail):
         reply = self.client.ack_command(cid, result, detail)
         if reply["success"]:
+            self.unacked.discard(cid)
+            self.ack_link.ok()
             self.storage.mark_command_acked(cid)
         elif reply["status_code"] in (404, 409):
             # Unknown / other device / the cloud already holds a different result: nothing more
             # we can say, so stop re-sending.
+            self.unacked.discard(cid)
+            self.ack_link.ok()
             log.warning("Command %s ACK refused (HTTP %s)", cid, reply["status_code"])
             self.storage.mark_command_acked(cid)
         else:
-            log.warning("Command %s ACK failed (%s) - will re-send on the next poll", cid,
-                        reply["error"] or reply["status_code"])
+            self.unacked.add(cid)
+            self.ack_link.failed(f"command {cid}: {reason_of(reply)} - re-sent on every poll")
 
 
 class TelemetryUploader:
@@ -211,6 +302,7 @@ class TelemetryUploader:
         self.storage = storage
         self.limit = self.MAX_BATCH     # shrinks on 422 to isolate a record the cloud cannot parse
         self._uuid = storage.edge_uuid()
+        self.link = LinkLog("Telemetry uploads")
 
     def record_id(self, row_id):
         return f"{self._uuid}-{row_id}"
@@ -228,6 +320,7 @@ class TelemetryUploader:
 
         reply = self.client.post_telemetry_batch(records)
         if reply["success"]:
+            self.link.ok()
             data = reply["data"] if isinstance(reply["data"], dict) else {}
             bad = {}
             for item in data.get("rejected") or []:
@@ -249,10 +342,11 @@ class TelemetryUploader:
                 log.error("Cloud cannot parse record %s (422) - dropping it: %r", records[0]["id"], records[0])
                 self.storage.mark_records([rows[0]["id"]], 2)
                 self.limit = self.MAX_BATCH
+                self.link.ok()                           # the cloud answers; only this record was bad
                 return 1
             self.limit = max(1, len(rows) // 2)          # bisect: isolate the bad record over the next cycles
-        log.debug("Telemetry upload failed (%s) - %d records stay queued",
-                  reply["error"] or reply["status_code"], len(rows))
+        more = "+" if len(rows) >= self.MAX_BATCH else ""
+        self.link.failed(f"{reason_of(reply)} - {len(rows)}{more} records stay queued")
         return 0
 
 
@@ -266,22 +360,23 @@ def start_cloud_threads(controller, client=None, command_interval=5.0, upload_in
     uploader = TelemetryUploader(client, controller.storage)
     config = ConfigPoller(client, controller.storage, controller)
 
-    def loop(name, fn, interval, first_now=False):
+    def loop(link, fn, interval, first_now=False):
         wait = 0.0 if first_now else interval
         while not controller._stop.wait(wait):
             wait = interval
             try:
                 fn()
             except Exception as error:  # noqa: BLE001 - never kill the thread
-                log.warning("%s failed: %s", name, error)
+                link.failed(f"{type(error).__name__}: {error}")
 
     def drain():
         while uploader.upload_once() >= uploader.MAX_BATCH:
             pass                                          # backlog: keep going until it fits one batch
         uploader.storage.prune_outbox()
 
-    for name, fn, every, now in (("commands", poller.poll_once, command_interval, False),
-                                 ("telemetry", drain, upload_interval, False),
-                                 ("config", config.poll_once, config_interval, True)):
-        threading.Thread(target=loop, args=(name, fn, every, now), name=name, daemon=True).start()
+    for name, link, fn, every, now in (
+            ("commands", poller.link, poller.poll_once, command_interval, False),
+            ("telemetry", uploader.link, drain, upload_interval, False),
+            ("config", config.link, config.poll_once, config_interval, True)):
+        threading.Thread(target=loop, args=(link, fn, every, now), name=name, daemon=True).start()
     return poller, uploader, config

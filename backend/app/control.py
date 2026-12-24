@@ -1,6 +1,6 @@
 """v0.4 control plane (contract: docs/ARCHITECTURE.md, "Cloud API v0.4").
 
-- Actuator registry: SV1-SV4, P1, P2, MV1. State = what the Pi last reported, never a wish.
+- Actuator registry: SV1-SV4, P1, P2. State = what the Pi last reported, never a wish.
 - Command queue: the app queues, the Pi polls (GET) and ACKs (POST). The Pi decides whether to carry
   a command out; the cloud never switches anything.
 - Telemetry batches from the Pi, deduplicated on (device_id, record id) so a re-sent batch is harmless.
@@ -29,8 +29,10 @@ ACTUATORS = [
     ('SV4', 'solenoid', 'mega', 'Zone 2 valve', 2),
     ('P1', 'pump', 'mega', 'main pump', None),
     ('P2', 'pump', 'mega', 'well pump, refills the water tank (assumption)', None),
-    ('MV1', 'motorised-valve', 'tuya', 'main line after P1', None),
 ]
+# Removed from the design (MV1: 2026-12-24). An existing database keeps the row, but the API no longer lists it or
+# takes commands for it. Its old telemetry, and new records from a Pi still on older code, are accepted as history.
+RETIRED_ACTUATORS = ('MV1',)
 PENDING = ('queued', 'delivered')
 RESULTS = ('done', 'rejected', 'failed')
 MAX_RUN_S = 600               # matches the Pi's max_run_s (the Mega's own max-ON cap is 30 min)
@@ -89,14 +91,15 @@ class ActuatorUpdate(core.Strict):
 @router.get('/actuators', dependencies=[Depends(core.app_auth)], tags=['actuators'])
 def actuators():
     with core.conn() as db:
-        return [actuator_row(r) for r in db.execute('SELECT * FROM actuators ORDER BY rowid')]
+        return [actuator_row(r) for r in db.execute('SELECT * FROM actuators ORDER BY rowid')
+                if r['id'] not in RETIRED_ACTUATORS]
 
 
 @router.get('/actuators/{aid}', dependencies=[Depends(core.app_auth)], tags=['actuators'])
 def actuator(aid: str):
     with core.conn() as db:
         r = db.execute('SELECT * FROM actuators WHERE id=?', (aid,)).fetchone()
-    if r is None:
+    if r is None or aid in RETIRED_ACTUATORS:
         raise HTTPException(404, 'Actuator not found')
     return actuator_row(r)
 
@@ -104,7 +107,7 @@ def actuator(aid: str):
 @router.put('/actuators/{aid}', dependencies=[Depends(core.app_auth)], tags=['actuators'])
 def actuator_update(aid: str, body: ActuatorUpdate):
     with core.conn() as db:
-        if not db.execute('UPDATE actuators SET enabled=? WHERE id=?', (int(body.enabled), aid)).rowcount:
+        if aid in RETIRED_ACTUATORS or not db.execute('UPDATE actuators SET enabled=? WHERE id=?', (int(body.enabled), aid)).rowcount:
             raise HTTPException(404, 'Actuator not found')
     return actuator(aid)
 
@@ -168,7 +171,7 @@ def command_create(body: CommandIn, who: str = Depends(core.app_auth)):
         needs = {'set_actuator': body.args.get('actuator'), 'refill_tank': 'P2'}.get(body.type)
         if needs:
             a = db.execute('SELECT enabled FROM actuators WHERE id=?', (needs,)).fetchone()
-            if a is None:
+            if a is None or needs in RETIRED_ACTUATORS:
                 raise HTTPException(422, f"Unknown actuator {needs}")
             if not a['enabled']:
                 raise HTTPException(409, f"Actuator {needs} is disabled")
@@ -315,7 +318,7 @@ def telemetry_batch(device_id: str, body: Batch):
     with core.conn() as db:   # one transaction: the whole batch is stored, or none of it
         require_pi(db, device_id)
         zones = {r['id'] for r in db.execute('SELECT id FROM zones')}
-        actuator_ids = {r['id'] for r in db.execute('SELECT id FROM actuators')}
+        actuator_ids = {r['id'] for r in db.execute('SELECT id FROM actuators')} | set(RETIRED_ACTUATORS)
         for rec in body.records:
             problem = record_problem(rec, now, zones, actuator_ids)
             if problem:

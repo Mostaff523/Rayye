@@ -146,12 +146,38 @@ def test_websocket_accepts_firebase_token(client):
 
 def test_actuator_registry_seeded(client):
     rows = client.get('/actuators', headers=user()).json()
-    assert [a['id'] for a in rows] == ['SV1', 'SV2', 'SV3', 'SV4', 'P1', 'P2', 'MV1']
+    assert [a['id'] for a in rows] == ['SV1', 'SV2', 'SV3', 'SV4', 'P1', 'P2']
     by_id = {a['id']: a for a in rows}
     assert by_id['SV3']['zone_id'] == 1 and by_id['SV4']['zone_id'] == 2
-    assert by_id['MV1']['controller'] == 'tuya' and by_id['P1']['kind'] == 'pump'
+    assert by_id['P1']['kind'] == 'pump'
     assert all(a['state'] is None and a['enabled'] is True for a in rows)
     assert client.get('/actuators/XX', headers=user()).status_code == 404
+
+
+def test_retired_mv1_is_hidden_but_its_history_still_loads(client):
+    # A database from before 2026-12-24 still has the MV1 row; it is not deleted, only no longer offered.
+    with m.conn() as db:
+        db.execute("INSERT INTO actuators(id,kind,controller,role,state,state_at) "
+                   "VALUES('MV1','motorised-valve','tuya','main line after P1','off',1766000000)")
+    assert 'MV1' not in [a['id'] for a in client.get('/actuators', headers=user()).json()]
+    assert client.get('/actuators/MV1', headers=user()).status_code == 404
+    assert client.put('/actuators/MV1', headers=user(), json={'enabled': False}).status_code == 404
+    assert queue(client, 'set_actuator', {'actuator': 'MV1', 'on': True, 'duration_s': 10}).status_code == 422
+    m.init()
+    with m.conn() as db:
+        row = db.execute("SELECT state,enabled FROM actuators WHERE id='MV1'").fetchone()
+    assert (row['state'], row['enabled']) == ('off', 1), 'the old row is left as it was'
+
+
+def test_mv1_records_from_an_older_pi_are_stored(client):
+    # The Pi may still run code that reports MV1, or upload records queued before the update.
+    now = time.time()
+    r = batch(client, [{'id': 'm1', 'kind': 'actuator_state', 'at': now, 'actuator': 'MV1', 'on': True},
+                       {'id': 'm2', 'kind': 'event', 'at': now, 'severity': 'critical', 'message': 'lockout: MV1 failed',
+                        'alert': 'actuator_failure'}]).json()
+    assert (r['accepted'], r['rejected']) == (2, [])
+    assert counts()['telemetry_records'] == 2
+    assert 'lockout: MV1 failed' in [n['message'] for n in client.get('/notifications', headers=user()).json()]
 
 
 def test_disabled_actuator_refuses_manual_command(client):

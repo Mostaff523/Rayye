@@ -95,7 +95,9 @@ Fixed set, seeded on start; mirrors HARDWARE.md. The state is **what the Pi last
 | SV4 | solenoid | mega | Zone 2 valve | 2 |
 | P1 | pump | mega | main pump | – |
 | P2 | pump | mega | well pump, refills water tank (assumption) | – |
-| MV1 | motorised-valve | tuya | removed 2026-12-24; the backend registry row is still there, cleanup pending | – |
+
+MV1 (removed from the design 2026-12-24) is retired in the repo, not deployed yet: not seeded, not listed, 404 on `/actuators/MV1`,
+`set_actuator` → 422. An existing database keeps its row untouched, and MV1 telemetry (old, or from a Pi on older code) is still accepted.
 
 - `GET /actuators` → `[{"id":"SV1","kind":"solenoid","controller":"mega","role":"…","zone_id":null,"enabled":true,"state":"on"|"off"|null,"state_at":<t>|null,"state_received_at":<t>|null}]`
 - `GET /actuators/{id}` → one record, 404 if unknown.
@@ -264,6 +266,10 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
   (`litres_total` since edge start) every 30 s; `actuator_state` on change (SV1-4, P1, P2); `event` for every logged event,
   lockouts with `alert: actuator_failure`. Ids `<edge uuid>-<outbox row id>`. 200 -> rows synced, `rejected` ids settled + logged;
   422 -> batch halved until the bad record is isolated and dropped.
+- **Outages in the journal** (`LinkLog`; command polls, command ACKs, telemetry uploads, config polls, each on its own): WARNING
+  `... failing: <reason>` at the first failure, `... still failing after ...` every 5 min, INFO `... working again after ...`. Never a line
+  per request: a new outage within 1 min of the last line is announced only once that minute is over; shorter ones are counted.
+  Tokens are redacted from error texts (`api_client.redact`).
 
 ## Weather forecast (agreed 2026-12-24, live in backend 0.4.0-alpha.8)
 The backend fetches the forecast from Open-Meteo (no API key; data CC BY 4.0, credit it in the app) for the bed's

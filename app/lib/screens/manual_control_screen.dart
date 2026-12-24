@@ -22,8 +22,8 @@ import '../widgets/status_banner.dart';
 /// `set_actuator` off when this app started the run, and `stop_all` otherwise
 /// (see [IrrigationService.stopActuator]); the button says which.
 ///
-/// P1 (main pump) and MV1 (main valve) are not offered: the Pi refuses them,
-/// they only run inside a zone run.
+/// P1 (main pump) is not offered: the Pi refuses it, it only runs inside a
+/// zone run.
 class ManualControlScreen extends StatefulWidget {
   const ManualControlScreen({Key? key}) : super(key: key);
 
@@ -180,8 +180,8 @@ class _ManualControlScreenState extends State<ManualControlScreen>
           ),
         const SizedBox(height: 4),
         const Text(
-          'P1 (main pump) and the main valve are not listed: the Pi only runs '
-          'them inside a zone run. The Pi may refuse a request (lockout, zone '
+          'P1 (main pump) is not listed: the Pi only runs '
+          'it inside a zone run. The Pi may refuse a request (lockout, zone '
           'run in progress, valve combination not allowed).',
           style: TextStyle(fontSize: 12, color: AppTheme.bark),
         ),

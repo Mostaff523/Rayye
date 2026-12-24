@@ -1063,6 +1063,10 @@ def main(argv=None):
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    if not args.verbose:
+        # urllib3 warns once per retried request, so once per poll while the cloud is down.
+        # edge.cloud logs the outage itself (LinkLog).
+        logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
     if not Config.SIMULATION_MODE:
         print("SIMULATION_MODE=false is not supported yet. Run with SIMULATION_MODE=true and pick the "

@@ -55,7 +55,7 @@ This is an educational prototype. It is not an electrical safety controller. The
 ## v0.4.0-alpha.4 control plane
 
 - Contract: `docs/ARCHITECTURE.md` (repo root), "Cloud API v0.4". Code: `app/control.py`, `app/firebase_auth.py`.
-- Actuator registry (SV1–SV4, P1, P2, MV1), command queue with IDs/TTL/ACK, idempotent telemetry batches,
+- Actuator registry (SV1–SV4, P1, P2; MV1 until it was removed from the design on 2026-12-24), command queue with IDs/TTL/ACK, idempotent telemetry batches,
   Firebase ID-token auth (UID allowlist) on app routes; device routes accept only `RAYYE_API_TOKEN`.
 - New dependency: `PyJWT[crypto]`. New env: `RAYYE_FIREBASE_PROJECT_ID`, `RAYYE_FIREBASE_ALLOWED_UIDS`.
 - Tests: `tests/test_v040_control.py`. 70/70 pass.

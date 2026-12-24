@@ -36,7 +36,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("type", choices=("water_zone", "stop_all", "set_actuator", "reset_lockout"))
     ap.add_argument("--device", default="rayyeport")
-    ap.add_argument("--actuator", help="set_actuator: SV1-SV4, P1, P2, MV1")
+    ap.add_argument("--actuator", help="set_actuator: SV1-SV4, P2 (the Pi refuses P1)")
     ap.add_argument("--state", choices=("on", "off"), help="set_actuator")
     ap.add_argument("--duration", type=int, help="seconds (set_actuator when on, water_zone)")
     ap.add_argument("--zone", type=int, default=1, help="water_zone")

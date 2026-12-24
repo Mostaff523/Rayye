@@ -86,13 +86,12 @@ void main() {
 
   setUp(() => svc = _FakeService());
 
-  testWidgets('offers SV1-SV4 and P2 only - never P1 or MV1', (tester) async {
+  testWidgets('offers SV1-SV4 and P2 only - never P1', (tester) async {
     await show(tester);
     for (final id in ['SV1', 'SV2', 'SV3', 'SV4', 'P2']) {
       expect(find.byKey(Key('manual-run-$id')), findsOneWidget, reason: id);
     }
     expect(find.byKey(const Key('manual-run-P1')), findsNothing);
-    expect(find.byKey(const Key('manual-run-MV1')), findsNothing);
     expect(find.byKey(const Key('stop-all-button')), findsOneWidget);
   });
 
@@ -268,13 +267,11 @@ void main() {
       expect(svc.stoppedOne, isEmpty);
     });
 
-    testWidgets('P1 and MV1 have no tile, no Start and no Stop', (tester) async {
+    testWidgets('P1 has no tile, no Start and no Stop', (tester) async {
       await show(tester);
-      for (final id in ['P1', 'MV1']) {
-        expect(find.byKey(Key('manual-run-$id')), findsNothing);
-        expect(find.byKey(Key('manual-stop-$id')), findsNothing);
-        expect(find.byKey(Key('state-$id')), findsNothing);
-      }
+      expect(find.byKey(const Key('manual-run-P1')), findsNothing);
+      expect(find.byKey(const Key('manual-stop-P1')), findsNothing);
+      expect(find.byKey(const Key('state-P1')), findsNothing);
       expect(IrrigationService.manualActuators, ['SV1', 'SV2', 'SV3', 'SV4', 'P2']);
     });
   });

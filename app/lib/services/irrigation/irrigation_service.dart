@@ -120,7 +120,7 @@ class ManualDuration {
 ///
 /// Implementations call [notifyListeners] whenever any getter's value changes.
 abstract class IrrigationService extends ChangeNotifier {
-  /// Actuator registry as last reported by the Pi (SV1-SV4, P1, P2, MV1).
+  /// Actuator registry as last reported by the Pi (SV1-SV4, P1, P2).
   /// Empty for implementations that have no actuators.
   List<ActuatorState> get actuators => const [];
 
@@ -146,9 +146,8 @@ abstract class IrrigationService extends ChangeNotifier {
   Future<void> refillTank({int durationS = 60});
 
   /// Actuators the Pi accepts for a manual, timed `set_actuator`: the four
-  /// solenoid valves and the well pump. P1 (main pump) and MV1 (main valve)
-  /// are refused by the Pi - they only run inside a zone run - so the app
-  /// does not offer them.
+  /// solenoid valves and the well pump. P1 (main pump) is refused by the Pi -
+  /// it only runs inside a zone run - so the app does not offer it.
   static const List<String> manualActuators = [
     'SV1',
     'SV2',

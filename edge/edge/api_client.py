@@ -1,8 +1,19 @@
 
+import re
+
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from edge.config import Config
+
+
+def redact(text):
+    """Error text that may go to the log: never the token. (requests puts the header value, so the
+    token, into the message of an InvalidHeader error.)"""
+    text = str(text)
+    if Config.API_TOKEN:
+        text = text.replace(Config.API_TOKEN, "***")
+    return re.sub(r"(?i)bearer\s+[^\s'\"]+", "Bearer ***", text)
 
 
 class APIClient:
@@ -65,7 +76,7 @@ class APIClient:
                 "success": False,
                 "status_code": None,
                 "data": None,
-                "error": str(e)
+                "error": redact(e)
             }
     def send_heartbeat(self):
         return self.request("POST", f"/devices/{Config.DEVICE_ID}/heartbeat")

@@ -857,11 +857,11 @@ void main() {
       expect(svc.actuatorStatus('SV1').label, isNull); // others unaffected
     });
 
-    test('only SV1-SV4 and P2 are ever sent (P1, MV1, unknown are not)',
+    test('only SV1-SV4 and P2 are ever sent (P1, unknown are not)',
         () async {
       expect(IrrigationService.manualActuators, ['SV1', 'SV2', 'SV3', 'SV4', 'P2']);
       await svc.refresh();
-      for (final id in ['P1', 'MV1', 'XX']) {
+      for (final id in ['P1', 'XX']) {
         await svc.setActuator(id);
       }
       expect(api.posts(), isEmpty);
@@ -1048,7 +1048,6 @@ void main() {
       await svc.refresh();
       await svc.stopActuator('SV3');
       await svc.stopActuator('P1');
-      await svc.stopActuator('MV1');
       expect(api.posts(), isEmpty);
     });
 
@@ -1072,9 +1071,9 @@ void main() {
       expect(s.label, 'Stop rejected: SV3 belongs to the active run; use stop_all');
     });
 
-    test('Stop on an unknown or P1 / MV1 id never sends', () async {
+    test('Stop on an unknown or P1 id never sends', () async {
       await svc.refresh();
-      for (final id in ['P1', 'MV1', 'XX']) {
+      for (final id in ['P1', 'XX']) {
         expect(svc.actuatorRun(id).running, isFalse);
         await svc.stopActuator(id);
       }
