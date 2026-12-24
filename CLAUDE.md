@@ -14,7 +14,7 @@ every Thursday, whole system due ~2026-12-20.
 
 ## Git: Mostafa commits and pushes
 - Never run `git commit`, `git push`, `git merge`, `git rebase` or `gh pr` commands, and never open or merge PRs.
-- Work directly in the main checkout (no worktrees or new branches) and leave all changes uncommitted.
+- Work in the main checkout (no worktrees). Create a new branch when a change needs one and say which; leave all changes uncommitted.
 - At the end of a task, list the changed files and suggest a commit message; Mostafa reviews, commits and pushes.
 
 ## Which docs per workstream
