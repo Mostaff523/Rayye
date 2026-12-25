@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/plant_zone.dart';
 import '../services/irrigation/irrigation_service.dart';
+import '../widgets/fertigate_button.dart';
 import '../widgets/moisture_gauge.dart';
 import '../widgets/pump_button.dart';
 import '../widgets/water_tank.dart';
@@ -238,6 +239,8 @@ class _ZoneCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final status = zone.status;
     final color = zone.hasReading ? status.color : AppTheme.bark;
+    final svc = context.watch<IrrigationService>();
+    final fertigating = svc.zoneFertigating(zone.id);
     return GestureDetector(
       onTap: () => Navigator.push(context,
           MaterialPageRoute(builder: (_) => ZoneDetailScreen(zoneId: zone.id))),
@@ -297,22 +300,29 @@ class _ZoneCard extends StatelessWidget {
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
               MoistureGauge(
                   value: zone.hasReading ? zone.moisture : null, size: 96),
-              Column(children: [
-                Consumer<IrrigationService>(
-                    builder: (ctx, svc, _) => PumpButton(
-                        isActive: zone.pumpActive,
-                        onToggle: () => svc.togglePump(zone.id),
-                        size: 50)),
+              const SizedBox(width: 12),
+              Flexible(
+                  child: Column(children: [
+                PumpButton(
+                    key: Key('water-${zone.id}'),
+                    fertigating: fertigating,
+                    isActive: zone.pumpActive,
+                    onToggle: () => svc.togglePump(zone.id),
+                    size: 50),
                 const SizedBox(height: 5),
                 Text(
-                    context.watch<IrrigationService>().zoneStatusLabel(zone.id) ??
+                    svc.zoneStatusLabel(zone.id) ??
                         (zone.pumpActive ? 'Pump ON' : 'Pump OFF'),
+                    textAlign: TextAlign.center,
                     style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w500,
-                        color:
-                            zone.pumpActive ? AppTheme.water : AppTheme.bark)),
-              ]),
+                        color: zone.pumpActive
+                            ? (fertigating ? AppTheme.fert : AppTheme.water)
+                            : AppTheme.bark)),
+                const SizedBox(height: 6),
+                FertigateButton(zone: zone),
+              ])),
             ]),
 
             const SizedBox(height: 10),

@@ -46,6 +46,17 @@ Events and telemetry go to `data/sim.db`. A lockout is cleared with `--reset-loc
 meter this always trips, so dry bench tests need `--bench` (logged as a warning at every start).
 Never use `--bench` with water in the system. (`--mega-sim` has no flow model, so it is off there too.)
 
+## Actuator behaviour simulation
+The real controller on random soil and tank values (lost and stuck sensors, app commands), in fast virtual time:
+```
+python -m edge.behaviour_sim                              # timeline + checks over 100 seeds + bench table
+python -m edge.behaviour_sim --seed 42 --part timeline    # repeat one run (the seed is always printed)
+python -m edge.behaviour_sim --part table                 # what to expect on the real hardware
+python -m tests.check_behaviour                           # proves the checks notice a broken controller
+```
+No hardware, network or database file. The `stop_all` check can fail: with a dry zone the controller starts
+watering again right after a stop (docs/STATUS.md, 2026-12-25).
+
 ## Sleeping soil node (simulation only)
 Decided 2026-12-24: the soil ESP32 will deep sleep and wake every 5 minutes. No firmware or live code does
 this yet; `edge/soil_sleep.py` holds the Pi's rules and `edge/soil_sim.py` tries them in fast virtual time:

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import '../../models/plant_zone.dart';
 import '../../models/sensor_reading.dart';
 import '../../models/zone_thresholds.dart';
@@ -28,20 +29,74 @@ class SimulatedIrrigationService extends IrrigationService {
   List<Map<String, dynamic>> get notifications =>
       List.unmodifiable(_notifications);
 
-  SimulatedIrrigationService() {
+  final DateTime Function() _clock;
+  final double _fertLevel;
+
+  /// [clock] and [fertTankLevel] are for tests.
+  SimulatedIrrigationService(
+      {DateTime Function()? clock, double fertTankLevel = 80})
+      : _clock = clock ?? DateTime.now,
+        _fertLevel = fertTankLevel {
     _init();
   }
 
+  /// Zones fertigating -> when the run ends.
+  final Map<String, DateTime> _fertUntil = {};
+  final Map<String, ({String text, DateTime until})> _fertProblems = {};
+
+  @override
+  bool zoneFertigating(String zoneId) => _fertUntil.containsKey(zoneId);
+
+  @override
+  String? zoneStatusLabel(String zoneId) {
+    if (zoneFertigating(zoneId)) return 'Fertigating…';
+    final p = _fertProblems[zoneId];
+    return p != null && _clock().isBefore(p.until) ? p.text : null;
+  }
+
+  /// Like the Pi: refused with a reason, else the full [zoneRunSeconds]
+  /// whatever the soil moisture.
+  @override
+  Future<void> fertigateZone(String zoneId) async {
+    final idx = _zones.indexWhere((z) => z.id == zoneId);
+    if (idx == -1 || _zones[idx].pumpActive) return;
+    final level = _systemStatus.fertTankLevel;
+    final String? why = level == null
+        ? 'fert tank level missing'
+        : level < 15
+            ? 'fert tank empty (${level.toStringAsFixed(0)}% < 15%)'
+            : _zones.any((z) => z.pumpActive)
+                ? 'a run is already in progress'
+                : null;
+    if (why != null) {
+      _fertProblems[zoneId] = (
+        text: 'Rejected: $why',
+        until: _clock().add(const Duration(seconds: 20)),
+      );
+      _addNotification('Fertigation did not start',
+          '${_zones[idx].name}: $why.', isWarning: true);
+    } else {
+      _fertProblems.remove(zoneId);
+      _fertUntil[zoneId] = _clock().add(Duration(seconds: zoneRunSeconds));
+      _zones[idx] = _zones[idx].copyWith(pumpActive: true);
+      _stopped = false;
+      _addNotification('Fertigating ${_zones[idx].name}',
+          'Simulated: $zoneRunSeconds s from the fertigation tank.',
+          isInfo: true);
+    }
+    notifyListeners();
+  }
+
   void _init() {
-    _systemStatus = const SystemStatus(
+    _systemStatus = SystemStatus(
       connected: false,
       waterTankLevel: 0,
-      fertTankLevel: 80, // fixed: the fertigation tank has no refill
+      fertTankLevel: _fertLevel, // fixed: the fertigation tank has no refill
       totalIrrigationsToday: 0,
       waterUsedTodayLiters: 0,
     );
     _zones = [];
-    _ticker = Timer.periodic(const Duration(seconds: 4), (_) => _tick());
+    _ticker = Timer.periodic(const Duration(seconds: 4), (_) => tick());
   }
 
   /// When the simulated refill (P2) stops; `null` = not refilling.
@@ -67,6 +122,7 @@ class SimulatedIrrigationService extends IrrigationService {
   Future<void> stopAll() async {
     _refillUntil = null;
     _manualUntil.clear();
+    _fertUntil.clear();
     _zones = [for (final z in _zones) z.copyWith(pumpActive: false)];
     _stopped = true;
     _addNotification('Stopped', 'All watering stopped.', isInfo: true);
@@ -143,7 +199,8 @@ class SimulatedIrrigationService extends IrrigationService {
     return true;
   }
 
-  void _tick() {
+  @visibleForTesting
+  void tick() {
     bool changed = _tickRefill();
     final now = DateTime.now();
     final before = _manualUntil.length;
@@ -152,6 +209,26 @@ class SimulatedIrrigationService extends IrrigationService {
     for (int i = 0; i < _zones.length; i++) {
       final z = _zones[i];
       double newMoisture = z.moisture;
+
+      final fertEnd = _fertUntil[z.id];
+      if (fertEnd != null) {
+        final done = !_clock().isBefore(fertEnd);
+        if (done) {
+          _fertUntil.remove(z.id);
+          _addNotification('${z.name} fertigated', 'Fertigation run finished.',
+              isInfo: true);
+        } else {
+          newMoisture =
+              (newMoisture + _rng.nextDouble() * 2.5 + 0.5).clamp(0, 100);
+        }
+        _zones[i] = z.copyWith(
+          moisture: newMoisture,
+          pumpActive: !done,
+          moistureHistory: [...z.moistureHistory.skip(1), newMoisture],
+        );
+        changed = true;
+        continue;
+      }
 
       if (z.pumpActive) {
         newMoisture += _rng.nextDouble() * 2.5 + 0.5;
@@ -205,6 +282,8 @@ class SimulatedIrrigationService extends IrrigationService {
     if (idx == -1) return;
     final z = _zones[idx];
     final active = !z.pumpActive;
+    _fertUntil.remove(zoneId);
+    _fertProblems.remove(zoneId);
     _zones[idx] = z.copyWith(
       pumpActive: active,
       lastIrrigated: active ? DateTime.now() : z.lastIrrigated,
@@ -287,6 +366,7 @@ class SimulatedIrrigationService extends IrrigationService {
   @override
   void removeZone(String zoneId) {
     _zones = _zones.where((z) => z.id != zoneId).toList();
+    _fertUntil.remove(zoneId);
     notifyListeners();
   }
 
@@ -317,6 +397,7 @@ class SimulatedIrrigationService extends IrrigationService {
   @override
   void setZones(List<PlantZone> zones) {
     _zones = zones;
+    _fertUntil.clear();
     notifyListeners();
   }
 }

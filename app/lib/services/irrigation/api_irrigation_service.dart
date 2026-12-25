@@ -80,6 +80,8 @@ class ApiIrrigationService extends IrrigationService {
 
   /// Length of a manual `water_zone` run (cloud accepts 1-600 s).
   final int manualRunSeconds;
+  @override
+  int get zoneRunSeconds => manualRunSeconds;
   final Duration pollInterval;
   final Duration commandPollInterval;
   final Duration requestTimeout;
@@ -121,6 +123,9 @@ class ApiIrrigationService extends IrrigationService {
   // ── Command bookkeeping ──────────────────────────────────────────────────
   /// zoneId -> label while its water_zone command is in flight.
   final Map<String, String> _inFlight = {};
+
+  /// Zones whose last run started by this app draws from the fert tank.
+  final Set<String> _fertRuns = {};
   bool _stopping = false;
 
   /// zoneId -> when the commanded run ends (set on a `done` ACK) and when the
@@ -473,6 +478,23 @@ class ApiIrrigationService extends IrrigationService {
     return until != null && _clock().isBefore(until);
   }
 
+  /// The open source valve the Pi reports decides (SV1 water, SV2 fert), so a
+  /// run started elsewhere is named correctly; before those reports arrive,
+  /// what this app asked for.
+  @override
+  bool zoneFertigating(String zoneId) {
+    if (!_isWatering(zoneId)) return false;
+    if (_reportedOn(_actuator('SV1'))) return false;
+    if (_reportedOn(_actuator('SV2'))) return true;
+    final until = _runUntil[zoneId];
+    return until != null &&
+        _clock().isBefore(until) &&
+        _fertRuns.contains(zoneId);
+  }
+
+  @override
+  bool zoneCommandPending(String zoneId) => _inFlight.containsKey(zoneId);
+
   /// A fresh "valve off" report (newer than the ACK) means the run ended
   /// early (tank empty, rain, lockout, stop...) - drop the optimistic state.
   void _applyRunEnded() {
@@ -495,7 +517,9 @@ class ApiIrrigationService extends IrrigationService {
     if (_stopping) return 'Stopping…';
     final sending = _inFlight[zoneId];
     if (sending != null) return sending;
-    if (_isWatering(zoneId)) return 'Watering…';
+    if (_isWatering(zoneId)) {
+      return zoneFertigating(zoneId) ? 'Fertigating…' : 'Watering…';
+    }
     final p = _problems[zoneId];
     if (p != null && _clock().isBefore(p.until)) return p.text;
     return null;
@@ -614,7 +638,21 @@ class ApiIrrigationService extends IrrigationService {
 
   /// Queue `water_zone` and follow it until the Pi ACKs. Completes when the
   /// command is finished (or abandoned); never throws.
-  Future<void> waterZone(String zoneId, {int? durationS}) async {
+  Future<void> waterZone(String zoneId, {int? durationS}) =>
+      _runZone(zoneId, 'water', durationS);
+
+  /// Like [waterZone], from the fertigation tank.
+  @override
+  Future<void> fertigateZone(String zoneId) async {
+    if (_isWatering(zoneId)) return; // stop it first; send nothing
+    await _runZone(zoneId, 'fert', null);
+  }
+
+  Future<void> _runZone(String zoneId, String source, int? durationS) async {
+    final fert = source == 'fert';
+    final kind = fert ? 'Fertigation' : 'Watering';
+    void problem(String label, String body) =>
+        _problem(zoneId, label, body, title: '$kind did not start');
     final id = int.tryParse(zoneId);
     if (id == null || _inFlight.containsKey(zoneId) || _stopping) return;
     final run = (durationS ?? manualRunSeconds).clamp(1, 600);
@@ -623,14 +661,13 @@ class ApiIrrigationService extends IrrigationService {
     _notify();
     try {
       final cmd = await _postCommand('water_zone',
-          {'zone_id': id, 'duration_s': run, 'source': 'water'});
+          {'zone_id': id, 'duration_s': run, 'source': source});
       _inFlight[zoneId] = 'Queued…';
       _notify();
       final done = await _follow(cmd);
       final name = _zoneName(zoneId);
       if (done == null) {
-        _problem(zoneId, 'No answer from the Pi',
-            '$name: lost track of the command.');
+        problem('No answer from the Pi', '$name: lost track of the command.');
       } else {
         switch (done['status']) {
           case 'done':
@@ -638,27 +675,36 @@ class ApiIrrigationService extends IrrigationService {
             final acked = _fromEpoch(done['acked_at']) ?? _clock();
             _ackedAt[zoneId] = acked;
             _runUntil[zoneId] = acked.add(Duration(seconds: run));
-            _lastIrrigated[zoneId] = acked;
-            _addLocal('Watering $name',
-                'The Pi started a $run s run.', isInfo: true);
+            if (fert) {
+              _fertRuns.add(zoneId);
+            } else {
+              _fertRuns.remove(zoneId);
+              _lastIrrigated[zoneId] = acked; // "Last watered": water only
+            }
+            _addLocal(
+                fert ? 'Fertigating $name' : 'Watering $name',
+                fert
+                    ? 'The Pi started a $run s run from the fertigation tank.'
+                    : 'The Pi started a $run s run.',
+                isInfo: true);
             break;
           case 'rejected':
           case 'failed':
             final why = (done['result_detail'] as String?) ?? '';
-            _problem(zoneId, '${_cap(done['status'])}: $why',
+            problem('${_cap(done['status'])}: $why',
                 '$name: the Pi ${done['status']} the run${why.isEmpty ? '' : ' ($why)'}.');
             break;
           case 'expired':
-            _problem(zoneId, 'Pi did not pick it up',
+            problem('Pi did not pick it up',
                 '$name: the command expired before the Pi took it.');
             break;
           default:
-            _problem(zoneId, 'Command ${done['status']}',
+            problem('Command ${done['status']}',
                 '$name: command ${done['status']}.');
         }
       }
     } on ApiException catch (e) {
-      _problem(zoneId, e.message, '${_zoneName(zoneId)}: ${e.message}');
+      problem(e.message, '${_zoneName(zoneId)}: ${e.message}');
     } finally {
       _inFlight.remove(zoneId);
       _zones = [for (final z in _zones) _decorate(z)];
@@ -990,12 +1036,13 @@ class ApiIrrigationService extends IrrigationService {
     return t.isEmpty ? t : t[0].toUpperCase() + t.substring(1);
   }
 
-  void _problem(String zoneId, String label, String body) {
+  void _problem(String zoneId, String label, String body,
+      {required String title}) {
     _problems[zoneId] = (
       text: label,
       until: _clock().add(const Duration(seconds: 20)),
     );
-    _addLocal('Watering did not start', body, isWarning: true);
+    _addLocal(title, body, isWarning: true);
   }
 
   void _addLocal(String title, String body,

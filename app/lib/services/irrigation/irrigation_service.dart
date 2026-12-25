@@ -129,6 +129,20 @@ abstract class IrrigationService extends ChangeNotifier {
   /// there is nothing to show.
   String? zoneStatusLabel(String zoneId) => null;
 
+  /// Length of a zone run started from the app, water or fertigation (seconds).
+  int get zoneRunSeconds => 60;
+
+  /// The zone's current run draws from the fertigation tank.
+  bool zoneFertigating(String zoneId) => false;
+
+  /// A run command for this zone is sent but not answered yet.
+  bool zoneCommandPending(String zoneId) => false;
+
+  /// Ask for a run of [zoneRunSeconds] from the fertigation tank (`water_zone`,
+  /// source `fert`). The Pi decides and may refuse. Never throws. Stop it like
+  /// a watering run ([togglePump] on the running zone, or [stopAll]).
+  Future<void> fertigateZone(String zoneId) async {}
+
   /// Longest manual refill the cloud accepts (`refill_tank` duration_s 1-300,
   /// = the Pi's P2 refill hard cap).
   static const int maxRefillSeconds = 300;

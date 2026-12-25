@@ -5,11 +5,15 @@ class PumpButton extends StatefulWidget {
   final bool isActive;
   final VoidCallback onToggle;
   final double size;
+
+  /// The active run draws from the fertigation tank: its colour and icon.
+  final bool fertigating;
   const PumpButton(
       {Key? key,
       required this.isActive,
       required this.onToggle,
-      this.size = 64})
+      this.size = 64,
+      this.fertigating = false})
       : super(key: key);
 
   @override
@@ -46,7 +50,9 @@ class _PumpButtonState extends State<PumpButton>
   }
 
   @override
-  Widget build(BuildContext context) => GestureDetector(
+  Widget build(BuildContext context) {
+    final active = widget.fertigating ? AppTheme.fert : AppTheme.water;
+    return GestureDetector(
         onTap: widget.onToggle,
         child: AnimatedBuilder(
           animation: _pulse,
@@ -57,8 +63,7 @@ class _PumpButtonState extends State<PumpButton>
                 height: widget.size + 16 + _pulse.value * 12,
                 decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color:
-                        AppTheme.water.withOpacity(0.15 - _pulse.value * 0.1)),
+                    color: active.withOpacity(0.15 - _pulse.value * 0.1)),
               ),
             AnimatedContainer(
               duration: const Duration(milliseconds: 300),
@@ -66,11 +71,11 @@ class _PumpButtonState extends State<PumpButton>
               height: widget.size,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: widget.isActive ? AppTheme.water : AppTheme.mist,
+                color: widget.isActive ? active : AppTheme.mist,
                 boxShadow: widget.isActive
                     ? [
                         BoxShadow(
-                            color: AppTheme.water.withOpacity(0.4),
+                            color: active.withOpacity(0.4),
                             blurRadius: 16,
                             spreadRadius: 2)
                       ]
@@ -78,7 +83,9 @@ class _PumpButtonState extends State<PumpButton>
               ),
               child: Icon(
                   widget.isActive
-                      ? Icons.water_drop
+                      ? (widget.fertigating
+                          ? Icons.science
+                          : Icons.water_drop)
                       : Icons.water_drop_outlined,
                   color: widget.isActive ? Colors.white : AppTheme.leaf,
                   size: widget.size * 0.44),
@@ -86,4 +93,5 @@ class _PumpButtonState extends State<PumpButton>
           ]),
         ),
       );
+  }
 }

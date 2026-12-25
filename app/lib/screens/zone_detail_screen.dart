@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../models/plant_zone.dart';
 import '../services/irrigation/irrigation_service.dart';
 import '../widgets/advice_card.dart';
+import '../widgets/fertigate_button.dart';
 import '../widgets/moisture_gauge.dart';
 import '../widgets/pump_button.dart';
 import '../widgets/sensor_readings_card.dart';
@@ -18,6 +19,8 @@ class ZoneDetailScreen extends StatelessWidget {
     final svc = context.watch<IrrigationService>();
     final zone = svc.zones.firstWhere((z) => z.id == zoneId);
     final status = zone.status;
+    final fertigating = svc.zoneFertigating(zone.id);
+    final runColor = fertigating ? AppTheme.fert : AppTheme.water;
     // No fresh value: neutral colour, no dry / optimal / wet verdict.
     final color = zone.hasReading ? status.color : AppTheme.bark;
 
@@ -144,12 +147,13 @@ class ZoneDetailScreen extends StatelessWidget {
                     Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Column(
+                          Expanded(
+                              child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
                                     svc.zoneStatusLabel(zone.id) != null
-                                        ? '💧 ${svc.zoneStatusLabel(zone.id)}'
+                                        ? '${fertigating ? '🧪' : '💧'} ${svc.zoneStatusLabel(zone.id)}'
                                         : zone.pumpActive
                                             ? '💧 Watering now...'
                                             : '⏸ Pump is off',
@@ -157,19 +161,24 @@ class ZoneDetailScreen extends StatelessWidget {
                                         fontSize: 16,
                                         fontWeight: FontWeight.w600,
                                         color: zone.pumpActive
-                                            ? AppTheme.water
+                                            ? runColor
                                             : AppTheme.bark)),
                                 const SizedBox(height: 4),
                                 Text(
                                     'Tap to ${zone.pumpActive ? "stop" : "start"} manually',
                                     style:
                                         Theme.of(context).textTheme.bodySmall),
-                              ]),
+                              ])),
+                          const SizedBox(width: 12),
                           PumpButton(
+                              key: Key('water-${zone.id}'),
+                              fertigating: fertigating,
                               isActive: zone.pumpActive,
                               onToggle: () => svc.togglePump(zone.id),
                               size: 68),
                         ]),
+                    const SizedBox(height: 12),
+                    FertigateButton(zone: zone),
                   ])),
 
               const SizedBox(height: 14),

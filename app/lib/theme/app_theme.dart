@@ -11,6 +11,9 @@ class AppTheme {
   static const Color sand = Color(0xFFF5EDD8);
   static const Color water = Color(0xFF4A9EBF);
   static const Color waterLight = Color(0xFFB3DFF0);
+
+  /// Fertigation: clearly not the water blue.
+  static const Color fert = Color(0xFF7B4FA0);
   static const Color amber = Color(0xFFD4860A);
   static const Color charcoal = Color(0xFF1C1C1E);
 
