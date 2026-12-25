@@ -99,8 +99,14 @@ class LinkLog:
 # above it (Settings.wet_pct). They change WHEN automatic watering starts and stops, nothing
 # else: commanded runs, max run time, soak, tank, rain, no-flow, interlocks and lockouts are
 # untouched. A config is all-or-nothing: one bad value rejects it and the last good one stays.
+# The same config carries the water tank refill levels ("refill": start_pct / stop_pct = where P2
+# starts / stops). They move those two levels only: --no-refill, the Stop hold, the 300 s cap and
+# rest, and the tank-empty rule are untouched. No "refill" in the config = keep the current levels.
 CONFIG_KEY = "cloud_config"      # edge SQLite settings key: last GOOD config
 MIN_GAP_PCT = 5.0                # high - low >= 5 (same rule as the backend's PUT)
+REFILL_START_RANGE = (15.0, 50.0)     # refill levels: same limits as the backend's PUT
+REFILL_STOP_RANGE = (40.0, 95.0)
+MIN_REFILL_GAP_PCT = 20.0
 
 
 class ConfigError(ValueError):
@@ -118,12 +124,36 @@ def check_pair(zone, low, high):
         raise ConfigError(f"zone {zone}: high {high:g} must be at least {MIN_GAP_PCT:g} above low {low:g}")
 
 
+def check_refill_levels(start, stop):
+    """Raise ConfigError unless start is 15-50, stop 40-95 and stop >= start + 20."""
+    for name, value, (lowest, highest) in (("start", start, REFILL_START_RANGE), ("stop", stop, REFILL_STOP_RANGE)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ConfigError(f"refill {name} is not a number ({value!r})")
+        if not lowest <= value <= highest:
+            raise ConfigError(f"refill {name} {value:g} is outside {lowest:g}-{highest:g}")
+    if stop - start < MIN_REFILL_GAP_PCT:
+        raise ConfigError(f"refill stop {stop:g} must be at least {MIN_REFILL_GAP_PCT:g} above start {start:g}")
+
+
+def stored_refill_levels(stored):
+    """(start, stop) from the stored config, or None if it has none. Raises ConfigError if they are bad."""
+    levels = stored.get("refill") if isinstance(stored, dict) else None
+    if levels is None:
+        return None
+    if not isinstance(levels, (list, tuple)) or len(levels) != 2:
+        raise ConfigError("stored refill levels are unreadable")
+    check_refill_levels(*levels)
+    return float(levels[0]), float(levels[1])
+
+
 def parse_device_config(data, zone_names, default_low, default_high):
-    """GET /devices/{id}/config body -> {"version": str, "zones": {"1": [low, high], ...}}.
+    """GET /devices/{id}/config body -> {"version": str, "zones": {"1": [low, high], ...},
+    "refill": [start, stop] | None}.
 
     low/high null = the Pi's own default (Settings.dry_pct / wet_pct); the effective pair must
     pass check_pair. Zones the Pi does not have are ignored (listed in "ignored"); zones the
-    cloud does not list keep the built-in defaults. Raises ConfigError for anything else."""
+    cloud does not list keep the built-in defaults. No "refill" (older backend) = None: the current
+    refill levels stay. Raises ConfigError for anything else."""
     if not isinstance(data, dict):
         raise ConfigError("reply is not a JSON object")
     version = data.get("version")
@@ -149,11 +179,18 @@ def parse_device_config(data, zone_names, default_low, default_high):
             ignored.append(name)
             continue
         out[name] = [float(low), float(high)]
-    return {"version": version.strip(), "zones": out, "ignored": ignored}
+    refill = data.get("refill")
+    if refill is not None:
+        if not isinstance(refill, dict):
+            raise ConfigError("refill is not an object")
+        start, stop = refill.get("start_pct"), refill.get("stop_pct")
+        check_refill_levels(start, stop)
+        refill = [float(start), float(stop)]
+    return {"version": version.strip(), "zones": out, "refill": refill, "ignored": ignored}
 
 
 class ConfigPoller:
-    """Reads the watering thresholds. Acts only when the cloud's content-hash version changes.
+    """Reads the watering thresholds and refill levels. Acts only when the cloud's content-hash version changes.
     Never blocks watering: on any failure the controller keeps the values it has (last good
     config from SQLite, else the built-in defaults)."""
 
@@ -163,6 +200,12 @@ class ConfigPoller:
         self.controller = controller
         stored = storage.get_setting(CONFIG_KEY, None)
         self.version = stored.get("version") if isinstance(stored, dict) else None
+        try:
+            stored_refill_levels(stored)
+            if self.version is not None and "refill" not in stored:
+                self.version = None    # stored by older edge code, which skipped the refill levels: read it again
+        except ConfigError:
+            self.version = None        # damaged: take the cloud's copy again
         self.rejected_version = None
         self._last_reject = None       # (version, reason): log a repeated rejection only once
         self.link = LinkLog("Cloud config polls")
@@ -187,16 +230,23 @@ class ConfigPoller:
                 return "rejected"
             self._last_reject = (version, str(error))
             self.storage.log_event("warning", f"Cloud config {version or '?'} rejected: {error} - "
-                                              f"keeping {self.controller.thresholds_desc()}")
+                                              f"keeping {self.controller.thresholds_desc()}, "
+                                              f"refill {self.controller.refill_desc()}")
             log.warning("Cloud config %s rejected: %s", version, error)
             return "rejected"
-        before = self.controller.thresholds_desc()
-        self.storage.set_setting(CONFIG_KEY, {"version": cfg["version"], "zones": cfg["zones"]})
+        before, refill_before = self.controller.thresholds_desc(), self.controller.refill_desc()
+        # No levels in this config: keep the ones in use, also after a restart.
+        levels = cfg["refill"] or self.controller.refill_levels
+        self.storage.set_setting(CONFIG_KEY, {"version": cfg["version"], "zones": cfg["zones"],
+                                              "refill": list(levels) if levels else None})
         self.controller.apply_thresholds(cfg["zones"], cfg["version"])
+        if cfg["refill"]:
+            self.controller.apply_refill_levels(*cfg["refill"])
         self.version, self.rejected_version, self._last_reject = cfg["version"], None, None
         extra = f" (zones not on this Pi ignored: {', '.join(cfg['ignored'])})" if cfg["ignored"] else ""
         self.storage.log_event("info", f"Cloud config {cfg['version']} accepted: thresholds {before} -> "
-                                       f"{self.controller.thresholds_desc()}{extra}")
+                                       f"{self.controller.thresholds_desc()}; refill {refill_before} -> "
+                                       f"{self.controller.refill_desc()}{extra}")
         return "accepted"
 
 

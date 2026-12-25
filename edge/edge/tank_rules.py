@@ -9,7 +9,8 @@ read_sensors() reports, so they work with simulated or BLE tanks. A level of Non
                 around 15 % cannot start/stop P1 over and over). No reading for 60 s, or none
                 since start, = empty.
     RefillLogic (always, ON by default) P2 refills the water tank from the well: starts at or
-                below 20 %, stops at 80 %, hard cap 300 s per refill (the well has no level
+                below 20 %, stops at 80 % (the app can change these two levels, see
+                Controller.apply_refill_levels), hard cap 300 s per refill (the well has no level
                 sensor), then a 600 s rest. No overlap with a zone run unless configured:
                 it does not start during a run, automatic runs wait for it, a cloud
                 water_zone command stops it (main.Controller.refill_wanted).
@@ -17,6 +18,7 @@ read_sensors() reports, so they work with simulated or BLE tanks. A level of Non
 Hysteresis note: the refill starts at <= 20 % but an "empty" tank is usable again only above
 25 %. A tank that dropped below 15 % and then reads 20-25 % (e.g. after an interrupted refill)
 is blocked for P1 and starts no refill until it falls to 20 % or is filled above 25 %.
+A start level of 25 % or more closes that gap.
 """
 
 import logging

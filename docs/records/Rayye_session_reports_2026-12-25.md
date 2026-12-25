@@ -113,3 +113,56 @@ Docs updated: STATUS and edge/README.md. DECISIONS already had both decisions. A
 Suggested commit message: Edge: Stop holds automatic watering for 15 min in all zones, kept across restarts; behaviour sim at 25 % refill start
 Next step: copy to the Pi, then test Stop in a dry zone and a restart during the hold
 ```
+
+## 4. Backend + edge + app – water tank refill levels from the app (25 Dec, late afternoon)
+
+Pasted 2026-12-25 15:41. Records-chat notes: commits 14:02 (Stop hold also covers automatic refill, 15 min) and 15:10 ("Edge: refill 20 to 80 %, manual test tools for typed sensor values", planning chat; no report reached this chat, see STATUS.md). DECISIONS.md: "Decided (Mostafa): P2 refill starts at 20 % and stops at 80 % (was 25 % and 90 %; replaces 'refill start stays 25 %'). Tank-empty rule unchanged" - set during the bench test. The known 20-25 % gap is back; a start level of 25 % or more closes it.
+
+```text
+Session name and date: Water tank refill levels from the app (backend + edge + app), 2026-12-25
+Goal: Let the app change the tank levels where P2 starts and stops, defaults 20 % and 80 %.
+Outcome: done (code and laptop tests; not deployed, as asked)
+Files changed:
+  backend/app/control.py - refill_levels table, GET/PUT route with validation, levels added to the Pi config and its version hash
+  backend/README.md - route table line
+  edge/edge/cloud.py - checks the levels, stores them, and re-reads the config after an edge update
+  edge/edge/main.py - loads and applies the levels, changing only start and stop
+  edge/edge/ble_sensors.py - keeps the app's levels when BLE sensors are used
+  edge/edge/tank_rules.py - comments only
+  edge/deploy/README.md - corrected the old 25/90 text and added the new behaviour
+  edge/tests/check_cloud.py, edge/tests/check_ble.py - new tests
+  app/lib/screens/tank_screen.dart - "Refill levels" button
+  app/lib/services/irrigation/irrigation_service.dart, api_irrigation_service.dart - load and save the levels
+  app/lib/services/irrigation/simulated_irrigation_service.dart - automatic refill at 20/80
+  docs/ARCHITECTURE.md, docs/STATUS.md
+Files added:
+  app/lib/models/refill_levels.dart - model and limits
+  app/lib/screens/refill_levels_screen.dart - "Water tank refill" screen
+  app/test/refill_levels_test.dart - app tests
+  backend/tests/test_refill_levels.py - backend tests
+Files deleted or moved: none
+Where the work is: main folder, branch main, not committed
+Tests:
+  backend pytest 198/198 (19 new), run with the system Python
+  check_cloud 42/42 (5 new), check_ble 21/21 (1 new), check_main 60/60, check_service 8/8, check_soil_sleep 25/25, check_behaviour 13/13
+  storage, sync, simulator and heartbeat checks pass
+  flutter test 198/198 (16 new); flutter analyze 9 deprecation infos, no errors or warnings
+Verified on real hardware or live server: none
+Not verified: backend on alpha and production; edge code on the Pi, with a restart while the cloud is off; the screen on a phone; P2 starting and stopping at changed levels
+Issues:
+  BLE setup replaced the refill logic and would have dropped the saved levels: solved, levels are applied again.
+  If the backend is updated before the Pi, the Pi would have treated the config as unchanged and skipped the levels: solved, it reads the config again.
+  backend/.venv has no PyJWT, so the backend tests cannot run there: open (system Python used).
+  Bare pytest also runs tools/refill_test.py: open.
+Decisions:
+  Defaults 20/80, the limits, and "saving starts nothing by itself" (Mostafa)
+  Routes are /devices/{id}/refill-levels with start_pct and stop_pct (default)
+  One bad value rejects the whole config, zone thresholds included, as it already worked for zones (default)
+  Cloud levels win over ble_nodes.json (default)
+  The stop level also applies to "Refill tank" in the app (default)
+  Simulated mode refills by itself, waits 15 min after Stop, and does not refill by itself when auto mode is off (default)
+New connections: App to backend GET/PUT /devices/{id}/refill-levels; backend to Pi: refill inside GET /devices/{id}/config; edge main.py imports stored_refill_levels from cloud.py; ble_sensors.install() calls Controller.apply_refill_levels; Tanks screen opens the new screen
+Docs updated: STATUS, ARCHITECTURE, backend/README.md, edge/deploy/README.md. PLAN and DECISIONS not touched.
+Suggested commit message: App, backend, edge: water tank refill levels (P2 start/stop) set from the app, default 20/80 %; simulated mode uses them
+Next step: raise the backend version and deploy it, copy edge/ to the Pi, and build the APK. With the pumps unpowered, save new levels and look for "refill 20/80 -> ..." in the Pi's events.
+```

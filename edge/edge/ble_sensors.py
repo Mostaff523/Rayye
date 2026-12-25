@@ -144,7 +144,7 @@ def install(controller, cfg, cache=None, replace=("soil", "tanks")):
     * read_sensors -> simulated dict with BLE soil/tanks swapped in (per `replace`)
     * tank_empty   -> TankGuard (15/25 % hysteresis + stale = empty), for BLE or simulated tanks
     * controller.refill -> RefillLogic(cfg.refill): the controller's own refill_wanted() uses it
-      (auto refill, on by default; a stale water-tank level stops it)
+      (auto refill, on by default; a stale water-tank level stops it); levels set in the app win over cfg's
     Returns (cache, guard, refill).
     """
     cache = cache or NodeCache(cfg, clock=controller.clock.now)
@@ -161,6 +161,8 @@ def install(controller, cfg, cache=None, replace=("soil", "tanks")):
     controller.read_sensors = read_sensors
     controller.tank_empty = guard.reason
     controller.refill = refill
+    if controller.refill_levels:
+        controller.apply_refill_levels(*controller.refill_levels)
     return cache, guard, refill
 
 

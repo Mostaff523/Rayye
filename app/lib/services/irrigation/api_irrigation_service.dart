@@ -9,6 +9,7 @@ import '../../models/plant_zone.dart';
 import '../../models/sensor_reading.dart';
 import '../../models/weather_forecast.dart';
 import '../../models/zone_advice.dart';
+import '../../models/refill_levels.dart';
 import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
 
@@ -1154,6 +1155,48 @@ class ApiIrrigationService extends IrrigationService {
       return ThresholdsResult.failed(e.message);
     } catch (_) {
       return const ThresholdsResult.failed('Unexpected reply from the server');
+    }
+  }
+
+  // ── Water tank refill levels ─────────────────────────────────────────────
+
+  String get _refillLevelsPath => '/devices/$_deviceId/refill-levels';
+
+  @override
+  Future<RefillLevelsResult> loadRefillLevels() =>
+      _refillLevels(() => _get(_refillLevelsPath));
+
+  @override
+  Future<RefillLevelsResult> saveRefillLevels(double start, double stop) async {
+    final bad = RefillLevels.validate(start, stop);
+    if (bad != null) return RefillLevelsResult.failed(bad);
+    final r = await _refillLevels(() => _request('PUT', _refillLevelsPath,
+        body: {'start_pct': start, 'stop_pct': stop}));
+    final saved = r.value;
+    if (saved != null) {
+      _addLocal('Refill levels saved',
+          'Water tank: refill starts at ${saved.start.toStringAsFixed(0)} %, '
+          'stops at ${saved.stop.toStringAsFixed(0)} %.',
+          isInfo: true);
+      _notify();
+    }
+    return r;
+  }
+
+  Future<RefillLevelsResult> _refillLevels(
+      Future<dynamic> Function() call) async {
+    try {
+      final j = await call();
+      return RefillLevelsResult.ok(
+          RefillLevels.fromJson(j as Map<String, dynamic>));
+    } on ApiException catch (e) {
+      // A backend without this route answers the plain "Not Found".
+      return RefillLevelsResult.failed(
+          e.statusCode == 404 && e.message == 'Not Found'
+              ? 'This server does not support refill levels yet'
+              : e.message);
+    } catch (_) {
+      return const RefillLevelsResult.failed('Unexpected reply from the server');
     }
   }
 

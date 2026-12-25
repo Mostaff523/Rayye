@@ -127,9 +127,24 @@ a running run is not stopped; the Pi picks them up on its next config read and d
   Only `low`/`high` change (unlike `PUT /zones/{id}`, which replaces every field and stops a simulated session). An event
   `config` "thresholds 30/55 -> 25/60 by firebase:<uid>" is logged.
 - Pi: `GET /devices/{device_id}/config` (device token) → `{"device_id":"rayyeport","version":"<16 hex>","zones":[{"zone_id":1,
-  "name":"Zone 1","mode":"manual","low":30,"high":55,"updated_at":<t>|null}],"server_time":<t>}`. `version` is a hash of the
-  zone list: same version = nothing changed. `low`/`high` `null` = keep the Pi's own default. Updates `last_seen`.
+  "name":"Zone 1","mode":"manual","low":30,"high":55,"updated_at":<t>|null}],"refill":{"start_pct":20,"stop_pct":80,"updated_at":<t>|null},
+  "server_time":<t>}`. `version` is a hash of the zone list and the refill levels: same version = nothing changed. `low`/`high` `null` = keep the Pi's own default. Updates `last_seen`.
   Edge use (not built yet): read it e.g. every 60 s and at start, keep the last good copy in SQLite, run on it offline.
+
+### Water tank refill levels – config the app edits and the Pi reads (2026-12-25, not deployed)
+One setting per Pi: `start_pct` = P2 starts by itself at or below this water tank level, `stop_pct` = P2 stops at or above it (also
+a refill asked for in the app). Table `refill_levels`; 20 / 80 until someone saves. **Saving switches nothing**: no command is
+queued. The Pi picks the levels up on its next config read (every 60 s) and decides, so a tank already at or below a raised start level
+may then be refilled.
+- `GET /devices/{id}/refill-levels` (app sign-in) → `{"device_id":"rayyeport","start_pct":20,"stop_pct":80,"updated_at":<t>|null,"updated_by":"firebase:<uid>"|null}`.
+- `PUT /devices/{id}/refill-levels` `{"start_pct":25,"stop_pct":85}` → 200, same shape. Start 15–50, stop 40–95, stop at least 20 above
+  start, both required, unknown fields → 422; unknown Pi → 404. Event `config` "rayyeport refill levels 20/80 -> 25/85 by firebase:<uid>".
+- Pi: `refill` in `GET /devices/{id}/config`, checked again with the same limits. One bad value rejects the whole config (thresholds
+  too) and the last good one stays; no `refill` (older backend) = current levels stay. The last good levels are in the edge SQLite
+  (`cloud_config`), so a restart without the cloud keeps them. They win over `refill` in the Pi's `data/ble_nodes.json`, also while
+  the cloud still sends the default 20 / 80.
+- Only the two levels change. `--no-refill`, the 15 min Stop hold, the 300 s cap with its 600 s rest, "not during a zone run" and
+  the tank-empty rule (15 / 25 %) stay as they are.
 
 ### Recommendation (advisory, read-only) – alpha.7, not deployed
 **Advice only.** It never changes thresholds, zones, plant stages or commands, never queues anything and never touches the Pi's

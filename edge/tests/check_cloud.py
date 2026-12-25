@@ -11,13 +11,14 @@ execute = controller.execute_command (the threaded hand-off has its own test).
 import logging
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from edge.cloud import CONFIG_KEY, CommandPoller, ConfigPoller, LinkLog, TelemetryUploader
 from edge.main import Settings
 from edge.storage import Storage
-from tests.check_main import events, make, names, run, sets
+from tests.check_main import NO_REFILL, WET, events, make, names, refill_cmd, run, sets, steps
 
 
 # ------------------------------------------------------------------ fake cloud
@@ -199,7 +200,8 @@ def t_config_accepted_and_unchanged(folder):
     assert c.dry_pct("1") == 25 and c.wet_pct("1") == 60, c.thresholds
     assert c.dry_pct("2") == 30 and c.wet_pct("2") == 45, "null = the Pi's own default"
     stored = storage.get_setting(CONFIG_KEY)
-    assert stored == {"version": "aaaa000011112222", "zones": {"1": [25.0, 60.0], "2": [30.0, 45.0]}}, stored
+    assert stored == {"version": "aaaa000011112222", "zones": {"1": [25.0, 60.0], "2": [30.0, 45.0]},
+                      "refill": None}, stored
     ev = config_events(storage)
     assert len(ev) == 1 and "accepted" in ev[0] and "Z1 30/45 (built-in)" in ev[0] and "-> Z1 25/60" in ev[0], ev
     assert "zones not on this Pi ignored: 9" in ev[0], ev
@@ -329,6 +331,134 @@ def t_config_thread_reads_at_start(folder):
         time.sleep(0.01)
     c.stop()
     assert cloud.config_gets == 1 and c.dry_pct("1") == 33 and c.wet_pct("1") == 66, (cloud.config_gets, c.thresholds)
+
+
+# ------------------------------------------------------------------ config (water tank refill levels)
+def refill_config(version, start, stop, *zones):
+    return dict(config(version, *zones), refill={"start_pct": start, "stop_pct": stop, "updated_at": None})
+
+
+def levels(c):
+    return c.refill.rule.start_at_pct, c.refill.rule.stop_at_pct
+
+
+def p2(mega):
+    return [(t, x) for t, x in sets(mega) if x.startswith("P2")]
+
+
+def t_refill_levels_accepted_kept(folder):
+    clock, c, mega, world, storage = make(folder)
+    cloud = FakeCloud()
+    poller = ConfigPoller(cloud, storage, c)
+    assert levels(c) == (20, 80)
+    rule = c.refill.rule
+    cloud.config = refill_config("aaaa000000000001", 30, 85, (1, 25, 60))
+    assert poller.poll_once() == "accepted" and levels(c) == (30, 85) and c.dry_pct("1") == 25
+    assert replace(c.refill.rule, start_at_pct=20, stop_at_pct=80) == rule, "only the two levels change"
+    assert "refill 20/80 -> 30/85" in config_events(storage)[-1], config_events(storage)
+    assert poller.poll_once() == "unchanged"
+    # Restart without the cloud: same levels.
+    clock, c2, mega, world, storage = make(folder)
+    assert levels(c2) == (30, 85) and c2.dry_pct("1") == 25
+    # A config without levels (older backend) keeps them, also after another restart.
+    cloud.config = config("aaaa000000000002", (1, 35, 70))
+    assert ConfigPoller(cloud, storage, c2).poll_once() == "accepted" and levels(c2) == (30, 85) and c2.dry_pct("1") == 35
+    clock, c3, mega, world, storage = make(folder)
+    assert levels(c3) == (30, 85)
+    # The limits themselves are accepted.
+    for i, (start, stop) in enumerate([(15, 40), (50, 95), (50, 70), (15, 95)]):
+        cloud.config = refill_config(f"aaaa00000000010{i}", start, stop)
+        assert ConfigPoller(cloud, storage, c3).poll_once() == "accepted" and levels(c3) == (start, stop)
+
+
+def t_refill_levels_rejected(folder):
+    clock, c, mega, world, storage = make(folder)
+    cloud = FakeCloud()
+    poller = ConfigPoller(cloud, storage, c)
+    cloud.config = refill_config("good000000000001", 30, 85, (1, 25, 60))
+    assert poller.poll_once() == "accepted"
+    pairs = [(14.9, 80), (50.1, 80), (15, 39.9), (30, 95.1), (40, 59.9), ("30", 80), (True, 80),
+             (float("nan"), 80), (30, float("inf")), (None, 80), (30, None)]
+    bodies = [refill_config(f"bad{i:013d}", *pair, (1, 35, 70)) for i, pair in enumerate(pairs)]
+    bodies += [dict(config(f"worse{i}", (1, 35, 70)), refill=x) for i, x in enumerate(([30, 80], "x", {}))]
+    for body in bodies:
+        cloud.config = body
+        assert poller.poll_once() == "rejected", body
+        assert levels(c) == (30, 85) and c.dry_pct("1") == 25, body
+    assert storage.get_setting(CONFIG_KEY)["version"] == "good000000000001"
+    # Damaged stored levels: built-in ones used, the zones still load, and the cloud's copy is taken again.
+    for bad in ([90, 95], [30], "x"):
+        storage.set_setting(CONFIG_KEY, {"version": "good000000000001", "zones": {"1": [25, 60]}, "refill": bad})
+        clock, c2, mega, world, storage = make(folder)
+        assert levels(c2) == (20, 80) and c2.dry_pct("1") == 25, bad
+        assert any("Stored refill levels ignored" in e for e in events(storage))
+        cloud.config = refill_config("good000000000001", 30, 85, (1, 25, 60))
+        assert ConfigPoller(cloud, storage, c2).poll_once() == "accepted" and levels(c2) == (30, 85)
+
+
+def t_refill_levels_after_edge_update(folder):
+    # The backend was updated first: the older edge code stored this version without its levels.
+    clock, c, mega, world, storage = make(folder)
+    storage.set_setting(CONFIG_KEY, {"version": "aaaa000000000001", "zones": {"1": [25, 60]}})
+    clock, c, mega, world, storage = make(folder)
+    cloud = FakeCloud()
+    cloud.config = refill_config("aaaa000000000001", 30, 85, (1, 25, 60))
+    poller = ConfigPoller(cloud, storage, c)
+    assert poller.poll_once() == "accepted" and levels(c) == (30, 85) and poller.poll_once() == "unchanged"
+
+
+def t_refill_levels_move_start_and_stop(folder):
+    # 35 %: the built-in 20 % starts nothing; levels 40/60 start P2 and stop it at 60 %.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 35.0, "fert": 60.0}, moisture=WET)
+    run(c, clock, 10, world=world)
+    assert p2(mega) == []
+    c.apply_refill_levels(40, 60)
+    assert p2(mega) == [] and not c.refill.running, "saving switches nothing; the next control step decides"
+    run(c, clock, 100, world=world)
+    assert [x for _, x in p2(mega)] == ["P2 1", "P2 0"], p2(mega)
+    assert 59 <= world.tanks["water"] <= 63, world.tanks
+    assert any("water tank full (60% >= 60%)" in e for e in events(storage)), events(storage)
+    # The app's "Refill tank" uses the new stop level too.
+    assert refill_cmd(c, 30)[0] == "rejected"
+
+
+def t_refill_levels_override_nothing(folder):
+    low = {"water": 30.0, "fert": 60.0}
+    always_wet = {k: 100.0 for k in WET}
+    # --no-refill: still off, automatic and by command, also after a restart with stored levels.
+    off = Settings(print_s=1e9, refill=NO_REFILL)
+    clock, c, mega, world, storage = make(folder, name="off", settings=off, tanks=dict(low), moisture=WET)
+    cloud = FakeCloud()
+    cloud.config = refill_config("aaaa000000000001", 50, 95)
+    assert ConfigPoller(cloud, storage, c).poll_once() == "accepted"
+    assert "refill is off on this Pi" in config_events(storage)[-1]
+    clock, c, mega, world, storage = make(folder, name="off", settings=off, tanks=dict(low), moisture=WET)
+    assert levels(c) == (50, 95) and not c.refill.rule.enabled
+    hook = steps(clock, [(3, lambda ctl: refill_cmd(ctl, 30))])
+    run(c, clock, 20, world=world, hook=hook)
+    assert p2(mega) == [] and hook.out[0][0] == "rejected" and "turned off" in hook.out[0][1], hook.out
+    # Stop hold: new levels do not end it.
+    clock, c, mega, world, storage = make(folder, name="hold", tanks=dict(low), moisture=dict(always_wet), speed=1.0)
+    t0 = clock.now()
+    hook = steps(clock, [(2, lambda ctl: ctl.execute_command({"id": "s", "type": "stop_all", "args": {}})),
+                         (10, lambda ctl: ctl.apply_refill_levels(50, 95))])
+    run(c, clock, 910, world=world, hook=hook)
+    assert 901 <= p2(mega)[0][0] - t0 <= 904, (t0, p2(mega))
+    # 300 s cap and 600 s rest on a dry well: counted on across changes.
+    clock, c, mega, world, storage = make(folder, name="cap", tanks={"water": 20.0, "fert": 60.0},
+                                          moisture=dict(always_wet), speed=1.0)
+    world.refill_lpm = 0.0
+    hook = steps(clock, [(200, lambda ctl: ctl.apply_refill_levels(50, 95)),
+                         (400, lambda ctl: ctl.apply_refill_levels(45, 90))])
+    run(c, clock, 890, world=world, hook=hook)
+    at = p2(mega)
+    assert [x for _, x in at] == ["P2 1", "P2 0"] and 299 <= at[1][0] - at[0][0] <= 302, at
+    # Tank-empty rule: P1 stays blocked at 10 % whatever the levels are.
+    clock, c, mega, world, storage = make(folder, name="empty", settings=off, tanks={"water": 10.0, "fert": 60.0},
+                                          moisture={k: 10.0 for k in WET})
+    c.apply_refill_levels(15, 40)
+    run(c, clock, 20, world=world)
+    assert "P1 1" not in names(mega) and "tank empty" in c.tank_empty("water")
 
 
 # ------------------------------------------------------------------ commands on the controller
@@ -856,6 +986,11 @@ TESTS = [
     ("Config: cloud down -> stored / built-in values, watering continues", t_config_cloud_down),
     ("Config: restart without cloud uses the stored config", t_config_restart_uses_stored),
     ("Config: low/high move the automatic start/stop; max run time still applies", t_config_moves_start_and_stop),
+    ("Refill levels: accepted, kept without the cloud, missing = unchanged", t_refill_levels_accepted_kept),
+    ("Refill levels: bad values rejected, damaged stored copy replaced", t_refill_levels_rejected),
+    ("Refill levels: picked up after an edge update with the same version", t_refill_levels_after_edge_update),
+    ("Refill levels: move the P2 start and stop", t_refill_levels_move_start_and_stop),
+    ("Refill levels: --no-refill, Stop hold, 300 s cap + rest, tank-empty rule stay", t_refill_levels_override_nothing),
     ("Config thread: first read at start, then every 60 s", t_config_thread_reads_at_start),
     ("Journal: poll outage = start, 5 min reminders, recovery; no line per poll", t_poll_outage_visible),
     ("Journal: flapping link is rate-limited and counted", t_flapping_link),

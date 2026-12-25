@@ -6,6 +6,7 @@
 - Telemetry batches from the Pi, deduplicated on (device_id, record id) so a re-sent batch is harmless.
 - Watering thresholds: config the app edits and the Pi reads (GET /devices/{id}/config). Changing them never
   switches anything; the Pi decides when (and whether) to apply them.
+- Water tank refill levels (where P2 starts / stops): one setting per Pi, same idea, same config route.
 
 Imported by app.main at the end of the module (app.main is the entry point).
 """
@@ -41,6 +42,9 @@ EARLIEST_AT = 1735689600.0    # 2025-01-01: anything older is a Pi clock without
 MAX_FUTURE_S = 300
 POLL_LIMIT = 20
 MIN_THRESHOLD_GAP = 5         # percentage points between low and high, so the Pi does not start/stop on noise
+REFILL_START, REFILL_STOP = 20.0, 80.0        # used until someone saves other levels (same as the Pi's own defaults)
+REFILL_START_RANGE, REFILL_STOP_RANGE = (15, 50), (40, 95)    # same limits as the Pi (edge/edge/cloud.py) and the app
+MIN_REFILL_GAP = 20
 
 
 def init_tables(db):
@@ -51,6 +55,7 @@ def init_tables(db):
     CREATE INDEX IF NOT EXISTS idx_commands_pending ON commands(device_id,status,id);
     CREATE TABLE IF NOT EXISTS telemetry_records(device_id TEXT NOT NULL, record_id TEXT NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL, received_at REAL NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(device_id,record_id));
     CREATE INDEX IF NOT EXISTS idx_telemetry_records_at ON telemetry_records(kind,at);
+    CREATE TABLE IF NOT EXISTS refill_levels(device_id TEXT PRIMARY KEY, start_pct REAL NOT NULL, stop_pct REAL NOT NULL, updated_at REAL NOT NULL, updated_by TEXT NOT NULL);
     ''')
     db.executemany('INSERT OR IGNORE INTO actuators(id,kind,controller,role,zone_id) VALUES(?,?,?,?,?)', ACTUATORS)
 
@@ -401,6 +406,48 @@ def thresholds_put(zid: int, body: ThresholdsIn, who: str = Depends(core.app_aut
     return thresholds_row(core.zone(zid))
 
 
+# ------------------------------------------------------------------- water tank refill levels
+
+class RefillLevelsIn(core.Strict):
+    start_pct: float = Field(ge=REFILL_START_RANGE[0], le=REFILL_START_RANGE[1], allow_inf_nan=False)   # P2 starts at or below
+    stop_pct: float = Field(ge=REFILL_STOP_RANGE[0], le=REFILL_STOP_RANGE[1], allow_inf_nan=False)      # P2 stops at or above
+
+    @model_validator(mode='after')
+    def check(self):
+        if self.stop_pct - self.start_pct < MIN_REFILL_GAP:
+            raise ValueError(f'stop_pct must be at least {MIN_REFILL_GAP} points above start_pct')
+        return self
+
+
+def refill_levels_row(db, device_id):
+    r = db.execute('SELECT * FROM refill_levels WHERE device_id=?', (device_id,)).fetchone()
+    return dict(r) if r else {'device_id': device_id, 'start_pct': REFILL_START, 'stop_pct': REFILL_STOP,
+                              'updated_at': None, 'updated_by': None}
+
+
+@router.get('/devices/{device_id}/refill-levels', dependencies=[Depends(core.app_auth)], tags=['refill levels'])
+def refill_levels_get(device_id: str):
+    with core.conn() as db:
+        require_pi(db, device_id)
+        return refill_levels_row(db, device_id)
+
+
+@router.put('/devices/{device_id}/refill-levels', tags=['refill levels'])
+def refill_levels_put(device_id: str, body: RefillLevelsIn, who: str = Depends(core.app_auth)):
+    """Stores the levels only: no command is queued and nothing is switched. The Pi reads them and decides."""
+    now = time.time()
+    with core.LOCK:
+        with core.conn() as db:
+            require_pi(db, device_id)
+            old = refill_levels_row(db, device_id)
+            db.execute('INSERT OR REPLACE INTO refill_levels(device_id,start_pct,stop_pct,updated_at,updated_by) VALUES(?,?,?,?,?)',
+                       (device_id, body.start_pct, body.stop_pct, now, who))
+            new = refill_levels_row(db, device_id)
+        core.record_event(None, 'config', f"{device_id} refill levels {old['start_pct']:g}/{old['stop_pct']:g} -> "
+                                          f"{body.start_pct:g}/{body.stop_pct:g} by {who}", now)
+    return new
+
+
 @router.get('/devices/{device_id}/config', dependencies=[Depends(core.device_auth)], tags=['pi'])
 def device_config(device_id: str):
     """Read-only config for the Pi. `version` is a hash of the content: same version = nothing changed.
@@ -409,7 +456,9 @@ def device_config(device_id: str):
     with core.conn() as db:
         require_pi(db, device_id)
         rows = [dict(r) for r in db.execute('SELECT * FROM zones ORDER BY id')]
+        levels = refill_levels_row(db, device_id)
         db.execute('UPDATE devices SET last_seen=? WHERE id=?', (now, device_id))
+    refill = {k: levels[k] for k in ('start_pct', 'stop_pct', 'updated_at')}
     zones = []
     for z in rows:
         effective = core.thresholds(z)
@@ -417,5 +466,5 @@ def device_config(device_id: str):
                       'low': None if effective is None else effective[0],
                       'high': None if effective is None else effective[1],
                       'updated_at': z.get('thresholds_updated_at')})
-    version = hashlib.sha256(json.dumps(zones, sort_keys=True).encode()).hexdigest()[:16]
-    return {'device_id': device_id, 'version': version, 'zones': zones, 'server_time': now}
+    version = hashlib.sha256(json.dumps({'zones': zones, 'refill': refill}, sort_keys=True).encode()).hexdigest()[:16]
+    return {'device_id': device_id, 'version': version, 'zones': zones, 'refill': refill, 'server_time': now}

@@ -5,6 +5,7 @@ import '../services/irrigation/irrigation_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/status_banner.dart';
 import '../widgets/water_tank.dart';
+import 'refill_levels_screen.dart';
 
 /// Water and fertigation tank levels, and a manual refill of the water tank
 /// (P2, the well pump). The fertigation tank has no refill.
@@ -15,6 +16,9 @@ import '../widgets/water_tank.dart';
 /// disables the button). The Pi decides: "Refilling…" means
 /// P2 started, not that the tank is full; it may stop early (tank full) or
 /// refuse (e.g. during a zone run) - that is shown as a warning.
+///
+/// "Refill levels" opens [RefillLevelsScreen]: where the Pi's own refill starts
+/// and stops.
 ///
 /// While "Refilling…" is shown, "Stop refill" sends `stop_all` (the API has no
 /// refill-only stop, so it stops everything) and shows the Pi's answer.
@@ -74,13 +78,25 @@ class _TankScreenState extends State<TankScreen> {
               height: 160,
               width: 70),
         ]),
-        const SizedBox(height: 24),
-        const Text('Water tank refill',
-            style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                color: AppTheme.soil)),
         const SizedBox(height: 12),
+        Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+          const Flexible(
+            child: Text('Water tank refill',
+                style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.soil)),
+          ),
+          TextButton.icon(
+            key: const Key('open-refill-levels'),
+            onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const RefillLevelsScreen())),
+            icon: const Icon(Icons.tune),
+            label: const Text('Refill levels'),
+          ),
+        ]),
         if (refill.label != null)
           StatusBanner(
               key: const Key('refill-status'),

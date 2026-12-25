@@ -3,6 +3,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import '../../models/plant_zone.dart';
 import '../../models/sensor_reading.dart';
+import '../../models/refill_levels.dart';
 import '../../models/zone_thresholds.dart';
 import 'irrigation_service.dart';
 
@@ -31,12 +32,16 @@ class SimulatedIrrigationService extends IrrigationService {
 
   final DateTime Function() _clock;
   final double _fertLevel;
+  final double _waterStart;
 
-  /// [clock] and [fertTankLevel] are for tests.
+  /// [clock], [fertTankLevel] and [waterTankLevel] are for tests.
   SimulatedIrrigationService(
-      {DateTime Function()? clock, double fertTankLevel = 80})
+      {DateTime Function()? clock,
+      double fertTankLevel = 80,
+      double waterTankLevel = 0})
       : _clock = clock ?? DateTime.now,
-        _fertLevel = fertTankLevel {
+        _fertLevel = fertTankLevel,
+        _waterStart = waterTankLevel {
     _init();
   }
 
@@ -90,7 +95,7 @@ class SimulatedIrrigationService extends IrrigationService {
   void _init() {
     _systemStatus = SystemStatus(
       connected: false,
-      waterTankLevel: 0,
+      waterTankLevel: _waterStart,
       fertTankLevel: _fertLevel, // fixed: the fertigation tank has no refill
       totalIrrigationsToday: 0,
       waterUsedTodayLiters: 0,
@@ -101,12 +106,36 @@ class SimulatedIrrigationService extends IrrigationService {
 
   /// When the simulated refill (P2) stops; `null` = not refilling.
   DateTime? _refillUntil;
+  ({String text, DateTime until})? _refillProblem;
+
+  /// Like the Pi: no automatic refill for 15 min after Stop.
+  DateTime? _refillHeldUntil;
+
+  RefillLevels _refillLevels = RefillLevels.defaults;
 
   @override
-  TankRefillStatus get refillStatus => _refillUntil == null
-      ? TankRefillStatus.idle
-      : const TankRefillStatus(
+  Future<RefillLevelsResult> loadRefillLevels() async =>
+      RefillLevelsResult.ok(_refillLevels);
+
+  @override
+  Future<RefillLevelsResult> saveRefillLevels(double start, double stop) async {
+    final bad = RefillLevels.validate(start, stop);
+    if (bad != null) return RefillLevelsResult.failed(bad);
+    _refillLevels = RefillLevels(start: start, stop: stop, updatedAt: _clock());
+    return RefillLevelsResult.ok(_refillLevels);
+  }
+
+  @override
+  TankRefillStatus get refillStatus {
+    if (_refillUntil != null) {
+      return const TankRefillStatus(
           label: 'Refilling…', busy: true, running: true);
+    }
+    final p = _refillProblem;
+    return p != null && _clock().isBefore(p.until)
+        ? TankRefillStatus(label: p.text, warning: true)
+        : TankRefillStatus.idle;
+  }
 
   /// Simulated manual outputs: actuator id -> when they switch off again.
   final Map<String, DateTime> _manualUntil = {};
@@ -121,6 +150,7 @@ class SimulatedIrrigationService extends IrrigationService {
   @override
   Future<void> stopAll() async {
     _refillUntil = null;
+    _refillHeldUntil = _clock().add(const Duration(minutes: 15));
     _manualUntil.clear();
     _fertUntil.clear();
     _zones = [for (final z in _zones) z.copyWith(pumpActive: false)];
@@ -165,25 +195,60 @@ class SimulatedIrrigationService extends IrrigationService {
     notifyListeners();
   }
 
-  /// Simulated refill: the tank rises each tick until it reaches 90 % or the
-  /// time is up.
+  /// Simulated refill: the tank rises each tick until it reaches the stop
+  /// level (80 % unless changed) or the time is up. Refused when already there.
   @override
   Future<void> refillTank({int durationS = 60}) async {
     if (_refillUntil != null) return;
+    final level = _systemStatus.waterTankLevel ?? 0;
+    if (level >= _refillLevels.stop) {
+      final why = 'water tank already full (${level.toStringAsFixed(0)}% >= '
+          '${_refillLevels.stop.toStringAsFixed(0)}%)';
+      _refillProblem = (
+        text: 'Rejected: $why',
+        until: _clock().add(const Duration(seconds: 20)),
+      );
+      _addNotification('Refill did not start', '$why.', isWarning: true);
+      notifyListeners();
+      return;
+    }
+    _refillProblem = null;
     final run = durationS.clamp(1, IrrigationService.maxRefillSeconds);
-    _refillUntil = DateTime.now().add(Duration(seconds: run));
+    _refillUntil = _clock().add(Duration(seconds: run));
     _stopped = false;
     _addNotification('Refilling tank', 'P2 started for up to $run s.',
         isInfo: true);
     notifyListeners();
   }
 
+  /// Like the Pi's automatic refill: starts at or below the start level, not
+  /// during a run and not while held after Stop.
+  bool _autoRefillDue(double level) {
+    final held = _refillHeldUntil;
+    return _autoMode &&
+        level <= _refillLevels.start &&
+        (held == null || !_clock().isBefore(held)) &&
+        !_zones.any((z) => z.pumpActive);
+  }
+
   /// One refill step; returns whether anything changed.
   bool _tickRefill() {
-    final until = _refillUntil;
-    if (until == null) return false;
     final s = _systemStatus;
-    final level = ((s.waterTankLevel ?? 0) + 3).clamp(0, 90).toDouble();
+    final before = s.waterTankLevel ?? 0;
+    final until = _refillUntil;
+    if (until == null) {
+      if (!_autoRefillDue(before)) return false;
+      _refillProblem = null;
+      _refillUntil = _clock()
+          .add(const Duration(seconds: IrrigationService.maxRefillSeconds));
+      _addNotification('Refilling tank',
+          'Water tank at ${before.toStringAsFixed(0)}%: P2 started.',
+          isInfo: true);
+      return true;
+    }
+    final stop = _refillLevels.stop;
+    // A stop level lowered below the current level must not drain the tank.
+    final level = before >= stop ? before : min(before + 3, stop);
     _systemStatus = SystemStatus(
       connected: s.connected,
       waterTankLevel: level,
@@ -191,7 +256,7 @@ class SimulatedIrrigationService extends IrrigationService {
       totalIrrigationsToday: s.totalIrrigationsToday,
       waterUsedTodayLiters: s.waterUsedTodayLiters,
     );
-    if (level >= 90 || !DateTime.now().isBefore(until)) {
+    if (level >= stop || !_clock().isBefore(until)) {
       _refillUntil = null;
       _addNotification('Refill finished',
           'Tank at ${level.toStringAsFixed(0)}%.', isInfo: true);

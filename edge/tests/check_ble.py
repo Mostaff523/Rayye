@@ -531,6 +531,27 @@ def t_run_refill_default(folder):
     assert world.tanks["water"] >= 79.0 and not mega.outputs["P2"]
 
 
+def t_refill_levels_from_app(folder):
+    # Levels stored from the cloud config win over ble_nodes.json after a restart; nothing else of the refill
+    # rule and nothing of the tank-empty rule (15/25 %) changes.
+    cfg = replace(BleConfig(), refill=RefillRule(start_at_pct=22, stop_at_pct=70, max_run_s=200, enabled=False))
+    _, c, *_ = make(folder, cfg=cfg)
+    assert (c.refill.rule.start_at_pct, c.refill.rule.stop_at_pct) == (22, 70), "nothing from the cloud: the file's levels"
+    c.storage.set_setting("cloud_config", {"version": "v", "zones": {}, "refill": [40, 60]})
+    _, c, *_ = make(folder, cfg=cfg)
+    assert c.refill.rule == replace(cfg.refill, start_at_pct=40, stop_at_pct=60), c.refill.rule
+    guard = c.tank_empty.__self__
+    assert guard.rule == TankRule()
+    guard.update({"water": 14})
+    guard.update({"water": 24})
+    assert "empty until above 25%" in c.tank_empty("water")
+    # A full run with the BLE tank: starts at 35 % (<= 40), stops at 60 %.
+    _, c, mega, world, storage, nodes = make(folder, cfg=BleConfig(), tanks={"water": 35.0, "fert": 60.0},
+                                             moisture={s: 60 for s in ("SM1A", "SM1B", "SM2A", "SM2B")})
+    c.run(duration=100, hook=nodes)
+    assert ons(mega) == ["P2 1"] and not mega.outputs["P2"] and 59 <= world.tanks["water"] <= 66, world.tanks
+
+
 def t_run_refill_dry_well(folder):
     clock, c, mega, world, storage, nodes = make(folder, tanks={"water": 20.0, "fert": 60.0},
                                                  moisture={s: 60 for s in ("SM1A", "SM1B", "SM2A", "SM2B")})
@@ -566,6 +587,7 @@ TESTS = [
     ("Merged reader replaces only the chosen sensors", t_merged_reader),
     ("Tank rule: < 15 % empty, until > 25 %, missing = empty", t_tank_guard),
     ("P2 refill rule: on by default; <= 20 -> 80 %, 300 s cap, blocked", t_refill),
+    ("P2 refill levels set in the app: kept with BLE tanks, tank-empty rule unchanged", t_refill_levels_from_app),
     ("Config file overrides + validation + --ble list", t_config),
     ("edge.main flags: sim default, --sensors ble opt-in, --no-refill", t_main_flags),
     ("Run: no nodes heard -> nothing starts", t_run_no_nodes),

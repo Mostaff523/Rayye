@@ -37,6 +37,7 @@ Real Mega with simulated sensors:
 ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
     python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json]
 P2 auto refill (water tank <= 20 % -> 80 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
+With --cloud the two levels can be changed in the app (GET /devices/{id}/config); nothing else about the refill can.
 The cloud refill_tank command (duration_s <= 300) starts the same refill by hand; the same stop rules apply.
 A stored lockout is cleared at start only for a simulated run (SIMULATION_MODE=true and no --port);
 with a real Mega it persists across restarts until --reset-lockout / the cloud reset_lockout command.
@@ -56,7 +57,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from edge.cloud import CONFIG_KEY, ConfigError, check_pair
+from edge.cloud import CONFIG_KEY, ConfigError, check_pair, stored_refill_levels
 from edge.config import Config
 from edge.interlocks import (MAIN_PUMP, REFILL_PUMP, SOURCE_VALVES, check_switch_on,
                              violations)
@@ -161,6 +162,8 @@ class Controller:
         self.thresholds = {}
         self.thresholds_version = None
         self._load_thresholds()
+        self.refill_levels = None      # (start %, stop %) from the cloud, None = those of the RefillRule
+        self._load_refill_levels()
         self.stop_hold_until = None    # clock time: no automatic watering or refill before this (stop_all)
         self._load_stop_hold()
 
@@ -270,6 +273,28 @@ class Controller:
     def thresholds_desc(self):
         return ", ".join(f"Z{z} {self.dry_pct(z):g}/{self.wet_pct(z):g}" + ("" if z in self.thresholds else " (built-in)")
                          for z in self.zones)
+
+    # ------------------------------------------------ water tank refill levels
+    def _load_refill_levels(self):
+        try:
+            levels = stored_refill_levels(self.storage.get_setting(CONFIG_KEY, None))
+        except ConfigError as error:
+            self.event("warning", f"Stored refill levels ignored ({error}) - using {self.refill_desc()}")
+            return
+        if levels:
+            self.apply_refill_levels(*levels)
+            log.info("Water tank refill levels from the stored cloud config: %s", self.refill_desc())
+
+    def apply_refill_levels(self, start, stop):
+        """Already validated. Moves only the two levels: on/off (--no-refill), the time cap, the rest and
+        the zone-run rule stay, and so do a running refill's start time and the Stop hold. One assignment
+        of a frozen rule: safe to call from the config poller thread."""
+        self.refill_levels = (float(start), float(stop))
+        self.refill.rule = replace(self.refill.rule, start_at_pct=float(start), stop_at_pct=float(stop))
+
+    def refill_desc(self):
+        r = self.refill.rule
+        return f"{r.start_at_pct:g}/{r.stop_at_pct:g}" + ("" if r.enabled else " (refill is off on this Pi)")
 
     def reset_lockout(self):
         if self.lockout:
@@ -767,7 +792,8 @@ class Controller:
         """HOOK - should P2 (submersible, well -> water tank) run now? (P2 role: assumption)
 
         Automatic refill, ON by default (Settings.refill / tank_rules.RefillRule, PLACEHOLDERS):
-        starts at or below 20 % water tank, stops at 80 %, hard cap 300 s per refill (the well
+        starts at or below 20 % water tank, stops at 80 % (both levels can be changed in the app,
+        apply_refill_levels), hard cap 300 s per refill (the well
         has no level sensor) then 600 s rest; a missing level stops it. No overlap with a zone
         run unless refill.allow_during_zone_run: a refill does not start during a run, an
         AUTOMATIC run waits until the refill ends (so a run starting at 16 % cannot cut the
@@ -1099,7 +1125,8 @@ def main(argv=None):
                                              "(default data/ble_nodes.json if present)")
     parser.add_argument("--ble-adapter", help="with --sensors ble: BLE adapter, e.g. hci0")
     parser.add_argument("--no-refill", action="store_true",
-                        help="turn off the automatic P2 refill (<= 20 %% -> 80 %%, max 300 s, not during a zone run)")
+                        help="turn off the automatic P2 refill (<= 20 %% -> 80 %% unless changed in the app, max 300 s, "
+                             "not during a zone run)")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
     args = parser.parse_args(argv)
     ble_setup = _ble_setup(parser, args) if args.sensors == "ble" else None

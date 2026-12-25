@@ -46,6 +46,7 @@ Test with `Authorization: Bearer <token>`. For LAN use `--host 0.0.0.0` only on 
 | Growth stages | `PUT /plants/{id}/stages`, `GET /plants/{id}/stages` |
 | Notifications and read status | `GET /notifications?unread=&limit=&before_id=`, `GET /notifications/unread-count`, `POST /notifications/{id}/read`, `POST /notifications/read-all` |
 | Watering thresholds (app edits, Pi reads) | `GET/PUT /zones/{id}/thresholds`, `GET /devices/{id}/config` |
+| Water tank refill levels (app edits, Pi reads) | `GET/PUT /devices/{id}/refill-levels`, `GET /devices/{id}/config` |
 | Advisory recommendation (read-only, changes nothing) | `GET /zones/{id}/recommendation`; knowledge import `python tools/import_knowledge_base.py` (see `knowledge_base/README.md`) |
 | Weather forecast, 3 days (read-only; Open-Meteo, CC BY 4.0) | `GET /weather` (app), `GET /devices/{id}/weather` (Pi) |
 | Per-device tokens | `python tools/issue_device_token.py issue --device <id> --out <file>` (see `docs/RUNBOOK.md`) |

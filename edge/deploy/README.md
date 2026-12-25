@@ -32,8 +32,10 @@ and refuses `RAYYE_CLOUD=production` unless
 > **No-flow (dry-pump) check is ON** with a real Mega port: on a dry bench the first pump run
 > locks out ("no flow"). For a dry bench / soak test add `--bench` to `RAYYE_ARGS`, and
 > **remove it before any water goes in**.
-> **P2 auto refill is ON** (water tank ≤ 25 % → 90 %, max 300 s per refill, never during a
-> zone run); add `--no-refill` to `RAYYE_ARGS` to keep P2 off on the bench.
+> **P2 auto refill is ON** (water tank ≤ 20 % → 80 %, max 300 s per refill, never during a
+> zone run). With a cloud on, the two levels come from the app through the same config as the watering
+> thresholds, are kept in `data/edge.db`, and win over `data/ble_nodes.json`; nothing else about the
+> refill changes. Add `--no-refill` to `RAYYE_ARGS` to keep P2 off on the bench.
 > **Quote `RAYYE_ARGS` when it has more than one word:** `RAYYE_ARGS="--bench --no-refill"`.
 > Unquoted, step 6 (bash) prints `--no-refill: command not found` and runs WITHOUT the flags
 > (no-flow check ON, refill ON). systemd strips the double quotes too, so both read the same value.

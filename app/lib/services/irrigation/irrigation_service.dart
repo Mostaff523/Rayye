@@ -4,6 +4,7 @@ import '../../models/plant_zone.dart';
 import '../../models/sensor_reading.dart';
 import '../../models/weather_forecast.dart';
 import '../../models/zone_advice.dart';
+import '../../models/refill_levels.dart';
 import '../../models/zone_thresholds.dart';
 
 /// What the tank screen shows about a manual refill (`refill_tank`, P2).
@@ -212,6 +213,16 @@ abstract class IrrigationService extends ChangeNotifier {
   Future<ThresholdsResult> saveThresholds(
           String zoneId, double low, double high) async =>
       const ThresholdsResult.failed('Not available');
+
+  /// Read the water tank levels at which the Pi starts and stops a refill.
+  /// Never throws: failures come back as [RefillLevelsResult.error].
+  Future<RefillLevelsResult> loadRefillLevels() async =>
+      const RefillLevelsResult.failed('Not available');
+
+  /// Save new refill levels. Saving switches nothing: the Pi reads them and
+  /// decides. Never throws; see [loadRefillLevels].
+  Future<RefillLevelsResult> saveRefillLevels(double start, double stop) async =>
+      const RefillLevelsResult.failed('Not available');
 
   /// Newest reading of each soil sensor in a zone
   /// (`GET /zones/{id}/telemetry`). [full] asks for a long history (first
