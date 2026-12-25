@@ -18,9 +18,9 @@
 - [ ] Demo script (what to show, what to say if something drops)
 
 ### After delivery
-- Sleeping soil node: radio test for "stay awake", firmware, power source (simulation done)
+- ~~Sleeping soil node~~ cancelled 2026-12-25: the ESPs stay always on
 - 15 s tank limit on the live controller (measure real reading gaps first)
-- Cut-internet check of the outage log lines; sleeping-node simulation on the Pi
+- Cut-internet check of the outage log lines
 - Backend redeploy with the MV1 cleanup; per-device tokens; soak test
 
 ---
