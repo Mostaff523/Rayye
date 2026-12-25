@@ -5,7 +5,7 @@
     python -m edge.behaviour_sim --seed 42 --part timeline --minutes 60
     python -m edge.behaviour_sim --part checks --seeds 300
     python -m edge.behaviour_sim --part table
-    python -m edge.behaviour_sim --refill-start 25      compare with the code's built-in start level
+    python -m edge.behaviour_sim --refill-start 20      try another refill start level
 
 Real edge code: controller, interlocks, Mega link and protocol, BLE decoding, tank rules (wired up the
 way `edge.main --sensors ble` does it). Simulated: the Mega, both ESP32 nodes (always on, one reading
@@ -37,7 +37,8 @@ from edge.mega_sim import FakeClock, SimulatedMega, World
 
 DRY, WET = 30.0, 55.0                 # cloud thresholds, both zones
 EMPTY, RESUME, STALE_S = 15.0, 25.0, 60.0
-REFILL_START = 20.0
+REFILL_START = 25.0                   # as the code's own default (decided 2026-12-25)
+STOP_HOLD_S = 900.0                   # no automatic watering or refill this long after a stop_all
 SOIL = tuple(s for z in ZONES for s in z.sensors)
 TANKS = ("water", "fert")
 SOURCE = {"SV1": "water", "SV2": "fert"}
@@ -63,7 +64,8 @@ class Bench:
         self.storage = MemoryStorage(self._pi_event)
         self.lines, self.events = [], []
         self.pi = Controller(MegaLink(lambda: self.mega, clock=self.clock), self.world.read_sensors,
-                             self.storage, clock=self.clock, settings=Settings(print_s=1e9, flow_check=not bench))
+                             self.storage, clock=self.clock, settings=Settings(print_s=1e9, flow_check=not bench),
+                             wall_time=self.clock.now)
         self.pi._next_print = math.inf
         self.pi.apply_thresholds({"1": (DRY, WET), "2": (DRY, WET)}, "simulation")
         self.cache, _, _ = install(self.pi, self.cfg)
@@ -80,6 +82,10 @@ class Bench:
         self.notes = {}                      # observation -> list of times
         self.stops = []                      # stop_all commands still being checked
         self.stopped_at = -math.inf          # last stop_all that had something to stop
+        self.last_stop = -math.inf           # last stop_all, whatever was running
+        self.run_asked = False               # an accepted water_zone whose P1 start is still to come
+        self.auto_starts = self.auto_refills = 0
+        self.refill_asked = False            # this very command asks for P2
         self.manual_until = {}               # valve -> when its manual time is up
         self.p1_runs = 0
         self._p1_age = 0.0
@@ -134,6 +140,8 @@ class Bench:
         blocked = pi._inhibit(None)
         if blocked:
             return "no watering: " + blocked.split(" (")[0].split("(now")[0]
+        if pi.stop_hold_until is not None:
+            return "no automatic watering: held for 15 min after Stop"
         if pi.manual:
             return "no automatic watering: manual outputs are on"
         if pi.refill.running:
@@ -213,10 +221,16 @@ class Bench:
         self.say("APP", f"{ctype} " + " ".join(f"{k}={v}" for k, v in args.items()))
         if ctype == "stop_all" and (self.on or self.pi.phase in ("opening", "running")):
             self.stopped_at = self.clock.now()
+        if not self.on:
+            self.stops = []      # all off before this new command: what it switches on is not the stop's fault
+        if ctype == "stop_all":
+            self.last_stop, self.run_asked = self.clock.now(), False
+        self.refill_asked = ctype == "refill_tank" or (args.get("actuator") == "P2" and args["on"])
         future = Future()
         self.pi._commands.put(({"id": 1, "type": ctype, "args": args}, future))
         asked = self.clock.now()
         self.step(sleep=False)
+        self.refill_asked = False
         result, detail = future.result(0)
         self.say("PI", f"answer: {result} - {detail}", asked)
         if ctype == "stop_all":
@@ -230,6 +244,7 @@ class Bench:
         if ctype == "set_actuator" and name == "P2" and not args["on"] and result == "done" and "P2" in self.on:
             self.note('"P2 off" was answered "done" but P2 kept running (a refill was active)', asked)
         if ctype == "water_zone" and result == "done":
+            self.run_asked = True
             z = self.pi.zones[str(args["zone_id"])]
             if self.pi._moisture(z) is None:
                 self.note("a commanded run started in a zone with no working soil sensor", asked)
@@ -272,8 +287,18 @@ class Bench:
                     self.pump_off_at = t
             if name == "P1" and on:
                 self.p1_runs += 1
+                self.auto_starts += not self.run_asked
+                if not self.run_asked and t - self.last_stop < STOP_HOLD_S - EPS:
+                    self.fault("no automatic watering for 15 min after stop_all",
+                               f"P1 on {t - self.last_stop:.0f} s after it, nobody asked", t)
+                self.run_asked = False
                 if t - self.valve_on_at < 3.0 - EPS:
                     self.fault("P1 at least 3 s after the valves", f"{t - self.valve_on_at:.1f} s", t)
+            if name == "P2" and on and not self.refill_asked:
+                self.auto_refills += 1
+                if t - self.last_stop < STOP_HOLD_S - EPS:
+                    self.fault("no automatic refill for 15 min after stop_all",
+                               f"P2 on {t - self.last_stop:.0f} s after it, nobody asked", t)
             self._path_check(t)
             if not self.on:
                 self.stops = [s for s in self.stops if t - s > 3.0]
@@ -293,6 +318,8 @@ class Bench:
     def _after_tick(self):
         now, pi = self.clock.now(), self.pi
         self._path_check(now)
+        if pi.phase == "idle":
+            self.run_asked = False
         if not self.on:
             self.stops = []
         for asked in [s for s in self.stops if now - s > 3.0]:
@@ -401,7 +428,8 @@ def _random_command(b, rng):
 
 CHECKS = ("SV1 and SV2 never both open", "P1 only with a zone and a source valve",
           "pumps off before valves", "no run from an empty or missing tank",
-          "stop_all turns everything off", "P1 at least 3 s after the valves")
+          "stop_all turns everything off", "no automatic watering for 15 min after stop_all",
+          "no automatic refill for 15 min after stop_all", "P1 at least 3 s after the valves")
 
 
 def _summary(args):
@@ -409,7 +437,7 @@ def _summary(args):
     seed, minutes, refill_start = args
     b = random_run(seed, minutes, refill_start)
     stops = sum(1 for _, m in b.events if "stop_all" in m)
-    return {"seed": seed, "faults": [(b.at(t), c, d) for t, c, d in b.faults], "p1": b.p1_runs,
+    return {"seed": seed, "faults": [(b.at(t), c, d) for t, c, d in b.faults], "p1": b.p1_runs, "auto": b.auto_starts, "auto_p2": b.auto_refills,
             "changes": len(b.changes), "used": {n for _, n, _ in b.changes}, "stops": stops,
             "fert": sum(1 for _, n, on in b.changes if n == "SV2" and on),
             "p2": sum(1 for _, n, on in b.changes if n == "P2" and on),
@@ -437,7 +465,7 @@ def print_checks(results, first, minutes, refill_start=REFILL_START):
     print(f"\n=== 2. Checks: {seeds} random runs of {minutes:g} min (seeds {first} to {first + seeds - 1}), "
           f"refill start {refill_start:g} %")
     total = lambda key: sum(r[key] for r in results)
-    print(f"    {total('p1')} P1 starts, {total('p2')} P2 starts, {total('fert')} openings of SV2, "
+    print(f"    {total('p1')} P1 starts ({total('auto')} automatic), {total('p2')} P2 starts ({total('auto_p2')} automatic), {total('fert')} openings of SV2, "
           f"{total('stops')} runs or refills ended by stop_all, {total('changes')} output changes")
     for check in CHECKS:
         bad = [(r["seed"], f) for r in results for f in r["faults"] if f[1] == check]
@@ -546,8 +574,8 @@ def bench_table(refill_start=REFILL_START, show=False):
     b.world.tanks["water"] = 95.0
     b.run(30)
     table.row(b, "Empty tank: app, water zone 1; during the run move the water probe to read below 15 %, "
-              "after 30 s back to above 90 %", t, "-P1 -SV1 -SV3 +P2 -P2", "P2 starts at 20 % or less and stops at 90 %; not with --no-refill, "
-              "and not within 10 min after a Stop")
+              "after 30 s back to above 90 %", t, "-P1 -SV1 -SV3 +P2 -P2", f"P2 starts at {refill_start:g} % or less and stops at 90 %; not with --no-refill, "
+              "and not within 15 min after a Stop")
 
     b.command("water_zone", zone_id=1, source="water", duration_s=60)
     b.run(20)
@@ -555,8 +583,8 @@ def bench_table(refill_start=REFILL_START, show=False):
     b.command("stop_all")
     b.run(60)
     table.row(b, "Stop: app, water zone 1, press Stop after about 20 s (zone still wet)", t, "-P1 -SV1 -SV3",
-              "times count from Stop; if a zone is dry and not resting, watering starts again at once. "
-              "After a Stop, automatic refill waits 10 min")
+              "times count from Stop; no automatic watering or refill for 15 min after it, "
+              "also with a dry zone or a low tank (the app still works)")
 
     b = make(bench=False)
     t = b.clock.now()
@@ -582,7 +610,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, help="repeat a run (default: a new random seed)")
     parser.add_argument("--seeds", type=int, default=100, help="how many random runs to check (default 100)")
     parser.add_argument("--minutes", type=float, default=30, help="simulated minutes per run (default 30)")
-    parser.add_argument("--refill-start", type=float, default=REFILL_START, help="water tank %% that starts P2 (default 20)")
+    parser.add_argument("--refill-start", type=float, default=REFILL_START, help="water tank %% that starts P2 (default 25)")
     parser.add_argument("--part", choices=("all", "timeline", "checks", "table"), default="all")
     args = parser.parse_args(argv)
     seed = random.SystemRandom().randrange(100_000) if args.seed is None else args.seed

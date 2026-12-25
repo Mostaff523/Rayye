@@ -132,9 +132,8 @@ class SleepySource(BleSensorSource):
 class SleepyNodeController(Controller):
 
     def __init__(self, *args, node_link, wall_time=time.time, **kwargs):
-        super().__init__(*args, **kwargs)
+        super().__init__(*args, wall_time=wall_time, **kwargs)
         self.node = node_link
-        self.wall_time = wall_time
         self.pending = None          # commanded run waiting for the node
         self.check = None            # check_moisture request: {"asked_at", "answered_at"}
         self._want_node = False      # an automatic run wants the node (set every tick)

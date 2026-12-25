@@ -360,11 +360,14 @@ that the tank is full.
 
 ### `stop_all` hold-off
 `_cmd_stop_all()` stops the zone run, any manual outputs **and any running refill**
-(automatic or manual). It then **holds the automatic refill off** for one `cooldown_s`
-(600 s), so P2 doesn't start again by itself right after the user pressed stop
-(`refill_wanted` blocks it: "held after cloud stop_all (… s left)"). The hold is set on
-every `stop_all`, even when nothing was running. A manual `refill_tank` is **still
-accepted** during the hold – the user asked for it explicitly.
+(automatic or manual). It then **holds automatic watering (all zones) and the automatic
+refill off for 15 min** (`Settings.stop_hold_s`), so nothing starts again by itself right
+after the user pressed stop, even with a dry zone or a low tank (`_decide` starts no zone run;
+`refill_wanted` blocks P2: "held after cloud stop_all (… s left)"). The hold is set on every
+`stop_all`, even when nothing was running, and a second `stop_all` starts the 15 min again.
+App commands (`water_zone`, `refill_tank`, `set_actuator`) are **still accepted** during the
+hold – the user asked for them explicitly – and do not end it. The end time is stored in SQLite
+(`stop_hold_until`), so a restart does not end the hold early; the journal logs its start and end.
 
 **Why start at 25 %:** it is the same level the tank-empty rule needs to be exceeded
 before P1 may use the tank again. So a refill always lifts an "empty" tank back into the
@@ -374,7 +377,7 @@ Turn it off with `--no-refill`, or change it in the `refill` block of `data/ble_
 
 **Open:** [edge/edge/tank_rules.py](../edge/edge/tank_rules.py) – `TankRule`, `TankGuard.update`,
 `TankGuard.reason`, `RefillRule`, `RefillLogic.wanted`; [edge/edge/main.py](../edge/edge/main.py) –
-`tank_empty`, `refill_wanted`, `_decide`, `_cmd_refill_tank`, `_cmd_stop_all`;
+`tank_empty`, `refill_wanted`, `_decide`, `_cmd_refill_tank`, `_cmd_stop_all`, `_start_stop_hold`;
 [backend/app/control.py](../backend/app/control.py) – `RefillTankArgs`, `MAX_REFILL_S`;
 [app/lib/screens/tank_screen.dart](../app/lib/screens/tank_screen.dart) – `TankScreen`;
 [api_irrigation_service.dart](../app/lib/services/irrigation/api_irrigation_service.dart) – `refillTank`.
@@ -584,8 +587,9 @@ stops).
 **Bonus – "can the user refill the tank by hand, and what does Stop do to the refill?"**
 `refill_tank` (1–300 s) starts P2 through the same refill logic, so it still stops at 90 %,
 at the 300 s cap, on a missing level or a zone run, and is refused during a run or a
-lockout. `stop_all` stops any refill and holds the *automatic* refill off for 600 s. A
-manual `refill_tank` is still allowed during that hold.
+lockout. `stop_all` stops any refill and holds the *automatic* refill, and automatic
+watering, off for 15 min, also across a restart. A manual `refill_tank` is still allowed
+during that hold.
 
 **Bonus – "what if you forget the dry-pump check is off?"** It is on by default, even
 with a real Mega. Only `--bench` turns it off, and then the controller logs a warning event

@@ -488,7 +488,7 @@ def t_manual_refill_no_overlap(folder):
 
 
 def t_stop_all_holds_auto_refill(folder):
-    # Auto refill running (20 %, dry well) -> stop_all stops it and holds it off for 600 s;
+    # Auto refill running (20 %, dry well) -> stop_all stops it and holds it off for 15 min;
     # a manual refill_tank is still accepted during the hold; afterwards auto refill resumes.
     clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0},
                                           moisture={k: 100.0 for k in WET})
@@ -498,7 +498,7 @@ def t_stop_all_holds_auto_refill(folder):
         (5, lambda ctl: (ctl.refill.running, ctl.execute_command({"id": "s", "type": "stop_all", "args": {}}))),
         (300, lambda ctl: (ctl.refill.running, refill_cmd(ctl, 20))),
     ])
-    run(c, clock, 700, world=world, hook=hook)
+    run(c, clock, 920, world=world, hook=hook)
     (was_running, (result, detail)), (running_later, manual) = hook.out
     assert was_running and result == "done" and "automatic P2 refill" in detail, hook.out
     assert not running_later, "auto refill held after stop_all"
@@ -507,8 +507,165 @@ def t_stop_all_holds_auto_refill(folder):
     ons_at = [t for t, x in p2 if x == "P2 1"]
     assert len(ons_at) == 3, p2                      # auto, manual (300 s), auto again
     assert ons_at[0] < 5 and 300 <= ons_at[1] < 305, p2
-    assert ons_at[2] >= 604, f"auto refill resumed only after the 600 s hold: {p2}"
+    assert 904 <= ons_at[2] <= 907, f"auto refill resumed only after the 15 min hold: {p2}"
     assert any("P2 refill OFF: cloud stop_all" in e for e in events(storage)), events(storage)
+
+
+# ------------------------------------------------------------- Stop hold (2026-12-25)
+def _cmd(c, ctype, **args):
+    return c.execute_command({"id": ctype, "type": ctype, "args": args})
+
+
+def _dry(world, pct=10.0):
+    world.moisture.update({k: pct for k in WET})
+
+
+def _p1_ons(mega, t0):
+    return [round(t - t0) for t, x in sets(mega) if x == "P1 1"]
+
+
+def _hold_events(storage):
+    return [e for e in events(storage) if e.startswith("Stop hold")]
+
+
+def _held(folder, name="t", **kwargs):
+    """Both zones wet, full tanks, slow plant."""
+    clock = FakeClock()
+    made = make_on(clock, folder, name, moisture={k: 80.0 for k in WET}, speed=1.0,
+                   tanks={"water": 90.0, "fert": 90.0}, **kwargs)
+    return (clock,) + made
+
+
+def make_on(clock, folder, name, wall_time=None, **kwargs):
+    storage = Storage(Path(folder) / f"{name}.db")
+    c, mega, world = build_simulation(clock, Settings(print_s=1e9, telemetry_s=60.0), storage,
+                                      wall_time=wall_time or clock.now, **kwargs)
+    return c, mega, world, storage
+
+
+def t_stop_hold_dry_zones(folder):
+    # Both zones dry, one being watered: Stop, then nothing in ANY zone for 15 min, then watering again.
+    clock, c, mega, world, storage = _held(folder)
+    _dry(world)
+    t0 = clock.now()
+    hook = steps(clock, [(10, lambda ctl: (ctl.phase, _cmd(ctl, "stop_all"))),
+                         (20, lambda ctl: (ctl.phase, mega.any_on, ctl.status_line())),
+                         (905, lambda ctl: (ctl.phase, mega.any_on))])
+    run(c, clock, 930, world=world, hook=hook)
+    (before, answer), (phase, on, line), late = hook.out
+    assert before == "running" and answer[0] == "done" and "stopping zone" in answer[1], hook.out
+    assert phase == "idle" and not on and "STOP HOLD" in line, hook.out
+    assert late == ("idle", False), late
+    starts = _p1_ons(mega, t0)
+    assert len(starts) == 2 and starts[0] < 10 and 913 <= starts[1] <= 916, starts
+    ev = _hold_events(storage)
+    assert len(ev) == 2 and "started" in ev[0] and "15 min" in ev[0] and "ended" in ev[1], ev
+    assert storage.get_setting("stop_hold_until") is None
+
+
+def t_stop_hold_idle_and_again(folder):
+    # Nothing running: the hold applies all the same. A second Stop at 600 s starts the 15 min again.
+    clock, c, mega, world, storage = _held(folder)
+    t0 = clock.now()
+    hook = steps(clock, [(5, lambda ctl: _cmd(ctl, "stop_all")), (6, lambda ctl: _dry(world)),
+                         (600, lambda ctl: _cmd(ctl, "stop_all"))])
+    run(c, clock, 1520, world=world, hook=hook)
+    assert hook.out[0] == ("done", "nothing was running"), hook.out
+    starts = _p1_ons(mega, t0)
+    assert len(starts) == 1 and 1503 <= starts[0] <= 1506, starts
+    ev = _hold_events(storage)
+    assert len(ev) == 3 and "started again" in ev[1] and "ended" in ev[2], ev
+
+
+def t_stop_hold_commands_work(folder):
+    # During the hold the app can water, fertigate, refill and switch by hand; the hold goes on after it.
+    clock, c, mega, world, storage = _held(folder)
+    world.tanks["water"] = 50.0
+    t0 = clock.now()
+    on = lambda name: mega.outputs[name]
+    hook = steps(clock, [
+        (5, lambda ctl: _cmd(ctl, "stop_all")), (6, lambda ctl: _dry(world)),
+        (10, lambda ctl: _cmd(ctl, "water_zone", zone_id=1, source="water", duration_s=20)),
+        (20, lambda ctl: on("SV1") and on("SV3") and on("P1")),
+        (40, lambda ctl: _cmd(ctl, "water_zone", zone_id=2, source="fert", duration_s=20)),
+        (50, lambda ctl: on("SV2") and on("SV4") and on("P1")),
+        (70, lambda ctl: _cmd(ctl, "refill_tank", duration_s=20)), (80, lambda ctl: on("P2")),
+        (100, lambda ctl: _cmd(ctl, "set_actuator", actuator="SV3", on=True, duration_s=10)),
+        (105, lambda ctl: on("SV3"))])
+    run(c, clock, 900, world=world, hook=hook)
+    out = [x if isinstance(x, bool) else x and x[0] for x in hook.out]
+    assert out == ["done", None, "done", True, "done", True, "done", True, "done", True], hook.out
+    assert _p1_ons(mega, t0) == [13, 43], _p1_ons(mega, t0)
+
+
+def t_stop_hold_restart(folder):
+    # Killed at 300 s without a clean shutdown, back 60 s later: the hold still ends 900 s after Stop.
+    clock, c, mega, world, storage = _held(folder)
+    c.tick()
+    _cmd(c, "stop_all")
+    stopped = clock.now()
+    while clock.now() < stopped + 300:
+        c.tick()
+        clock.sleep(0.2)
+    clock.sleep(60)
+    c2, mega2, world2, storage2 = make_on(clock, folder, "t", moisture={k: 10.0 for k in WET}, speed=1.0,
+                                          tanks={"water": 90.0, "fert": 90.0})
+    assert abs(c2.stop_hold_until - stopped - 900) < 0.5
+    run(c2, clock, 560, world=world2)
+    starts = _p1_ons(mega2, stopped)
+    assert len(starts) == 1 and 903 <= starts[0] <= 906, starts
+    ev = _hold_events(storage2)
+    assert len(ev) == 3 and "kept after the restart" in ev[1] and "ended" in ev[2], ev
+
+
+def t_stop_hold_restart_refill(folder):
+    # Low water tank, wet zones: a restart during the hold must not let P2 start by itself.
+    clock, c, mega, world, storage = _held(folder)
+    c.tick()
+    _cmd(c, "stop_all")
+    stopped = clock.now()
+    clock.sleep(120)
+    c2, mega2, world2, storage2 = make_on(clock, folder, "t", moisture={k: 80.0 for k in WET}, speed=1.0,
+                                          tanks={"water": 20.0, "fert": 90.0})
+    run(c2, clock, 800, world=world2)
+    starts = [round(t - stopped) for t, x in sets(mega2) if x == "P2 1"]
+    assert len(starts) == 1 and 900 <= starts[0] <= 902, starts
+
+
+def t_stop_hold_restart_clock(folder):
+    # Other wall clocks at the restart: over while off, clock gone back, unreadable value, no hold.
+    for name, stored, left in (("over", 5000.0, None), ("back", 5000.0 + 7200, 900.0), ("bad", "x", 900.0),
+                               ("nan", float("nan"), 900.0), ("bool", True, 900.0), ("none", None, None)):
+        storage = Storage(Path(folder) / f"{name}.db")
+        storage.set_setting("stop_hold_until", stored)
+        clock = FakeClock()
+        c, *_ = make_on(clock, folder, name, wall_time=lambda: 5001.0)
+        got = None if c.stop_hold_until is None else c.stop_hold_until - clock.now()
+        assert got == left, (name, got)
+        ev = _hold_events(storage)
+        if name == "over":
+            assert len(ev) == 1 and "ended while the controller was off" in ev[0], ev
+            assert storage.get_setting("stop_hold_until") is None
+        if name == "none":
+            assert ev == []
+
+
+def t_stop_hold_db_error(folder):
+    # The database refuses the hold: the outputs still stop and automatic watering is still held.
+    clock, c, mega, world, storage = _held(folder)
+    def broken(key, value):
+        raise OSError("disk full")
+    def stop(ctl):
+        storage.set_setting = broken
+        try:
+            _cmd(ctl, "stop_all")
+        except OSError:
+            return "error reported"
+    hook = steps(clock, [(5, lambda ctl: _cmd(ctl, "water_zone", zone_id=1, duration_s=300)), (15, stop),
+                         (16, lambda ctl: _dry(world)), (20, lambda ctl: mega.any_on)])
+    run(c, clock, 200, world=world, hook=hook)
+    assert hook.out[1] == "error reported" and hook.out[3] is False, hook.out
+    assert len(ons(mega)) == 3, ons(mega)
 
 
 def t_status_line_after_shutdown(folder):
@@ -1152,7 +1309,7 @@ TESTS = [
     ("refill_tank: same stop rules as auto (90 %, 300 s cap + rest)", t_manual_refill_stops_full),
     ("refill_tank: rejected (cap, full, no level, --no-refill, lockout, zone run)", t_manual_refill_rejects),
     ("refill_tank: no overlap with a zone run; water_zone / stop_all stop it", t_manual_refill_no_overlap),
-    ("stop_all stops an automatic refill and holds it off 600 s", t_stop_all_holds_auto_refill),
+    ("stop_all stops an automatic refill and holds it off 15 min", t_stop_all_holds_auto_refill),
     ("Lockout persists across restarts (real port / SIMULATION_MODE=false)", t_lockout_persists),
     ("Lockout kept through main() with --port, cleared in a sim run", t_lockout_persists_main),
     ("Stuck SV2 relay: both sources open -> P1 off + lockout", t_interlock_breach),
@@ -1184,6 +1341,13 @@ TESTS = [
     ("P1 lead: abort at 1 s / 2.9 s (stop_all, tank, wet, rain, lockout) -> no P1", t_p1_lead_abort),
     ("P1 lead: P2 refill / refill_tank / set_actuator P2 start at once", t_p1_lead_p2_unchanged),
     ("P1 lead: restore after a Mega watchdog trip waits 3 s too", t_p1_lead_restore),
+    ("Stop hold: dry zones wait 15 min, start and end are logged", t_stop_hold_dry_zones),
+    ("Stop hold: also when idle; a second Stop starts it again", t_stop_hold_idle_and_again),
+    ("Stop hold: water, fertigate, refill, manual still work", t_stop_hold_commands_work),
+    ("Stop hold: kept across a controller restart", t_stop_hold_restart),
+    ("Stop hold: automatic refill waits too, also across a restart", t_stop_hold_restart_refill),
+    ("Stop hold: restart with an odd clock or stored value", t_stop_hold_restart_clock),
+    ("Stop hold: a database error does not prevent the stop", t_stop_hold_db_error),
 ]
 
 

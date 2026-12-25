@@ -40,10 +40,12 @@ P2 auto refill (water tank <= 25 % -> 90 %, max 300 s, not during a zone run) is
 The cloud refill_tank command (duration_s <= 300) starts the same refill by hand; the same stop rules apply.
 A stored lockout is cleared at start only for a simulated run (SIMULATION_MODE=true and no --port);
 with a real Mega it persists across restarts until --reset-lockout / the cloud reset_lockout command.
+A cloud stop_all also holds AUTOMATIC watering in every zone and the automatic refill for 15 min (kept across a restart).
 """
 
 import argparse
 import logging
+import math
 import signal
 import sys
 import queue
@@ -64,6 +66,8 @@ from edge.storage import Storage
 from edge.tank_rules import RefillLogic, RefillRule
 
 log = logging.getLogger("rayye.main")
+
+STOP_HOLD_KEY = "stop_hold_until"         # SQLite setting: wall time (epoch s) when the Stop hold ends
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -93,6 +97,7 @@ class Settings:
     max_run_s: float = 10 * 60     # Pi limit per run (counted from P1 ON), well below the Mega's 30 min cap
     p1_lead_s: float = 3.0         # P1 starts >= this long after the last path-valve ON command (2026-12-18)
     soak_s: float = 15 * 60        # wait after a run before the same zone again
+    stop_hold_s: float = 15 * 60   # after stop_all: no AUTOMATIC watering (any zone) or refill (2026-12-25)
     tank_empty_pct: float = 15.0   # PLACEHOLDER for the tank-empty hook (ultrasonic logic TBD)
     refill: RefillRule = field(default_factory=RefillRule)   # P2 auto refill (edge/tank_rules.py)
     source: str = "water"          # manual source choice: "water" (SV1) or "fert" (SV2)
@@ -123,7 +128,7 @@ class Settings:
 class Controller:
 
     def __init__(self, link, read_sensors, storage, clock=RealClock,
-                 settings=None, simulated=True, wallclock=time.localtime):
+                 settings=None, simulated=True, wallclock=time.localtime, wall_time=time.time):
         self.link = link
         self.read_sensors = read_sensors
         self.storage = storage
@@ -131,6 +136,7 @@ class Controller:
         self.s = settings or Settings()
         self.simulated = simulated
         self.wallclock = wallclock
+        self.wall_time = wall_time     # epoch seconds: survives a restart, unlike clock
         self.zones = {z.name: z for z in self.s.zones}
 
         self.wanted = {name: False for name in OUTPUTS}
@@ -148,7 +154,6 @@ class Controller:
         self.refill = RefillLogic(self.s.refill)   # P2 auto refill state (refill_wanted)
         self.manual_refill = None      # refill_tank command: {"duration": s, "until": t | None}
         self._refill_stop = None       # one-shot reason to stop the running refill (stop_all)
-        self._refill_hold_until = float("-inf")   # stop_all: no AUTOMATIC refill before this
 
         # Watering thresholds from the cloud (edge.cloud.ConfigPoller): zone -> (dry %, wet %).
         # Zones not listed use Settings.dry_pct / wet_pct. Loaded from SQLite so a restart without
@@ -156,6 +161,8 @@ class Controller:
         self.thresholds = {}
         self.thresholds_version = None
         self._load_thresholds()
+        self.stop_hold_until = None    # clock time: no automatic watering or refill before this (stop_all)
+        self._load_stop_hold()
 
         self.mismatch = None
         self.lockout = storage.get_setting("controller_lockout", None)
@@ -199,6 +206,36 @@ class Controller:
                 self.link.command("ALLOFF")   # Mega safe shutdown: pumps now, valves 1 s later
             except LinkDown:
                 pass
+
+    # -------------------------------------------------------------- stop hold
+    def _start_stop_hold(self):
+        """stop_all: no automatic watering (any zone) or refill for stop_hold_s. Pressing it again starts
+        the time again. App commands still work. Saved, so a restart does not end it early."""
+        again = self.stop_hold_until is not None
+        self.stop_hold_until = self.clock.now() + self.s.stop_hold_s
+        self.storage.set_setting(STOP_HOLD_KEY, self.wall_time() + self.s.stop_hold_s)
+        self.event("info", f"Stop hold {'started again' if again else 'started'}: no automatic watering or refill for "
+                           f"{self.s.stop_hold_s / 60:g} min (app commands still work)")
+
+    def _load_stop_hold(self):
+        until = self.storage.get_setting(STOP_HOLD_KEY, None)
+        if until is None:
+            return
+        if isinstance(until, bool) or not isinstance(until, (int, float)) or not math.isfinite(until):
+            self.event("warning", "Stored stop hold is unreadable - starting a full hold")
+            left = self.s.stop_hold_s
+        else:
+            # Never longer than one full hold, also if the Pi's clock went back while it was off.
+            left = min(until - self.wall_time(), self.s.stop_hold_s)
+        if left <= 0:
+            return self._end_stop_hold(" while the controller was off")
+        self.stop_hold_until = self.clock.now() + left
+        self.event("info", f"Stop hold kept after the restart: no automatic watering or refill for another {left:.0f} s")
+
+    def _end_stop_hold(self, when=""):
+        self.stop_hold_until = None
+        self.storage.set_setting(STOP_HOLD_KEY, None)
+        self.event("info", f"Stop hold ended{when}: automatic watering and refill are on again")
 
     # ---------------------------------------------------- watering thresholds
     def _load_thresholds(self):
@@ -511,6 +548,11 @@ class Controller:
         return "rejected", f"unknown command type {ctype!r}"
 
     def _cmd_stop_all(self):
+        result = self._stop_everything()
+        self._start_stop_hold()        # after the stopping: a database error must not prevent that
+        return result
+
+    def _stop_everything(self):
         stopped = []
         if self.phase in ("opening", "running"):
             stopped.append(f"zone {self.zone} run")
@@ -523,10 +565,6 @@ class Controller:
         if self.refill.running:
             stopped.append(("manual" if self.manual_refill else "automatic") + " P2 refill")
             self._refill_stop = "cloud stop_all"
-        # Hold the automatic refill off for one cooldown, so P2 does not start again right
-        # after a stop (a refill_tank command still may: the user asked for it).
-        hold = self.refill.rule.cooldown_s
-        self._refill_hold_until = self.clock.now() + hold
         if not stopped:
             return "done", "nothing was running" + (f" (phase: {self.phase})" if self.phase != "idle" else "")
         return "done", "stopping " + " and ".join(stopped) + " (safe shutdown order)"
@@ -734,7 +772,7 @@ class Controller:
         run unless refill.allow_during_zone_run: a refill does not start during a run, an
         AUTOMATIC run waits until the refill ends (so a run starting at 16 % cannot cut the
         refill short and drain the tank again), and a cloud water_zone command stops the refill.
-        A cloud stop_all stops any refill and holds the AUTOMATIC one off for cooldown_s (600 s);
+        A cloud stop_all stops any refill and holds the AUTOMATIC one off for stop_hold_s (15 min);
         a manual refill_tank is still accepted during that hold.
         Return True to have reconcile switch P2 ON.
         Hysteresis note: with BLE tanks P1 may not use a tank below 15 % until it is above 25 %
@@ -751,8 +789,8 @@ class Controller:
         elif (self.manual_refill and self.manual_refill["until"] is not None
               and self.clock.now() >= self.manual_refill["until"]):
             blocked = f"manual refill time up ({self.manual_refill['duration']:.0f} s)"
-        elif not self.manual_refill and self.clock.now() < self._refill_hold_until:
-            blocked = f"held after cloud stop_all ({self._refill_hold_until - self.clock.now():.0f} s left)"
+        elif not self.manual_refill and self.stop_hold_until is not None:
+            blocked = f"held after cloud stop_all ({self.stop_hold_until - self.clock.now():.0f} s left)"
         before = self.refill.last_change
         on = self.refill.wanted(self.sensors.get("tank_pct", {}).get(rule.tank), self.clock.now(),
                                 blocked=blocked)
@@ -784,12 +822,14 @@ class Controller:
         return round(sum(values) / len(values), 1) if values else None
 
     def _decide(self, now):
+        if self.stop_hold_until is not None and now >= self.stop_hold_until:
+            self._end_stop_hold()
         self.wanted[REFILL_PUMP] = ((bool(self.refill_wanted()) or REFILL_PUMP in self.manual)
                                     and not self.lockout and self.phase != "stopping")
         inhibit = self._inhibit(self.source)
 
         if self.phase == "idle":
-            if inhibit or self.manual:
+            if inhibit or self.manual or self.stop_hold_until is not None:
                 return
             if self.refill.running and not self.refill.rule.allow_during_zone_run:
                 return       # automatic runs wait for the refill (<= max_run_s); a command does not
@@ -947,6 +987,8 @@ class Controller:
         outs = "".join(str(int(self.link.state[n])) for n in OUTPUTS)
         phase = self.phase + (f" Z{self.zone}/{self.source}" if self.zone else "")
         extra = f" | LOCKOUT: {self.lockout}" if self.lockout else ""
+        if self.stop_hold_until is not None:
+            extra += f" | STOP HOLD {max(0.0, self.stop_hold_until - self.clock.now()):.0f} s"
         if self._shut_down:
             extra += " | STOPPED"          # normal shutdown closed the port: not a fault
         elif not self.link.ready:
@@ -1012,7 +1054,8 @@ class ScenarioHook:
 
 
 def build_simulation(clock, settings, storage, speed=30.0, mega_proto="2", mega_max_on_s=None,
-                     moisture=None, tanks=None, mega_transport=None, wallclock=time.localtime):
+                     moisture=None, tanks=None, mega_transport=None, wallclock=time.localtime,
+                     wall_time=time.time):
     """Controller wired to SimulatedMega (or another transport) + World."""
     from edge.mega_sim import SimulatedMega, World
 
@@ -1027,7 +1070,7 @@ def build_simulation(clock, settings, storage, speed=30.0, mega_proto="2", mega_
     if mega_transport is not None:
         world.outputs = lambda: link.state   # water follows what the other Mega reports
     controller = Controller(link, world.read_sensors, storage, clock=clock,
-                            settings=settings, wallclock=wallclock)
+                            settings=settings, wallclock=wallclock, wall_time=wall_time)
     return controller, sim_mega, world
 
 

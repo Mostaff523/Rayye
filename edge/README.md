@@ -54,8 +54,10 @@ python -m edge.behaviour_sim --seed 42 --part timeline    # repeat one run (the 
 python -m edge.behaviour_sim --part table                 # what to expect on the real hardware
 python -m tests.check_behaviour                           # proves the checks notice a broken controller
 ```
-No hardware, network or database file. The `stop_all` check can fail: with a dry zone the controller starts
-watering again right after a stop (docs/STATUS.md, 2026-12-25).
+No hardware, network or database file.
+
+**Stop hold:** a cloud `stop_all` also blocks automatic watering in every zone and the automatic refill for 15 min (`Settings.stop_hold_s`), kept
+across a restart; pressing Stop again starts it again. App commands still work. The journal shows "Stop hold started / ended".
 
 ## Sleeping soil node (simulation only)
 Decided 2026-12-24: the soil ESP32 will deep sleep and wake every 5 minutes. No firmware or live code does

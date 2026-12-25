@@ -12,6 +12,7 @@ from edge import behaviour_sim as sim      # first: it blanks the cloud settings
 from edge.mega_link import OUTPUTS
 
 STOP = "stop_all turns everything off"
+HOLD = "no automatic watering for 15 min after stop_all"
 
 
 def bench(soil=60, tanks=(70, 70), **kwargs):
@@ -35,9 +36,7 @@ def t_random_runs():
     for seed in range(8):
         b = sim.random_run(seed, 20)
         used |= {name for _, name, _ in b.changes}
-        # Known behaviour, reported 2026-12-25: with a dry zone a new run starts right after stop_all.
-        assert found(b) <= {STOP}, (seed, b.faults)
-        assert all("new automatic run" in d for _, _, d in b.faults), (seed, b.faults)
+        assert not b.faults, (seed, b.faults)
         assert not b.world.breaches
     assert used == set(OUTPUTS)
 
@@ -102,6 +101,46 @@ def t_finds_broken_stop():
     assert found(b) == {STOP}
 
 
+def t_finds_missing_hold():
+    # The behaviour before 2026-12-25: a dry zone starts again right after stop_all.
+    b = bench(soil=10, tanks=(70, 70))
+    b.pi.s.stop_hold_s = 0.0
+    b.run(5)
+    b.command("stop_all")                                   # stops an automatic run
+    b.run(20)
+    assert HOLD in found(b)
+    b = bench(soil=60, tanks=(50, 70))
+    b.pi.s.stop_hold_s = 0.0
+    b.command("refill_tank", duration_s=100)
+    b.world.moisture.update(dict.fromkeys(sim.SOIL, 10.0))
+    b.run(5)
+    b.command("stop_all")                                   # stops a refill: the run started in the same tick
+    b.run(20)
+    assert found(b) == {STOP, HOLD}
+
+
+def t_finds_missing_refill_hold():
+    b = bench(tanks=(22, 70))
+    b.pi.s.stop_hold_s = 0.0
+    assert "P2" in b.on
+    b.command("stop_all")
+    b.run(20)
+    assert found(b) == {STOP, "no automatic refill for 15 min after stop_all"}, b.faults
+
+
+def t_commands_are_not_blamed():
+    b = bench()
+    b.command("stop_all")
+    b.command("water_zone", zone_id=1, source="water", duration_s=30)     # 0.2 s after the stop
+    b.run(40)
+    b.command("refill_tank", duration_s=10)
+    b.run(15)
+    b.command("set_actuator", actuator="P2", on=True, duration_s=5)
+    b.run(10)
+    assert b.p1_runs == 1 and b.auto_refills == 0 and not b.faults, b.faults
+    assert [on for _, name, on in b.changes if name == "P2"] == [True, False] * 2
+
+
 def t_finds_short_lead():
     b = bench()
     b.pi.s.p1_lead_s = 1.0
@@ -112,7 +151,7 @@ def t_finds_short_lead():
 
 TESTS = [
     ("The same seed gives the same run", t_same_seed_same_run),
-    ("8 random runs: no fault except the known restart after stop_all", t_random_runs),
+    ("8 random runs: no fault", t_random_runs),
     ("Refill start level is applied (20 % and 25 %)", t_refill_start),
     ("Bench table: all 8 actions give the listed switching", t_table),
     ("Catches SV1 and SV2 open together", t_finds_both_sources_open),
@@ -120,6 +159,9 @@ TESTS = [
     ("Catches valves closing too early", t_finds_wrong_stop_order),
     ("Catches a run from an empty or missing tank", t_finds_run_from_bad_tank),
     ("Catches a stop_all that does nothing", t_finds_broken_stop),
+    ("Catches watering that starts again after stop_all", t_finds_missing_hold),
+    ("Catches a refill that starts again after stop_all", t_finds_missing_refill_hold),
+    ("A run asked for right after stop_all is not a fault", t_commands_are_not_blamed),
     ("Catches P1 starting too early", t_finds_short_lead),
 ]
 

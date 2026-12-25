@@ -6,6 +6,9 @@ Folder: `D:\Me\Uni\Senior Project\Rayye\docs\records\`
 
 | Date | File | What it is | Live version |
 |---|---|---|---|
+| 2026-12-25 | Rayye_project_record_2026-12-25.pdf | Project record adds the Fertigate button per zone the behaviour simulation's live-controller findings (Stop, P2) and the 15-min Stop hold | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
+| 2026-12-25 | Rayye_test_record_2026-12-25.pdf | Test record adds the fertigation tests, check_behaviour and the Stop-hold tests (total 701) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
+| 2026-12-25 | Rayye_session_reports_2026-12-25.md | Three reports: app Fertigate button; edge behaviour simulation; 15-min Stop hold | – |
 | 2026-12-24 | Rayye_project_record_2026-12-24.pdf | Project record adds the 23 Dec 19:43 commits, Mega 0.4.0 (P1 needs a zone valve), the app's custom refill time, MV1's removal, the weather forecast (alpha.8 live), the sleeping soil node simulation with the 15 s limit, the demo-run findings, the per-sensor readings card, the cleanup (cloud outages in the journal, MV1 retired), the delivery plan for 25-26 Dec, the on-demand tank simulation (branch) and tank gauges that always show the last level with its age | https://claude.ai/artifact/8wZCCSmeXritSqbtH9KGud |
 | 2026-12-24 | Rayye_test_record_2026-12-24.pdf | Test record adds the Mega interlock tests, the refill-field tests the edge tests without MV1, the weather tests, check_soil_sleep (25) and the sensor-card tests, the cleanup tests check_tank_demand and the tank-age tests (total 674) | https://claude.ai/artifact/Ldjfj2q2LgBeQyUiMjDUoe |
 | 2026-12-24 | Rayye_repo_map_2026-12-24.pdf / .xlsx | Repo map without mv1_tuya.py and tinytuya; Mega 0.4.0; mega_sim on 0.4.0; check_main 53; weather files and Open-Meteo connection; soil_sleep.py, soil_sim.py, check_soil_sleep; app sensor readings card; tank_demand.py, tank_sim.py, tank_radio_test (branch) | – |
@@ -86,3 +89,6 @@ Notes: the .docx and .pdf exports are snapshots of the live docs on their date. 
 | 2026-12-24 late night | Cleanup recorded: cloud outages logged in the Pi journal, MV1 retired from backend and app; check_cloud 37, pytest 179, total 644; low-water check still open; 24 Dec PDFs refreshed. |
 | 2026-12-24 midnight | Commits 22:54/22:56 recorded; delivery plan (25 or 26 Dec, feature freeze) and branch rule recorded; on-demand tank simulation on branch tank-on-demand recorded with the energy caveat; total 670; 24 Dec PDFs and repo map refreshed. |
 | 2026-12-24 23:30 | Branch commit 23:25 recorded; app tank gauges keep the last level with its age (replaces the 5-min rule); grey-when-low default flagged; total 674; 24 Dec PDFs refreshed. |
+| 2026-12-25 | 23:30/23:36 commits recorded; Fertigate button per zone (Mostafa's decision) recorded; total 683. |
+| 2026-12-25 midday | Behaviour simulation recorded: Stop doesn't hold in a dry zone, 'P2 off' answered done while P2 runs, manual P2 ignores 90 %, refill-start gap; total 693; 25 Dec PDFs refreshed. |
+| 2026-12-25 afternoon | 12:16 commit; Stop holds automatic watering 15 min (Mostafa) and refill start 25 % (Mostafa) recorded; Stop check now green; P2 issues still open; total 701; 25 Dec PDFs refreshed. |

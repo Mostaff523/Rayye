@@ -197,7 +197,7 @@ Command types and `args`:
 | type | args | Pi does |
 |---|---|---|
 | `water_zone` | `zone_id` (int, existing), `duration_s` 1–600, `source` `"water"`\|`"fert"` (default `"water"`) | a normal start/stop run, all interlocks apply |
-| `stop_all` | – | stop everything in the safe order |
+| `stop_all` | – | stop everything in the safe order, then no automatic watering or refill for 15 min |
 | `set_actuator` | `actuator` (registry id, enabled), `on` (bool), `duration_s` 1–600 (required when `on`) | manual output test; the Pi refuses anything its interlocks forbid (e.g. P1 alone) |
 | `reset_lockout` | – | clear a stored edge lockout |
 
@@ -261,7 +261,13 @@ Polling cadence (edge): every 5 s while online. Commands are fetched off the con
 - **Cloud cap = Pi cap:** the cloud rejects `duration_s` > 600 (422), same as the Pi's `max_run_s` (600 s -> `rejected`).
   `set_actuator` works for SV1-SV4 and P2 only; **P1 is refused** (it only runs inside a zone run); the Pi checks
   the hard interlocks against the real output state. A commanded run ignores wet soil; every safety stop still applies.
-  `stop_all` stops the run and manual outputs in the safe shutdown order.
+  `stop_all` stops the run, a refill and manual outputs in the safe shutdown order.
+- **Stop hold (2026-12-25):** every `stop_all` also blocks **automatic** watering in all zones and the **automatic** P2 refill
+  for 15 min (`Settings.stop_hold_s`), even if nothing was running. A second `stop_all` starts the 15 min again.
+  App commands (`water_zone` water or fert, `refill_tank`, `set_actuator`) still work and do not end the hold; `reset_lockout` does
+  not end it either. The end time is in the edge SQLite (setting `stop_hold_until`), so the hold continues after a restart, never
+  longer than 15 min even if the Pi's clock went back. Start, restart and end are logged as events (`Stop hold ...`, so
+  they also reach the cloud); the status line shows `STOP HOLD <n> s`. Nothing new in the cloud API.
 - **Records sent:** `soil_moisture` (zone, node `esp32-<zone>`, sensor) / `tank_level` (`tank-water`, `tank-fert`) / `flow`
   (`litres_total` since edge start) every 30 s; `actuator_state` on change (SV1-4, P1, P2); `event` for every logged event,
   lockouts with `alert: actuator_failure`. Ids `<edge uuid>-<outbox row id>`. 200 -> rows synced, `rejected` ids settled + logged;
