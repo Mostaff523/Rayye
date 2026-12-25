@@ -9,14 +9,14 @@ read_sensors() reports, so they work with simulated or BLE tanks. A level of Non
                 around 15 % cannot start/stop P1 over and over). No reading for 60 s, or none
                 since start, = empty.
     RefillLogic (always, ON by default) P2 refills the water tank from the well: starts at or
-                below 25 %, stops at 90 %, hard cap 300 s per refill (the well has no level
+                below 20 %, stops at 80 %, hard cap 300 s per refill (the well has no level
                 sensor), then a 600 s rest. No overlap with a zone run unless configured:
                 it does not start during a run, automatic runs wait for it, a cloud
                 water_zone command stops it (main.Controller.refill_wanted).
 
-Hysteresis note: the refill starts at <= 25 % - the same level the tank-empty rule needs to
-be exceeded before P1 may use the water tank again - so a refill always lifts an "empty"
-water tank back into the usable range (> 25 %) instead of stopping inside the 15-25 % band.
+Hysteresis note: the refill starts at <= 20 % but an "empty" tank is usable again only above
+25 %. A tank that dropped below 15 % and then reads 20-25 % (e.g. after an interrupted refill)
+is blocked for P1 and starts no refill until it falls to 20 % or is filled above 25 %.
 """
 
 import logging
@@ -38,8 +38,8 @@ class RefillRule:
     """Automatic P2 refill (well -> water tank). The well has no level sensor, so every
     refill has a hard time cap; after hitting it P2 rests for cooldown_s."""
     enabled: bool = True
-    start_at_pct: float = 25.0       # starts at or below this
-    stop_at_pct: float = 90.0        # stops at or above this
+    start_at_pct: float = 20.0       # starts at or below this
+    stop_at_pct: float = 80.0        # stops at or above this
     max_run_s: float = 300.0         # hard cap per refill
     cooldown_s: float = 600.0        # rest after the cap was hit
     allow_during_zone_run: bool = False   # False: no refill while a zone run is active

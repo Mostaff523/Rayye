@@ -36,7 +36,7 @@ Real Mega with simulated sensors:
     python -m edge.main --port COM5 --bench    # DRY bench test only (LEDs / no water): check OFF
 ESP32 BLE sensor nodes instead of the simulated soil / tank readings (opt-in, needs bleak):
     python -m edge.main --sensors ble [--ble soil,tanks] [--ble-config data/ble_nodes.json]
-P2 auto refill (water tank <= 25 % -> 90 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
+P2 auto refill (water tank <= 20 % -> 80 %, max 300 s, not during a zone run) is ON; --no-refill turns it off.
 The cloud refill_tank command (duration_s <= 300) starts the same refill by hand; the same stop rules apply.
 A stored lockout is cleared at start only for a simulated run (SIMULATION_MODE=true and no --port);
 with a real Mega it persists across restarts until --reset-lockout / the cloud reset_lockout command.
@@ -600,7 +600,7 @@ class Controller:
 
     def _cmd_refill_tank(self, args):
         """Manual P2 refill (app "Refill tank"). Uses the SAME RefillLogic as the automatic
-        refill: once started, refill_wanted() stops it at stop_at_pct (90 %), on a missing
+        refill: once started, refill_wanted() stops it at stop_at_pct (80 %), on a missing
         level, a zone run (no overlap unless allow_during_zone_run), a lockout, or the
         max_run_s cap (300 s, then the cooldown rest) - plus the commanded duration_s.
         ACK done = P2 refill STARTED (not finished)."""
@@ -767,7 +767,7 @@ class Controller:
         """HOOK - should P2 (submersible, well -> water tank) run now? (P2 role: assumption)
 
         Automatic refill, ON by default (Settings.refill / tank_rules.RefillRule, PLACEHOLDERS):
-        starts at or below 25 % water tank, stops at 90 %, hard cap 300 s per refill (the well
+        starts at or below 20 % water tank, stops at 80 %, hard cap 300 s per refill (the well
         has no level sensor) then 600 s rest; a missing level stops it. No overlap with a zone
         run unless refill.allow_during_zone_run: a refill does not start during a run, an
         AUTOMATIC run waits until the refill ends (so a run starting at 16 % cannot cut the
@@ -776,7 +776,7 @@ class Controller:
         a manual refill_tank is still accepted during that hold.
         Return True to have reconcile switch P2 ON.
         Hysteresis note: with BLE tanks P1 may not use a tank below 15 % until it is above 25 %
-        again; starting the refill at <= 25 % lifts it back out of that 15-25 % band.
+        again; the refill starts at <= 20 %, so 20-25 % can stay blocked with no refill.
         """
         rule = self.refill.rule
         blocked = None
@@ -1099,7 +1099,7 @@ def main(argv=None):
                                              "(default data/ble_nodes.json if present)")
     parser.add_argument("--ble-adapter", help="with --sensors ble: BLE adapter, e.g. hci0")
     parser.add_argument("--no-refill", action="store_true",
-                        help="turn off the automatic P2 refill (<= 25 %% -> 90 %%, max 300 s, not during a zone run)")
+                        help="turn off the automatic P2 refill (<= 20 %% -> 80 %%, max 300 s, not during a zone run)")
     parser.add_argument("-v", "--verbose", action="store_true", help="log every serial line")
     args = parser.parse_args(argv)
     ble_setup = _ble_setup(parser, args) if args.sensors == "ble" else None

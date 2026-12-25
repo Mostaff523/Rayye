@@ -219,7 +219,7 @@ def t_tank_empty_mid_run(folder):
 
 
 def t_tank_empty_mid_run_refill(folder):
-    # Default: the run stops at the empty tank, THEN P2 refills to 90 % (no overlap; the dry
+    # Default: the run stops at the empty tank, THEN P2 refills to 80 % (no overlap; the dry
     # zones wait for it instead of cutting it short at 16 %), then watering resumes.
     clock, c, mega, world, storage = make(folder)
     run(c, clock, 150, "tankempty", mega, world)
@@ -259,7 +259,7 @@ def t_refill_hook(folder):
     clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0},
                                           moisture={"SM1A": 40, "SM1B": 40, "SM2A": 40, "SM2B": 40})
     run(c, clock, 20, world=world)
-    assert "P2 1" not in names(mega), "50 % is above the 25 % start level"
+    assert "P2 1" not in names(mega), "50 % is above the 20 % start level"
     clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 50.0, "fert": 60.0},
                                           moisture={"SM1A": 40, "SM1B": 40, "SM2A": 40, "SM2B": 40})
     c.refill_wanted = lambda: world.tanks["water"] < 60.0
@@ -283,16 +283,16 @@ def overlaps(mega):
 
 
 def t_auto_refill(folder):
-    # Default rule: starts at <= 25 %, stops at 90 %; 25.1 % does not start it.
-    clock, c, mega, world, storage = make(folder, tanks={"water": 25.1, "fert": 60.0}, moisture=WET)
+    # Default rule: starts at <= 20 %, stops at 80 %; 20.1 % does not start it.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 20.1, "fert": 60.0}, moisture=WET)
     run(c, clock, 10, world=world)
-    assert "P2 1" not in names(mega), "25.1 % > 25 %"
-    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 25.0, "fert": 60.0}, moisture=WET)
+    assert "P2 1" not in names(mega), "20.1 % > 20 %"
+    clock, c, mega, world, storage = make(folder, name="t2", tanks={"water": 20.0, "fert": 60.0}, moisture=WET)
     run(c, clock, 120, world=world)
     ev = events(storage)
-    assert any("P2 refill ON (water tank 25% <= 25%)" in e for e in ev), ev
+    assert any("P2 refill ON (water tank 20% <= 20%)" in e for e in ev), ev
     assert any("P2 refill OFF: water tank full" in e for e in ev), ev
-    assert names(mega).count("P2 1") == 1 and world.tanks["water"] >= 89.0, world.tanks
+    assert names(mega).count("P2 1") == 1 and world.tanks["water"] >= 79.0, world.tanks
     # --no-refill / Settings.refill.enabled=False: never.
     clock, c, mega, world, storage = make(folder, name="t3", tanks={"water": 5.0, "fert": 60.0}, moisture=WET,
                                           settings=Settings(print_s=1e9, refill=NO_REFILL))
@@ -302,7 +302,7 @@ def t_auto_refill(folder):
 
 def t_refill_cap(folder):
     # Dry well: P2 runs 300 s, stops (warning event), rests 600 s, then the automatic refill
-    # starts again (the tank is still <= 25 %). speed=1 keeps the soil wet: no zone run interferes.
+    # starts again (the tank is still <= 20 %). speed=1 keeps the soil wet: no zone run interferes.
     clock, c, mega, world, storage = make(folder, tanks={"water": 20.0, "fert": 60.0}, moisture=WET,
                                           speed=1.0)
     world.refill_lpm = 0.0
@@ -313,7 +313,7 @@ def t_refill_cap(folder):
     assert 599 <= p2[2][0] - p2[1][0] <= 602, f"600 s rest, then the next refill: {p2}"
     ev = events(storage)
     assert any("max refill time 300 s" in e and "resting 600 s" in e for e in ev), ev
-    assert sum("P2 refill ON (water tank 20% <= 25%)" in e for e in ev) == 2, ev
+    assert sum("P2 refill ON (water tank 20% <= 20%)" in e for e in ev) == 2, ev
     assert overlaps(mega) == [] and "P1 1" not in names(mega)
 
 
@@ -372,7 +372,7 @@ def steps(clock, plan):
 
 def t_manual_refill_duration(folder):
     # refill_tank 30 s on a 50 % tank (dry well: level stays): ACK done = started, P2 off
-    # after 30 s, and the automatic rule does not restart it (50 % > 25 %).
+    # after 30 s, and the automatic rule does not restart it (50 % > 20 %).
     clock, c, mega, world, storage = make(folder, tanks={"water": 50.0, "fert": 60.0}, moisture=WET)
     world.refill_lpm = 0.0
     hook = steps(clock, [(2, lambda ctl: refill_cmd(ctl, 30))])
@@ -389,8 +389,8 @@ def t_manual_refill_duration(folder):
 
 
 def t_manual_refill_stops_full(folder):
-    # The automatic stop rule applies: a 300 s manual refill from 85 % stops at 90 %.
-    clock, c, mega, world, storage = make(folder, tanks={"water": 85.0, "fert": 60.0}, moisture=WET)
+    # The automatic stop rule applies: a 300 s manual refill from 75 % stops at 80 %.
+    clock, c, mega, world, storage = make(folder, tanks={"water": 75.0, "fert": 60.0}, moisture=WET)
     hook = steps(clock, [(1, lambda ctl: refill_cmd(ctl, 300))])
     run(c, clock, 200, world=world, hook=hook)
     assert hook.out[0][0] == "done", hook.out
@@ -1301,12 +1301,12 @@ TESTS = [
     ("Tank empty blocks start (other tank still usable)", t_tank_empty_blocks_start),
     ("Tank-empty hook can be replaced", t_tank_hook_override),
     ("P2 refill hook: 50 % tank left alone, hook replaceable", t_refill_hook),
-    ("P2 auto refill: <= 25 % -> 90 %, --no-refill", t_auto_refill),
+    ("P2 auto refill: <= 20 % -> 80 %, --no-refill", t_auto_refill),
     ("P2 auto refill: 300 s cap on a dry well, 600 s rest, then again", t_refill_cap),
     ("P2 auto refill never overlaps a zone run (configurable)", t_refill_no_overlap),
     ("Cloud water_zone stops a running refill first", t_refill_stopped_by_command),
     ("refill_tank: ACK done = started, P2 off after duration_s", t_manual_refill_duration),
-    ("refill_tank: same stop rules as auto (90 %, 300 s cap + rest)", t_manual_refill_stops_full),
+    ("refill_tank: same stop rules as auto (80 %, 300 s cap + rest)", t_manual_refill_stops_full),
     ("refill_tank: rejected (cap, full, no level, --no-refill, lockout, zone run)", t_manual_refill_rejects),
     ("refill_tank: no overlap with a zone run; water_zone / stop_all stop it", t_manual_refill_no_overlap),
     ("stop_all stops an automatic refill and holds it off 15 min", t_stop_all_holds_auto_refill),

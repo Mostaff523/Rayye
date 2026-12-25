@@ -120,7 +120,7 @@ def t_finds_missing_hold():
 
 
 def t_finds_missing_refill_hold():
-    b = bench(tanks=(22, 70))
+    b = bench(tanks=(18, 70))
     b.pi.s.stop_hold_s = 0.0
     assert "P2" in b.on
     b.command("stop_all")

@@ -6,7 +6,7 @@ Covers: advert formats 1 (tanks, 2 channels) and 2 (soil, 4 channels), the 31-by
 limit, that they match firmware/esp32/rayye_node (config.h + a host build of buildPayload),
 calibration, the node cache (sequence dedupe, reboot, invalid channels per sensor, stale
 readings, wrong role, wrong channel count, retired esp32-2), the tank-empty rule (hysteresis, 60 s stale = empty), the automatic P2 refill
-rule (on by default, <= 25 -> 90 %, 300 s cap, cooldown, no zone-run overlap), config overrides, and full decision-maker runs
+rule (on by default, <= 20 -> 80 %, 300 s cap, cooldown, no zone-run overlap), config overrides, and full decision-maker runs
 in virtual time where "virtual ESP32 nodes" advertise the simulated plant over the cache.
 """
 
@@ -239,16 +239,16 @@ def t_tank_guard(folder):
 
 # --------------------------------------------------------------------------- refill rule
 def t_refill(folder):
-    assert RefillRule().enabled and RefillRule().start_at_pct == 25 and not RefillRule().allow_during_zone_run
+    assert RefillRule().enabled and RefillRule().start_at_pct == 20 and RefillRule().stop_at_pct == 80 and not RefillRule().allow_during_zone_run
     off = RefillLogic(RefillRule(enabled=False))
     assert not any(off.wanted(pct, t) for t, pct in enumerate((5, 10, 25, None))), "disabled"
 
     r = RefillLogic(RefillRule())                      # the default: ON
     assert r.wanted(50, 0) is False and r.wanted(None, 1) is False and r.wanted(25.1, 2) is False
-    assert r.wanted(25, 3) is True and "25% <= 25%" in r.last_change, "starts AT 25 %"
-    assert r.wanted(60, 50) is True and r.wanted(89.9, 100) is True, "keeps running up to 90 %"
-    assert r.wanted(90, 110) is False and "full" in r.last_change and not r.cap_hit
-    assert r.wanted(50, 120) is False, "25-90 % band: stays off"
+    assert r.wanted(20, 3) is True and "20% <= 20%" in r.last_change, "starts AT 20 %"
+    assert r.wanted(60, 50) is True and r.wanted(79.9, 100) is True, "keeps running up to 80 %"
+    assert r.wanted(80, 110) is False and "full" in r.last_change and not r.cap_hit
+    assert r.wanted(50, 120) is False, "20-80 % band: stays off"
     # Stale level mid-refill -> stop.
     assert r.wanted(20, 200) is True and r.wanted(None, 210) is False and "no water tank level" in r.last_change
     # Blocked (zone run / lockout): stops a running refill and does not start one.
@@ -270,7 +270,7 @@ def t_refill(folder):
 # --------------------------------------------------------------------------- config
 def t_config(folder):
     cfg = load_ble_config()
-    assert cfg.refill.enabled is True and cfg.refill.start_at_pct == 25 and cfg.tank_rule.stale_s == 60
+    assert cfg.refill.enabled is True and cfg.refill.start_at_pct == 20 and cfg.tank_rule.stale_s == 60
     assert cfg.nodes["esp32-3"].channels == ("water", "fert")
     assert cfg.nodes["esp32-1"].channels == ("SM1A", "SM1B", "SM2A", "SM2B") and cfg.nodes["esp32-1"].role == "soil"
     assert set(cfg.nodes) == {"esp32-1", "esp32-3"}, "esp32-2 retired"
@@ -284,7 +284,7 @@ def t_config(folder):
     assert cfg.soil["SM1A"] == SoilCal(3100, 1300) and cfg.soil["SM1B"] == SoilCal()
     assert cfg.tanks["fert"] == TankCal(900, 250) and cfg.tank_rule.recover_above_pct == 30
     assert cfg.tank_rule.empty_below_pct == 15 and cfg.soil_stale_s == 90
-    assert not cfg.refill.enabled and cfg.refill.allow_during_zone_run and cfg.refill.stop_at_pct == 90
+    assert not cfg.refill.enabled and cfg.refill.allow_during_zone_run and cfg.refill.stop_at_pct == 80
     example = REPO / "edge" / "edge" / "ble_nodes.example.json"
     assert load_ble_config(example) == BleConfig(), "example file = the placeholders"
     ex = json.loads(example.read_text(encoding="utf-8"))
@@ -504,9 +504,9 @@ def t_run_soil_node_silent(folder):
 
 
 def t_run_tank_hysteresis_refill(folder):
-    # Default refill: water 20 % with a dry zone -> P2 refills to 90 % first (the zone waits,
+    # Default refill: water 20 % with a dry zone -> P2 refills to 80 % first (the zone waits,
     # no overlap), then the zone runs from the refilled tank.
-    clock, c, mega, world, storage, nodes = make(folder, tanks={"water": 20.0, "fert": 60.0},
+    clock, c, mega, world, storage, nodes = make(folder, tanks={"water": 19.0, "fert": 60.0},
                                                  moisture={"SM1A": 10, "SM1B": 10, "SM2A": 40, "SM2B": 40})
     c.run(duration=120, hook=nodes)
     ev = events(storage)
@@ -521,14 +521,14 @@ def t_run_tank_hysteresis_refill(folder):
 
 
 def t_run_refill_default(folder):
-    clock, c, mega, world, storage, nodes = make(folder, tanks={"water": 24.0, "fert": 60.0},  # 24 %: mm rounding
+    clock, c, mega, world, storage, nodes = make(folder, tanks={"water": 19.0, "fert": 60.0},  # 19 %: mm rounding
                                                  moisture={s: 60 for s in ("SM1A", "SM1B", "SM2A", "SM2B")})
     c.run(duration=120, hook=nodes)
     assert "P1 1" not in ons(mega), "no zone run in this test"
     ev = events(storage)
     assert "P2 1" in ons(mega) and any("P2 refill ON" in e for e in ev), ev
     assert any("P2 refill OFF: water tank full" in e for e in ev), ev
-    assert world.tanks["water"] >= 89.0 and not mega.outputs["P2"]
+    assert world.tanks["water"] >= 79.0 and not mega.outputs["P2"]
 
 
 def t_run_refill_dry_well(folder):
@@ -565,7 +565,7 @@ TESTS = [
     ("Node cache: seq dedupe, stale, invalid per sensor, reboot, wrong role/count, esp32-2", t_cache),
     ("Merged reader replaces only the chosen sensors", t_merged_reader),
     ("Tank rule: < 15 % empty, until > 25 %, missing = empty", t_tank_guard),
-    ("P2 refill rule: on by default; <= 25 -> 90 %, 300 s cap, blocked", t_refill),
+    ("P2 refill rule: on by default; <= 20 -> 80 %, 300 s cap, blocked", t_refill),
     ("Config file overrides + validation + --ble list", t_config),
     ("edge.main flags: sim default, --sensors ble opt-in, --no-refill", t_main_flags),
     ("Run: no nodes heard -> nothing starts", t_run_no_nodes),
@@ -575,7 +575,7 @@ TESTS = [
     ("Run: tank at 20 % -> refill first, then the zone", t_run_tank_hysteresis_refill),
     ("Run: one soil sensor invalid -> zone uses its partner", t_run_one_soil_sensor_invalid),
     ("Run: soil node silent -> run stops", t_run_soil_node_silent),
-    ("Run: default refill below 25 % -> P2 until 90 %", t_run_refill_default),
+    ("Run: default refill below 20 % -> P2 until 80 %", t_run_refill_default),
     ("Run: dry well -> P2 stops at 300 s, rests", t_run_refill_dry_well),
     ("Run: --ble tanks keeps simulated soil", t_run_tanks_only),
 ]

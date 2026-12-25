@@ -37,7 +37,7 @@ from edge.mega_sim import FakeClock, SimulatedMega, World
 
 DRY, WET = 30.0, 55.0                 # cloud thresholds, both zones
 EMPTY, RESUME, STALE_S = 15.0, 25.0, 60.0
-REFILL_START = 25.0                   # as the code's own default (decided 2026-12-25)
+REFILL_START = 20.0                   # as the code's own default (decided 2026-12-25)
 STOP_HOLD_S = 900.0                   # no automatic watering or refill this long after a stop_all
 SOIL = tuple(s for z in ZONES for s in z.sensors)
 TANKS = ("water", "fert")
@@ -333,8 +333,8 @@ class Bench:
             if tank in self.sent:
                 self.oldest_level = max(self.oldest_level, now - self.sent[tank][1])
         water = self.level("water")
-        self.once("over", "P2" in self.on and "P2" in pi.manual and water is not None and water >= 90,
-                  "P2 switched on by hand keeps pumping at 90 % and above (only its time limit stops it)")
+        self.once("over", "P2" in self.on and "P2" in pi.manual and water is not None and water >= pi.refill.rule.stop_at_pct,
+                  "P2 switched on by hand keeps pumping past the automatic stop level (only its time limit stops it)")
         band = (pi.phase == "idle" and not pi.lockout and not pi.refill.running and water is not None
                 and not self.usable["water"] and pi.refill.rule.start_at_pct < water <= RESUME)
         self.once("band", band, "water tank blocked (not yet above 25 %) and no refill starts (above its start level)")
@@ -539,7 +539,7 @@ def bench_table(refill_start=REFILL_START, show=False):
     t = b.clock.now()
     b.command("refill_tank", duration_s=30)
     b.run(40)
-    table.row(b, "Refill: app, Refill tank, 30 s (tank between 25 % and 90 %)", t, "+P2 -P2", "no valve moves; refused if --no-refill is set")
+    table.row(b, "Refill: app, Refill tank, 30 s (tank between 25 % and 80 %)", t, "+P2 -P2", "no valve moves; refused if --no-refill is set")
 
     t = b.clock.now()
     b.command("water_zone", zone_id=2, source="fert", duration_s=60)
@@ -574,7 +574,7 @@ def bench_table(refill_start=REFILL_START, show=False):
     b.world.tanks["water"] = 95.0
     b.run(30)
     table.row(b, "Empty tank: app, water zone 1; during the run move the water probe to read below 15 %, "
-              "after 30 s back to above 90 %", t, "-P1 -SV1 -SV3 +P2 -P2", f"P2 starts at {refill_start:g} % or less and stops at 90 %; not with --no-refill, "
+              "after 30 s back to above 80 %", t, "-P1 -SV1 -SV3 +P2 -P2", f"P2 starts at {refill_start:g} % or less and stops at 80 %; not with --no-refill, "
               "and not within 15 min after a Stop")
 
     b.command("water_zone", zone_id=1, source="water", duration_s=60)
@@ -610,7 +610,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, help="repeat a run (default: a new random seed)")
     parser.add_argument("--seeds", type=int, default=100, help="how many random runs to check (default 100)")
     parser.add_argument("--minutes", type=float, default=30, help="simulated minutes per run (default 30)")
-    parser.add_argument("--refill-start", type=float, default=REFILL_START, help="water tank %% that starts P2 (default 25)")
+    parser.add_argument("--refill-start", type=float, default=REFILL_START, help="water tank %% that starts P2 (default 20)")
     parser.add_argument("--part", choices=("all", "timeline", "checks", "table"), default="all")
     args = parser.parse_args(argv)
     seed = random.SystemRandom().randrange(100_000) if args.seed is None else args.seed
